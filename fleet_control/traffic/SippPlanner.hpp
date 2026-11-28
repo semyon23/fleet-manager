@@ -2,9 +2,11 @@
 #define FLEETMANAGERSYSTEM_SIPPPLANNER_HPP
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "maps/Graph.hpp"
@@ -42,7 +44,19 @@ struct SippResult {
     std::size_t expanded = 0;
 };
 
-// SIPP для одного робота, по одному снимку графа и таблицы.
+struct SippPairTarget {
+    std::uint32_t from;
+    std::span<const std::uint32_t> goals;
+    Time latest_arrival;
+};
+
+struct SippPairResult {
+    SippStatus status = SippStatus::NoPathWithinWindow;
+    std::array<SippResult, 2> paths;  // заполнены при Found, в порядке целей
+    std::size_t expanded = 0;        // раскрытия считаются для пары целиком
+};
+
+// SIPP по одному снимку графа и таблицы.
 // Ожидание разрешено на любом узле. Оптимизируем время прибытия.
 // cost не является временем движения и здесь не используется.
 //
@@ -64,6 +78,12 @@ public:
     // непустые goals и положительный max_expansions.
     // Ошибки параметров/версии карты -> invalid_argument/out_of_range.
     SippResult search(const ReservationTable& table, const SippRequest& request) const;
+
+    // Оба робота стоят в from в start_time. В таблице только резервы
+    // остальных роботов. За один переход едет один из пары, второй ждёт.
+    SippPairResult search_pair(
+        const ReservationTable& table, Time start_time,
+        const std::array<SippPairTarget, 2>& targets, std::size_t max_expansions) const;
 
 private:
     struct Impl;

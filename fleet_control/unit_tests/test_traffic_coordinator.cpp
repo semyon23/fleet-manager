@@ -1,6 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <limits>
+#include <queue>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -324,4 +327,171 @@ TEST_CASE("coordinator: empty group and extreme valid time", "[traffic-coordinat
         REQUIRE(result.status == CoordinationStatus::Accepted);
         CHECK(result.plans[0].path.visits.front().arrival == kForever - 1);
     }
+}
+
+namespace {
+using Positions = std::array<std::uint32_t, 2>;
+constexpr Positions start{0, 2};
+constexpr Positions goal{2, 0};
+
+Graph corridor(bool with_pocket) {
+    auto g = graph(with_pocket ? 4 : 3);
+    edge(g, 0, 1);
+    edge(g, 1, 0);
+    edge(g, 1, 2);
+    edge(g, 2, 1);
+    if (with_pocket) {
+        edge(g, 1, 3);
+        edge(g, 3, 1);
+    }
+    return g;
+}
+
+// Независимый эталон для маленькой карты. За ход один робот
+// проезжает по одному ребру, второй остаётся на месте.
+bool can_exchange(const Graph& g) {
+    std::set<Positions> seen{start};
+    std::queue<Positions> pending;
+    pending.push(start);
+    while (!pending.empty()) {
+        const auto current = pending.front();
+        pending.pop();
+        if (current == goal) return true;
+
+        for (std::size_t robot = 0; robot < current.size(); ++robot) {
+            for (const auto& e : g.edges) {
+                if (e.from != current[robot] || e.to == current[1 - robot]) continue;
+                auto next = current;
+                next[robot] = e.to;
+                if (seen.insert(next).second) pending.push(next);
+            }
+        }
+    }
+    return false;
+}
+
+auto exchange_requests() {
+    return std::array{request(1, start[0], goal[0]),
+                      request(2, start[1], goal[1])};
+}
+
+// Восстанавливаем занятость из реальных узлов и времени в ответе.
+// Так поймаем и план с пропущенным резервом, и встречный въезд на ребро.
+void check_exchange(const Graph& g, const CoordinationResult& result,
+                    const std::array<CoordinationRequest, 2>& requests,
+                    const ReservationTable& outside, const ReservationTable& committed) {
+    REQUIRE(result.plans.size() == 2);
+    auto replay = outside;
+    std::set<RobotId> robots;
+    for (const auto& plan : result.plans) {
+        CAPTURE(plan.robot);
+        REQUIRE((plan.robot == 1 || plan.robot == 2));
+        REQUIRE(robots.insert(plan.robot).second);
+        const auto index = plan.robot - 1;
+        const auto& path = plan.path;
+        REQUIRE(path.status == SippStatus::Found);
+        REQUIRE(path.visits.size() == path.edges.size() + 1);
+        REQUIRE(path.visits.front().node == start[index]);
+        REQUIRE(path.visits.front().arrival == 0);
+        REQUIRE(path.visits.back().node == goal[index]);
+        REQUIRE(path.visits.back().arrival <= requests[index].latest_arrival);
+        REQUIRE(path.visits.back().departure == kForever);
+
+        std::vector<TimedReservation> occupied;
+        for (std::size_t i = 0; i < path.visits.size(); ++i) {
+            const auto& v = path.visits[i];
+            REQUIRE(v.node < g.nodes.size());
+            REQUIRE(v.arrival <= v.departure);
+            const auto node = replay.resources().node_resource(v.node);
+            if (i == path.edges.size()) {
+                occupied.push_back({node, {v.arrival, kForever}});
+                break;
+            }
+            const auto& next = path.visits[i + 1];
+            REQUIRE(path.edges[i] < g.edges.size());
+            const auto& e = g.edges[path.edges[i]];
+            REQUIRE(e.from == v.node);
+            REQUIRE(e.to == next.node);
+            // Все проезды по 1 м, скорость на тестовой карте 1 м/с.
+            REQUIRE(v.departure < next.arrival);
+            REQUIRE(next.arrival - v.departure >= 1000);
+            occupied.push_back({node, {v.arrival, v.departure + 1}});
+            occupied.push_back({replay.resources().lane_resource(path.edges[i]),
+                                {v.departure, next.arrival}});
+        }
+        REQUIRE_FALSE(replay.try_replace(plan.robot, occupied));
+    }
+    same(replay, committed);
+}
+} // namespace
+
+TEST_CASE("corridor: a passing pocket permits an endpoint exchange",
+          "[traffic-coordinator][traffic-corridor][with-pocket]") {
+    const auto g = corridor(true);
+    REQUIRE(can_exchange(g));
+
+    ReservationTable outside{ResourceMap{g}};
+    auto requests = exchange_requests();
+    SECTION("pocket is free") {}
+    SECTION("pocket opens later and the two deadlines differ") {
+        const std::array held{
+            TimedReservation{outside.resources().node_resource(3), {0, 12'000}}
+        };
+        REQUIRE_FALSE(outside.try_replace(99, held));
+        requests[0].latest_arrival = 18'000;
+        requests[1].latest_arrival = 15'000;
+    }
+
+    auto table = outside;
+    hold(table, 1, start[0]);
+    hold(table, 2, start[1]);
+    TrafficCoordinator coordinator(g, 1.0);
+    const auto result = coordinator.replan(table, 0, requests);
+
+    REQUIRE(result.status == CoordinationStatus::Accepted);
+    check_exchange(g, result, requests, outside, table);
+}
+
+TEST_CASE("corridor: without a passing pocket both starts remain protected",
+          "[traffic-coordinator][traffic-corridor][without-pocket]") {
+    const auto g = corridor(false);
+    REQUIRE_FALSE(can_exchange(g));
+
+    ReservationTable table{ResourceMap{g}};
+    hold(table, 1, start[0]);
+    hold(table, 2, start[1]);
+    const auto before = table;
+    TrafficCoordinator coordinator(g, 1.0);
+    const auto result = coordinator.replan(table, 0, exchange_requests());
+
+    REQUIRE(result.status == CoordinationStatus::NoPlanFound);
+    REQUIRE(result.plans.empty());
+    same(table, before);
+}
+
+TEST_CASE("corridor: a failed pair search keeps the original forecasts",
+          "[traffic-coordinator][traffic-corridor]") {
+    const auto g = corridor(true);
+    ReservationTable table{ResourceMap{g}};
+    hold(table, 1, start[0]);
+    hold(table, 2, start[1]);
+    CoordinationLimits limits;
+    auto expected = CoordinationStatus::NoPlanFound;
+    SECTION("another robot stays in the pocket") {
+        hold(table, 99, 3);
+    }
+    SECTION("the joint search uses the remaining expansion budget") {
+        // Оба одиночных порядка успевают завершиться. Остатка
+        // хватает на начало совместного поиска и меньше полного разъезда.
+        limits.max_expansions = 8;
+        expected = CoordinationStatus::BudgetExhausted;
+    }
+    const auto before = table;
+    TrafficCoordinator coordinator(g, 1.0);
+    const auto result = coordinator.replan(table, 0, exchange_requests(), limits);
+
+    CHECK(result.status == expected);
+    CHECK(result.expanded <= limits.max_expansions);
+    CHECK(result.plans.empty());
+    same(table, before);
 }

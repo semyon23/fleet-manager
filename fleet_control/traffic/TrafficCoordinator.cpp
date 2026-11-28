@@ -1,5 +1,6 @@
 #include "TrafficCoordinator.hpp"
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -83,9 +84,19 @@ CoordinationResult TrafficCoordinator::replan(
         return x.robot < y.robot;
     });
 
+    auto accept = [&](ReservationTable&& candidate, std::vector<CoordinatedPlan>&& plans) {
+        // Публикуем таблицу только после проверки всех маршрутов.
+        static_assert(std::is_nothrow_move_assignable_v<ReservationTable>);
+        result.plans = std::move(plans);
+        result.status = CoordinationStatus::Accepted;
+        result.blocked_robot.reset();
+        result.search_status.reset();
+        table = std::move(candidate);
+    };
+
     std::set<std::vector<std::size_t>> tried;
     for (;;) {
-        if (tried.contains(order)) return result;
+        if (tried.contains(order)) break;
         if (result.attempts == limits.max_attempts ||
             result.expanded == limits.max_expansions) {
             result.status = CoordinationStatus::BudgetExhausted;
@@ -127,14 +138,7 @@ CoordinationResult TrafficCoordinator::replan(
             plans.push_back({r.robot, std::move(path)});
         }
         if (!failed) {
-            // Единственная запись в исходную таблицу. После неё нет
-            // выделений памяти или потенциально бросающих операций.
-            static_assert(std::is_nothrow_move_assignable_v<ReservationTable>);
-            result.plans = std::move(plans);
-            result.status = CoordinationStatus::Accepted;
-            result.blocked_robot.reset();
-            result.search_status.reset();
-            table = std::move(candidate);
+            accept(std::move(candidate), std::move(plans));
             return result;
         }
         // Поздний участник мог быть заблокирован более ранним планом.
@@ -147,6 +151,43 @@ CoordinationResult TrafficCoordinator::replan(
                         order.begin() + *failed + 1);
         }
     }
+
+    if (requests.size() != 2) return result;
+    result.blocked_robot.reset();
+    if (result.expanded == limits.max_expansions) {
+        result.status = CoordinationStatus::BudgetExhausted;
+        result.search_status = SippStatus::ExpansionLimit;
+        return result;
+    }
+
+    // Стартовые позиции пары теперь учитывает сам поиск. В копии
+    // таблицы остаются резервы сторонних роботов.
+    std::array<SippPairTarget, 2> targets;
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto& r = requests[order[i]];
+        targets[i] = {r.from, r.goals, r.latest_arrival};
+        (void)baseline.try_replace(r.robot, {});
+    }
+    auto pair = planner_.search_pair(baseline, now, targets,
+                                     limits.max_expansions - result.expanded);
+    result.expanded += pair.expanded;
+    result.search_status = pair.status;
+    if (pair.status == SippStatus::ExpansionLimit) {
+        result.status = CoordinationStatus::BudgetExhausted;
+    }
+    if (pair.status != SippStatus::Found) return result;
+
+    std::vector<CoordinatedPlan> plans;
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto robot = requests[order[i]].robot;
+        auto& path = pair.paths[i];
+        if (baseline.try_replace(robot, path.reservations)) {
+            throw std::logic_error("pair search produced conflicting reservations");
+        }
+        plans.push_back({robot, std::move(path)});
+    }
+    accept(std::move(baseline), std::move(plans));
+    return result;
 }
 
 } // namespace traffic

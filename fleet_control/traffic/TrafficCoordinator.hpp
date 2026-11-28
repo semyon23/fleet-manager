@@ -23,7 +23,7 @@ struct CoordinationRequest {
 
 struct CoordinationLimits {
     Time aging_period = 30'000; // +1 к приоритету за период ожидания
-    std::size_t max_attempts = 8;
+    std::size_t max_attempts = 8;      // число порядков одиночного поиска
     std::size_t max_expansions = 100'000; // общий бюджет всех поисков
 };
 
@@ -41,7 +41,7 @@ struct CoordinatedPlan {
 
 struct CoordinationResult {
     CoordinationStatus status = CoordinationStatus::NoPlanFound;
-    std::vector<CoordinatedPlan> plans; // только при Accepted, в порядке поиска
+    std::vector<CoordinatedPlan> plans; // только при Accepted
     std::optional<RobotId> blocked_robot;
     std::optional<SippStatus> search_status;
     std::optional<TimeConflict> conflict;
@@ -58,7 +58,9 @@ struct CoordinationResult {
 //
 // Accepted заменяет планы всей группы; любой отказ/исключение сохраняет table.
 // Набор участников задаёт вызывающий: автоматического поиска зависимостей нет.
-// Поиск неполный: неудача не доказывает тупик и не означает FAILED миссии.
+// Для пары после перебора порядков пробуем совместный поиск с поочерёдными
+// перемещениями. Оба поиска делят общий бюджет раскрытий.
+// Неудача означает, что план в рамках поиска не найден. Миссия продолжает ждать.
 // Временная реализация копирует таблицу для изоляции попыток; это не
 // оптимизированная реализация для 500 роботов. Бюджет не является тайм-аутом.
 class TrafficCoordinator {
