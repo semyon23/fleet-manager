@@ -3,7 +3,7 @@
 #include <stdexcept>
 
 #include "traffic/FixedRouteGate.hpp"
-
+#include "traffic/AssignmentTraffic.hpp"
 namespace {
 
 using namespace traffic;
@@ -257,5 +257,74 @@ TEST_CASE("A waiting robot can approach the reserved crossing", "[traffic-approa
         const auto approach = gate.plan_extension(g, robots, held, wanted, can_wait);
         CHECK_FALSE(approach.granted);
         CHECK(approach.released_nodes == 0);
+    }
+}
+
+TEST_CASE("Assignment routes avoid closing a cycle of waits", "[assignment-deadlock]") {
+    auto g = graph();
+    g.nodes.push_back({"5"});
+    g.node_index.emplace("5", 5);
+    g.edges = {{"01", 0, 1, 1}, {"13", 1, 3, 1}, {"02", 0, 2, 3}, {"23", 2, 3, 3},
+               {"10", 1, 0, 1}, {"14", 1, 4, 1}, {"40", 4, 0, 1}, {"51", 5, 1, 1}};
+
+    auto b = route("B", 5);
+    b.nodes = {5, 1};
+    b.edges = {7};
+
+    // B ещё едет к 1, но дальше его блокирует A в узле 0.
+    std::vector<TrafficOccupant> robots{{"A", "test", "0", true, false},
+                                        {"B", "test", "5", false, true},
+                                        {"C", "test", "4", true, false}};
+    std::map<std::string, ProtectedRoute> held{{"B", b}};
+    const std::vector<std::uint32_t> target{3};
+    const std::vector<std::uint32_t> ordinary{0, 1, 3};
+    const std::vector<std::uint32_t> detour{0, 2, 3};
+
+    SECTION("ordinary waiting remains possible") {
+        routing::Router router(g, 1);
+        AssignmentTraffic traffic(g, robots, held);
+
+        const auto chosen = traffic.route(router, "A", 0, target);
+        REQUIRE(chosen);
+        CHECK(chosen->nodes == ordinary);
+    }
+
+    SECTION("the next assignment sees the dependency recorded in this pass") {
+        routing::Router router(g, 1);
+        AssignmentTraffic traffic(g, robots, held);
+        traffic.note_intent("B", {{5, 1, 0}, {7, 4}, 0}, 2);
+
+        const auto chosen = traffic.route(router, "A", 0, target);
+        REQUIRE(chosen);
+        CHECK(chosen->nodes == detour);
+        CHECK(chosen->seconds == 6);
+
+        // Следующий поиск без фильтра снова может использовать исходный путь.
+        const auto nominal = router.route(0, target);
+        REQUIRE(nominal);
+        CHECK(nominal->nodes == ordinary);
+    }
+
+    SECTION("an indirect dependency also closes a cycle") {
+        routing::Router router(g, 1);
+        AssignmentTraffic traffic(g, robots, held);
+        traffic.note_intent("B", {{5, 1, 4}, {7, 5}, 0}, 2);
+        traffic.note_intent("C", {{4, 0}, {6}, 0}, 1);
+
+        const auto chosen = traffic.route(router, "A", 0, target);
+        REQUIRE(chosen);
+        CHECK(chosen->nodes == detour);
+    }
+
+    SECTION("without a detour there is no eligible initial route") {
+        g.edges[2].max_speed = 0;
+        routing::Router router(g, 1);
+        AssignmentTraffic traffic(g, robots, held);
+        traffic.note_intent("B", {{5, 1, 0}, {7, 4}, 0}, 2);
+
+        CHECK_FALSE(traffic.route(router, "A", 0, target));
+        const auto nominal = router.route(0, target);
+        REQUIRE(nominal);
+        CHECK(nominal->nodes == ordinary);
     }
 }

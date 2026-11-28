@@ -44,6 +44,7 @@ add_executable(fleet_control fc_main.cpp
         traffic/FixedRouteGate.cpp
         missions/ControlCommandJournal.cpp
         missions/ControlCommandJournal.hpp
+        traffic/AssignmentTraffic.cpp
 )
 target_include_directories(fleet_control PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(fleet_control PRIVATE
@@ -100,7 +101,7 @@ if(FMS_BUILD_TESTS)
             traffic/BasePlanner.cpp
             missions/ExtensionCommand.cpp
             traffic/FixedRouteGate.cpp
-
+            traffic/AssignmentTraffic.cpp
     )
     target_include_directories(fleet_control_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(fleet_control_unit PRIVATE

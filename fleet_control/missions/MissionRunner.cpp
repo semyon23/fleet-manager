@@ -131,20 +131,76 @@ void MissionRunner::stop() {
 
 // ==================================================================== отправка в dispatch
 
-void MissionRunner::start_mission(Mission& mission, const std::string& start_node, bool scoped) {
-    if (!sending_.insert(mission.id).second) return;
-    local_adds_.insert(mission.id);
-    asio::co_spawn(io_context_, send(mission.id, start_node, scoped), log_failure);
+traffic::AssignmentTraffic MissionRunner::assignment_traffic(const Graph& graph) const {
+    const auto occupants = traffic_availability_->traffic_occupants();
+    traffic::AssignmentTraffic snapshot(graph, occupants, traffic_routes_);
+
+    for (const auto* mission : missions_.active()) {
+        if (mission->map_id != graph.map_id || mission->state == "QUEUED" ||
+            is_next(mission->id)) continue;
+
+        const auto saved = plans_.find(mission->id);
+        if (saved == plans_.end() || saved->second.traffic_version != graph.version) continue;
+
+        const auto step = static_cast<std::size_t>(mission->current_step.value_or(0));
+        const auto& plan = saved->second;
+        if (step >= plan.routes.size() || step >= plan.edges.size() ||
+            step >= plan.progress.size()) continue;
+
+        const auto& nodes = plan.routes[step];
+        const auto& edges = plan.edges[step];
+        std::size_t released = plan.progress[step].released_nodes();
+        if (const auto held = traffic_routes_.find(mission->robot_id);
+            held != traffic_routes_.end() &&
+            held->second.key == mission->id + "/" + std::to_string(journal_attempt(mission->id)) +
+                                "/s" + std::to_string(step)) {
+            released = std::max(released, held->second.nodes.size());
+        }
+        if (nodes.empty() || edges.size() != nodes.size() - 1 ||
+            !released || released >= nodes.size()) continue;
+
+        // Проверяем только участок от последнего уже выданного узла.
+        const auto start = graph.find_node(nodes[released - 1]);
+        if (!start) continue;
+        routing::Route tail{{*start}, {}, 0};
+        for (auto i = released; i < nodes.size(); ++i) {
+            const auto node = graph.find_node(nodes[i]);
+            const auto edge = graph.edge_index.find(edges[i - 1]);
+            if (!node || edge == graph.edge_index.end()) break;
+            tail.nodes.push_back(*node);
+            tail.edges.push_back(edge->second);
+        }
+        snapshot.note_intent(mission->robot_id, tail, 1);
+    }
+    return snapshot;
 }
 
-asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string start_node, bool scoped) {
-     Mission* mission = missions_.find(mission_id);
+void MissionRunner::start_mission(Mission& mission, const std::string& start_node, bool scoped,
+                                  std::optional<InitialRoute> initial) {
+    if (!sending_.insert(mission.id).second) return;
+    local_adds_.insert(mission.id);
+    asio::co_spawn(io_context_, send(mission.id, start_node, scoped, std::move(initial)), log_failure);
+}
+
+asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string start_node, bool scoped,
+                                          std::optional<InitialRoute> initial) {
+    Mission* mission = missions_.find(mission_id);
     if (!mission || mission->state != "ASSIGNED") {
         sending_.erase(mission_id);
         co_return;
     }
+    if (initial) {
+        const auto* graph = maps_.find(mission->map_id);
+        if (!graph || graph->version != initial->map_version || initial->path.nodes.empty() ||
+            graph->find_node(start_node) != initial->path.nodes.front()) {
+            sending_.erase(mission_id);
+            local_adds_.erase(mission_id);
+            back_to_queue(*mission, "initial route is stale");
+            co_return;
+            }
+    }
     std::string why;
-    std::optional<fms1::Mission> built = build(*mission, start_node, why);
+    std::optional<fms1::Mission> built = build(*mission, start_node, why, initial ? &initial->path : nullptr);
     if (!built) {
         sending_.erase(mission_id);
         finish(*mission, "FAILED", MissionError{"NO_ROUTE", why});
@@ -289,8 +345,7 @@ asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string st
     }
 }
 
-std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const std::string& start_node,
-                                                  std::string& why) {
+std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const std::string& start_node, std::string& why, const routing::Route* initial) {
     const Graph* graph = maps_.find(mission.map_id);
     routing::Router* router = maps_.router(mission.map_id);
     if (!graph) {
@@ -312,11 +367,19 @@ std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const 
     for (size_t i = 0; i < mission.steps.size(); ++i) {
         const MissionStep& step = mission.steps[i];
         auto node = graph->find_node(step.node_id);
+
         if (!node) {
             why = std::format("step {}: node {} is no longer on map {}", i, step.node_id, mission.map_id);
             return std::nullopt;
         }
-        auto route = router->route(*from, graph->arrival_nodes(*node));
+
+        std::optional<routing::Route> calculated;
+        const auto* route = i == 0 ? initial : nullptr;
+        if (!route) {
+            calculated = router->route(*from, graph->arrival_nodes(*node));
+            if (calculated) route = &*calculated;
+        }
+
         if (!route) {
             why = std::format("no route to step {} ({})", i, step.node_id);
             return std::nullopt;

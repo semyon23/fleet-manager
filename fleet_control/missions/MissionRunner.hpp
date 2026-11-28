@@ -25,6 +25,7 @@
 #include "services/Services.hpp"
 #include "fleet/AvailabilityTracker.hpp"
 #include "traffic/FixedRouteGate.hpp"
+#include "traffic/AssignmentTraffic.hpp"
 
 // Исполнение миссий (M-3c): назначенную миссию — в dispatch, статусы из dispatch — в документ миссии.
 //
@@ -62,13 +63,20 @@ public:
     // false — сейчас нельзя принять команду; invalid_argument — неверные данные.
     // При false/исключении вызывающий не должен слепо снимать резервы:
     // необходимо согласовать их с уже выданным base.
-    bool queue_extension(
-        const fms::dispatch::v1::ExtendMissionRequest& request);
+    bool queue_extension(const fms::dispatch::v1::ExtendMissionRequest& request);
 
     std::optional<ExtensionCommand::State> extension_state(const std::string& mission_id) const;
 
-    // Миссия назначена (ASSIGNED), робот стоит на start_node: построить маршруты и отправить в dispatch
-    void start_mission(Mission& mission, const std::string& start_node, bool scoped = false);
+    traffic::AssignmentTraffic assignment_traffic(const Graph& graph) const;
+
+    struct InitialRoute {
+        std::uint32_t map_version;
+        routing::Route path;
+    };
+
+    // Передаём выбранный при назначении путь до первого шага в AddMission.
+    void start_mission(Mission& mission, const std::string& start_node, bool scoped = false,
+                       std::optional<InitialRoute> initial = std::nullopt);
 
     // Отменить начатую миссию: сохраняем CANCELING до RPC.
     // Намерение отмены сохраняется; NOT_FOUND не доказывает отмену.
@@ -132,7 +140,7 @@ private:
         int64_t deadline_ms = 0;   // текущая не закончилась к этому времени — следующую обратно в очередь
     };
 
-    asio::awaitable<void> send(std::string mission_id, std::string start_node, bool scoped);
+    asio::awaitable<void> send(std::string mission_id, std::string start_node, bool scoped, std::optional<InitialRoute> initial);
     bool queue_recovery_extension(const Mission& mission);
     Assessment assess_motion(const std::string& id, const std::string& robot, bool pending_add,
                              const fms::dispatch::v1::ExtendMissionRequest* pending_extend);
@@ -181,7 +189,7 @@ private:
     void reconcile(const fms::dispatch::v1::MissionSnapshot& snapshot);
 
     // Миссия для dispatch. nullopt и why — маршрута нет
-    std::optional<fms::v1::Mission> build(const Mission& mission, const std::string& start_node, std::string& why);
+    std::optional<fms::v1::Mission> build(const Mission& mission, const std::string& start_node, std::string& why, const routing::Route* initial);
     static void copy_status(Mission& mission, const fms::v1::MissionStatus& status);
     void apply(Mission& mission, const fms::v1::MissionStatus& status, std::uint64_t final_version = 0);   // статус из dispatch → документ
     void back_to_queue(Mission& mission, const std::string& why);

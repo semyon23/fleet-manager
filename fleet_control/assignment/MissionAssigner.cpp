@@ -14,7 +14,6 @@ using namespace boost::asio::experimental::awaitable_operators;
 namespace {
 
 constexpr auto kSafetyPeriod = std::chrono::seconds(5);
-constexpr size_t kNearest = 5;   // сколько ближайших роботов искать на миссию — дальних волна не ищет
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
 void fail_no_route(MissionStore& missions, Mission& mission, const std::string& message) {
@@ -96,6 +95,8 @@ void MissionAssigner::assign() {
     std::vector<MissionRunner::SoonFree> soon;
     if (!scoped) soon = runner_.soon_free();
 
+    std::map<std::string, traffic::AssignmentTraffic> traffic_by_map;
+
     for (Mission* mission : queue) {
         if (free.empty() && soon.empty()) {
             break;   // назначать некому — остальные ждут следующего события
@@ -133,23 +134,43 @@ void MissionAssigner::assign() {
         }
         double best_free_time = kInf;
         size_t best_free = 0;
+        std::optional<routing::Route> best_route;
+        traffic::AssignmentTraffic* traffic = nullptr;
+
         if (!free_nodes.empty()) {
-            const auto times = router->times_to(targets, free_nodes, scoped ? free_nodes.size() : kNearest, kInf);
-            if (scoped) {
-                std::vector<std::pair<double, size_t>> ranked;
-                for (size_t i = 0; i < times.size(); ++i)
-                    if (times[i] < kInf) ranked.emplace_back(times[i], i);
-                std::ranges::sort(ranked);
-                for (const auto& [time, i] : ranked) {
-                    if (runner_.assess_route(mission->id, free[free_candidates[i]].robot_id).route.granted) {
-                        best_free = i;
-                        best_free_time = time;
-                        break;
-                    }
+            const auto times = router->times_to(targets, free_nodes, free_nodes.size(), kInf);
+            std::vector<std::pair<double, size_t>> ranked;
+            for (size_t i = 0; i < times.size(); ++i) {
+                if (times[i] < kInf) ranked.emplace_back(times[i], i);
+            }
+            std::ranges::sort(ranked);
+
+            if (!scoped && !ranked.empty()) {
+                auto snapshot = traffic_by_map.find(mission->map_id);
+                if (snapshot == traffic_by_map.end()) {
+                    snapshot = traffic_by_map.emplace(mission->map_id, runner_.assignment_traffic(*graph)).first;
                 }
-            } else {
-                best_free = static_cast<size_t>(std::ranges::min_element(times) - times.begin());
-                best_free_time = times[best_free];
+                traffic = &snapshot->second;
+            }
+
+            for (const auto& [lower_bound, i] : ranked) {
+                const auto& robot = free[free_candidates[i]].robot_id;
+                if (scoped) {
+                    if (!runner_.assess_route(mission->id, robot).route.granted) continue;
+                    best_free = i;
+                    best_free_time = lower_bound;
+                    break;
+                }
+
+                // Время на пустой карте — нижняя граница. Прекращаем поиск,
+                // когда оставшиеся кандидаты уже не могут улучшить найденный путь.
+                if (lower_bound >= best_free_time) break;
+                auto path = traffic->route(*router, robot, free_nodes[i], targets);
+                if (!path || path->seconds >= best_free_time) continue;
+
+                best_free = i;
+                best_free_time = path->seconds;
+                best_route = std::move(path);
             }
         }
 
@@ -203,7 +224,13 @@ void MissionAssigner::assign() {
             const std::string start_node = free[chosen].last_node_id;   // до erase: потом free[chosen] — другой робот
             free.erase(free.begin() + static_cast<std::ptrdiff_t>(chosen));
             missions_.changed(*mission, std::format("{:.1f} s to the first step", best_free_time));   // строка 187
-            runner_.start_mission(*mission, start_node, scoped);
+            std::optional<MissionRunner::InitialRoute> initial;
+            if (best_route) {
+                // Следующие назначения этого прохода уже увидят нашу зависимость.
+                traffic->note_intent(mission->robot_id, *best_route, 1);
+                initial.emplace(MissionRunner::InitialRoute{graph->version, std::move(*best_route)});
+            }
+            runner_.start_mission(*mission, start_node, scoped, std::move(initial));
             if (scoped) return;
         }
     }

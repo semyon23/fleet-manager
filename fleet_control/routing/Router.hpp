@@ -34,7 +34,9 @@ public:
 
     // Быстрейший путь от from до ближайшей по времени из targets. Нет пути — nullopt.
     // from среди targets — путь из одного узла, 0 с
-    std::optional<Route> route(uint32_t from, std::span<const uint32_t> targets);
+    // Фильтр получает индекс ребра и его конечный узел. Вызывается синхронно.
+    using AllowEdge = std::function<bool(uint32_t, uint32_t)>;
+    std::optional<Route> route(uint32_t from, std::span<const uint32_t> targets, const AllowEdge& allow_edge = {});
 
     // Время от каждого sources[i] до ближайшей из targets, с. Одна обратная волна от targets.
     // Останавливается, когда найдены max_found ближайших или волна ушла дальше max_seconds;
