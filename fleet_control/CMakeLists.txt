@@ -36,6 +36,7 @@ add_executable(fleet_control fc_main.cpp
         traffic/ResourceMap.cpp
         traffic/Reservations.cpp
         traffic/ReservationTable.cpp
+        traffic/TrafficForecast.cpp
         traffic/SippPlanner.cpp
         traffic/TrafficCoordinator.cpp
         traffic/BaseGuard.cpp
@@ -72,6 +73,7 @@ if(FMS_BUILD_TESTS)
             unit_tests/test_traffic_resources.cpp
             unit_tests/test_reservation_table.cpp
             unit_tests/test_sipp.cpp
+            unit_tests/test_traffic_forecast.cpp
             unit_tests/test_traffic_coordinator.cpp
             unit_tests/test_base_guard.cpp
             unit_tests/test_base_planner.cpp
@@ -95,6 +97,7 @@ if(FMS_BUILD_TESTS)
             traffic/ResourceMap.cpp
             traffic/Reservations.cpp
             traffic/ReservationTable.cpp
+            traffic/TrafficForecast.cpp
             traffic/SippPlanner.cpp
             traffic/TrafficCoordinator.cpp
             traffic/BaseGuard.cpp
