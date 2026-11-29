@@ -60,3 +60,40 @@ TEST_CASE("simulator: a close target behind the robot still needs approach", "[s
     REQUIRE_FALSE(drive.is_moving());
     REQUIRE(reached == std::vector<std::string>{"goal"});
 }
+
+TEST_CASE("simulator: brakes at n007 without turning back", "[simulator-arrival][simulator-braking]") {
+    const MotionConfig config;
+    RobotDriveController drive(config);
+    std::vector<std::string> reached;
+    drive.set_on_node_reached([&](const std::string& node) { reached.push_back(node); });
+
+    // Координаты складской карты. n018 проезжаем, n007 — край разрешения.
+    // На n007 нет заданной ориентации.
+    constexpr double start_x = 23.288136810684207;
+    constexpr double start_y = -14.96271773796082;
+    constexpr double via_x = 23.547860956192018;
+    constexpr double via_y = -17.46590418815613;
+    constexpr double stop_x = 23.359386810684207;
+    constexpr double stop_y = -21.21256773796082;
+    drive.set_pose(start_x, start_y, std::atan2(via_y - start_y, via_x - start_x));
+    drive.set_path({{via_x, via_y, "n018", false, std::nullopt},
+                    {stop_x, stop_y, "n007", true, std::nullopt}});
+
+    double rotation = 0.0;
+    bool final_approach = false;
+    for (int tick = 0; tick < 400 && !drive.path_finished(); ++tick) {
+        final_approach |= std::hypot(drive.x() - stop_x, drive.y() - stop_y) <= 0.25;
+        const double heading = drive.theta();
+        drive.update_position(0.1);
+        if (final_approach)
+            rotation += std::abs(RobotDriveController::normalize_angle(drive.theta() - heading));
+    }
+
+    REQUIRE(drive.path_finished());
+    REQUIRE(reached == std::vector<std::string>{"n018", "n007"});
+    CHECK(std::hypot(drive.x() - stop_x, drive.y() - stop_y) <= config.lin_tol);
+    CHECK_FALSE(drive.is_moving());
+    REQUIRE(final_approach);
+    // Допускаем небольшую коррекцию курса, ловим разворот после перелёта.
+    CHECK(rotation < std::numbers::pi / 12.0);
+}

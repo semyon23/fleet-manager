@@ -114,6 +114,7 @@ void RobotDriveController::update_position(double dt){
 
     double desired_speed = 0.0;
     double desired_omega = 0.0;
+    const double max_dv = config_.max_accel * dt;
 
     if (!path_.empty()) {
         const auto& wp = path_.front();
@@ -126,8 +127,12 @@ void RobotDriveController::update_position(double dt){
         const bool at_stop = wp.stop && dist <= config_.lin_tol;
 
         if (!at_stop) {
-            // Плавное торможение к ближайшей точке остановки.
-            const double v_stop = std::sqrt(2.0 * config_.max_accel * remaining_to_stop());
+            // За текущий тик новая скорость действует целиком. Оставляем
+            // путь на этот тик и на торможение после него:
+            // v * dt + v² / (2 * max_accel) <= расстояние до остановки.
+            const double v_stop = std::sqrt(max_dv * max_dv +
+                                            2.0 * config_.max_accel * remaining_to_stop())
+                                  - max_dv;
 
             // Допустимая скорость к моменту переключения транзитной вершины.
             const double v_corner = corner_speed(0);
@@ -158,7 +163,6 @@ void RobotDriveController::update_position(double dt){
     }
 
     // Ограничение ускорения действует и при торможении внутри допуска.
-    const double max_dv = config_.max_accel * dt;
     speed_ += std::clamp(desired_speed - speed_, -max_dv, max_dv);
     if (path_.empty() && std::abs(speed_) < 1e-3)
         speed_ = 0.0;
