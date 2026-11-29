@@ -31,4 +31,17 @@ target_link_libraries(robot_simulation
         spdlog::spdlog
         Boost::headers
 )
+
+if(FMS_BUILD_TESTS)
+    find_package(Catch2 3 CONFIG REQUIRED)
+    include(Catch)
+
+    add_executable(robot_simulation_unit
+            unit_tests/test_robot_drive_arrival.cpp
+            src/motion/RobotDriveController.cpp
+    )
+    target_include_directories(robot_simulation_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(robot_simulation_unit PRIVATE Catch2::Catch2WithMain)
+    catch_discover_tests(robot_simulation_unit)
+endif()
 #// /home/ubuntu/fleet-manager/robot_simulation/trees/robot_tree.xml

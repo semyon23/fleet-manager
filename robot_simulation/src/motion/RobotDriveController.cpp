@@ -110,9 +110,6 @@ void RobotDriveController::update_position(double dt){
         return;
 
     std::vector<std::string> reached;
-    NodeReachedCallback cb;
-
-
     pass_transit_nodes(reached);
 
     double desired_speed = 0.0;
@@ -125,74 +122,53 @@ void RobotDriveController::update_position(double dt){
         const double dist = std::hypot(dx, dy);
         const double bearing = normalize_angle(std::atan2(dy, dx) - theta_);
 
-        // Точка остановки достигнута: попали в допуск или чуть проскочили её
-        const bool at_stop = wp.stop &&
-                (dist <= config_.lin_tol ||
-                 (dist < 3.0 * config_.lin_tol && std::abs(bearing) > std::numbers::pi / 2.0));
+        // Для остановки применяем заданный линейный допуск даже после перелёта.
+        const bool at_stop = wp.stop && dist <= config_.lin_tol;
 
         if (!at_stop) {
-                // --- едем к вершине ---
-            const double angle_to_target = bearing;
-
-                // а) плавное торможение к ближайшей точке остановки
+            // Плавное торможение к ближайшей точке остановки.
             const double v_stop = std::sqrt(2.0 * config_.max_accel * remaining_to_stop());
-                // б) не влететь в поворот быстрее допустимого
-                //    (к моменту переключения, т.е. на границе радиуса switch_radius)
+
+            // Допустимая скорость к моменту переключения транзитной вершины.
             const double v_corner = corner_speed(0);
             const double r = wp.stop ? 0.0 : std::max(config_.switch_radius, speed_ * 0.5);
             const double d_corner = std::max(0.0, dist - r);
             const double v_turn = std::sqrt(v_corner * v_corner + 2.0 * config_.max_accel * d_corner);
 
-                desired_speed = std::min({config_.max_speed, v_stop, v_turn});
-
-                // в) смотрим не туда — замедляемся, сильно не туда — крутимся на месте
-                if (std::abs(angle_to_target) > std::numbers::pi / 2.0)
-                    desired_speed = 0.0;
-                else
-                    desired_speed *= std::cos(angle_to_target);
-
-                // рядом с точкой остановки не пытаемся резко довернуть на неё
-                if (wp.stop && dist < 3.0 * config_.lin_tol)
-                    desired_omega = 0.0;
-                else
-                    desired_omega = angle_to_target * config_.k_omega;
-            }
-            else if (wp.theta) {
-                // --- вершина-остановка достигнута, доворачиваем ориентацию ---
-                const double angle_error = normalize_angle(*wp.theta - theta_);
-                if (std::abs(angle_error) <= config_.ang_tol) {
-                    reached.push_back(wp.node_id);
-                    path_.pop_front();
-                } else {
-                    desired_omega = angle_error * config_.k_omega;
-                    if (std::abs(desired_omega) < 0.1)
-                        desired_omega = (angle_error > 0.0) ? 0.1 : -0.1;
-                    // Не перелететь нужный угол за один шаг.
-                    desired_omega = std::clamp(desired_omega, -std::abs(angle_error) / dt,
-                                               std::abs(angle_error) / dt);
-                }
-            }
-            else {
-                // --- вершина-остановка достигнута, ориентация не важна ---
+            desired_speed = std::min({config_.max_speed, v_stop, v_turn})
+                            * std::max(0.0, std::cos(bearing));
+            // Даже в нескольких сантиметрах от цели робот должен иметь
+            // возможность развернуться и доехать до неё.
+            desired_omega = bearing * config_.k_omega;
+        } else if (speed_ == 0.0) {
+            // Сначала затормозить внутри допуска, затем довернуть на месте.
+            const double angle_error = wp.theta ? normalize_angle(*wp.theta - theta_) : 0.0;
+            if (std::abs(angle_error) <= config_.ang_tol) {
                 reached.push_back(wp.node_id);
                 path_.pop_front();
+            } else {
+                desired_omega = angle_error * config_.k_omega;
+                if (std::abs(desired_omega) < 0.1)
+                    desired_omega = std::copysign(0.1, angle_error);
+                // Не перелететь нужный угол за один шаг.
+                const double max_turn_rate = std::abs(angle_error) / dt;
+                desired_omega = std::clamp(desired_omega, -max_turn_rate, max_turn_rate);
             }
         }
+    }
 
-        // ограничение ускорения: скорость меняется плавно
-        const double max_dv = config_.max_accel * dt;
-        speed_ += std::clamp(desired_speed - speed_, -max_dv, max_dv);
-        if (path_.empty() && std::abs(speed_) < 1e-3)
-            speed_ = 0.0;
+    // Ограничение ускорения действует и при торможении внутри допуска.
+    const double max_dv = config_.max_accel * dt;
+    speed_ += std::clamp(desired_speed - speed_, -max_dv, max_dv);
+    if (path_.empty() && std::abs(speed_) < 1e-3)
+        speed_ = 0.0;
 
-        omega_ = std::clamp(desired_omega, -config_.max_omega, config_.max_omega);
-        vx_ = std::cos(theta_) * speed_;
-        vy_ = std::sin(theta_) * speed_;
-
-        x_ += vx_ * dt;
-        y_ += vy_ * dt;
-        theta_ = normalize_angle(theta_ + omega_ * dt);
-
+    omega_ = std::clamp(desired_omega, -config_.max_omega, config_.max_omega);
+    vx_ = std::cos(theta_) * speed_;
+    vy_ = std::sin(theta_) * speed_;
+    x_ += vx_ * dt;
+    y_ += vy_ * dt;
+    theta_ = normalize_angle(theta_ + omega_ * dt);
 
     if (on_node_reached_)
         for (const auto& id : reached)
