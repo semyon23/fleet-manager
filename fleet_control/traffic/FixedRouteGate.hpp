@@ -7,11 +7,13 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "traffic/BaseGuard.hpp"
+#include "routing/Router.hpp"
 
 namespace traffic {
 
@@ -41,6 +43,8 @@ namespace traffic {
         std::string reason;
         // Абсолютное число узлов base, включая уже пройденные.
         std::size_t released_nodes = 0;
+        // Путь от выданной границы до прежней цели, если обычная выдача невозможна.
+        std::optional<routing::Route> detour;
     };
 
     // All possibly issued step bases from one verified mission/attempt.
@@ -82,12 +86,14 @@ namespace traffic {
 
         // Возвращает границу для штатного продления. При конфликте разрешает
         // подъезд до последнего свободного узла, где допустимо ждать.
+        // Router передаётся после подтверждения остановки на границе base.
         GateResult plan_extension(
             const Graph& graph,
             std::span<const TrafficOccupant> occupants,
             std::span<const ProtectedRoute> protected_routes,
             const ProtectedRoute& wanted,
-            const CanWait& can_wait) const;
+            const CanWait& can_wait,
+            routing::Router* detour_router = nullptr) const;
 
     private:
         GateResult check_impl(
@@ -96,7 +102,8 @@ namespace traffic {
             std::span<const ProtectedRoute> protected_routes,
             const ProtectedRoute& wanted,
             const RecoveryBounds& recovery,
-            const CanWait* can_wait) const;
+            const CanWait* can_wait,
+            routing::Router* detour_router = nullptr) const;
     };
 
 } // namespace traffic

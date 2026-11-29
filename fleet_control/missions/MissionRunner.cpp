@@ -1,4 +1,6 @@
 #include "MissionRunner.hpp"
+#include "fleet/Availability.hpp"
+
 #include <limits>
 
 #include <boost/asio/as_tuple.hpp>
@@ -81,6 +83,25 @@ fms1::Action to_action(const json& item) {
         }
     }
     return action;
+}
+
+// Исходный маршрут и объезд используют одинаковые координаты, скорость и цель.
+fms1::RouteNode route_node(const Graph& graph, std::uint32_t index, bool goal) {
+    const auto& node = graph.nodes[index];
+    fms1::RouteNode result;
+    result.set_node_id(node.id);
+    result.set_x(node.x);
+    result.set_y(node.y);
+    result.set_map_id(graph.map_id);
+    if (goal && node.theta) result.set_theta(*node.theta);
+    return result;
+}
+
+fms1::RouteEdge route_edge(const GraphEdge& edge) {
+    fms1::RouteEdge result;
+    result.set_edge_id(edge.id);
+    if (edge.max_speed) result.set_maximum_speed(*edge.max_speed);
+    return result;
 }
 
 }  // namespace
@@ -391,31 +412,20 @@ std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const 
         auto* move = item->mutable_move();
         std::vector<std::string> ids;
         for (size_t k = 0; k < route->nodes.size(); ++k) {
-            const GraphNode& graph_node = graph->nodes[route->nodes[k]];
-            auto* route_node = move->add_nodes();
-            route_node->set_node_id(graph_node.id);
-            route_node->set_x(graph_node.x);
-            route_node->set_y(graph_node.y);
-            route_node->set_map_id(mission.map_id);
             const bool last = k + 1 == route->nodes.size();
-            if (last && graph_node.theta) {
-                route_node->set_theta(*graph_node.theta);   // ориентация — только в конце шага, если задана у узла
-            }
+            auto* point = move->add_nodes();
+            *point = route_node(*graph, route->nodes[k], last);
             if (last) {
                 for (const auto& action : step.actions) {
-                    *route_node->add_actions() = to_action(action);
+                    *point->add_actions() = to_action(action);
                 }
             }
-            ids.push_back(graph_node.id);
+            ids.push_back(point->node_id());
         }
         std::vector<std::string> edge_ids;
         for (uint32_t edge_index : route->edges) {
             const GraphEdge& edge = graph->edges[edge_index];
-            auto* route_edge = move->add_edges();
-            route_edge->set_edge_id(edge.id);
-            if (edge.max_speed) {
-                route_edge->set_maximum_speed(*edge.max_speed);
-            }
+            *move->add_edges() = route_edge(edge);
             edge_ids.push_back(edge.id);
         }
 
@@ -443,7 +453,8 @@ std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const 
 }
 
 
-void MissionRunner::update_plan(Plan& plan, const fms1::MissionStatus& status) {
+void MissionRunner::update_plan(Plan& plan, const fms1::MissionStatus& status,
+                                const ExtensionCommand* extension) {
 
     plan.status_instance = mission_stream_instance_;
     plan.step_attempts.assign(plan.progress.size(), 0);
@@ -455,10 +466,21 @@ void MissionRunner::update_plan(Plan& plan, const fms1::MissionStatus& status) {
                 continue;
             }
 
+            const auto& progress = step.move();
+            plan.step_attempts[i] = step.attempts();
+            if (progress.revision() < plan.progress[i].revision()) break;
+            if (extension && extension->request().has_replace_tail() &&
+                extension->request().move_node_id() == step_id &&
+                plan.progress[i].revision() < extension->request().revision() &&
+                progress.revision() >= extension->request().revision()) {
+                // До подтверждения Live Map показывает предыдущий путь.
+                if (!extension->install_tail(progress, plan.routes[i], plan.edges[i])) break;
+                plan.tail_write.reset();
+            }
+
             // Копируем весь прогресс, включая сброс ожидания,
             // новую revision и текст отказа обновления.
-            plan.progress[i] = step.move();
-            plan.step_attempts[i] = step.attempts();
+            plan.progress[i] = progress;
 
             if (status.current_node_id() == step_id) {
                 const size_t at = step.move().last_node_index();
@@ -549,7 +571,8 @@ void MissionRunner::apply(Mission& mission, const fms1::MissionStatus& status, s
     auto plan = plans_.find(mission.id);
 
     if (!final_version && plan != plans_.end()) {
-        update_plan(plan->second, status);
+        const auto extension = extensions_.find(mission.id);
+        update_plan(plan->second, status, extension == extensions_.end() ? nullptr : &extension->second);
     } else if (!final_version) {
         waiting_plans_[mission.id] = status;
     }
@@ -1308,10 +1331,7 @@ asio::awaitable<void> MissionRunner::uncertain_loop() {
 }
 
 bool MissionRunner::queue_extension(
-    const dpv1::ExtendMissionRequest& request) {
-
-    // Обычная выдача резервирует префикс прежнего пути. Для объезда будет своя подготовка резерва.
-    if (request.has_replace_tail()) return false;
+    const dpv1::ExtendMissionRequest& request, traffic::ProtectedRoute reserved) {
 
     Mission* mission = missions_.find(request.mission_id());
 
@@ -1326,7 +1346,8 @@ bool MissionRunner::queue_extension(
     }
 
     auto plan = plans_.find(mission->id);
-    if (plan == plans_.end()) {
+    const auto held = traffic_routes_.find(mission->robot_id);
+    if (plan == plans_.end() || held == traffic_routes_.end()) {
         return false;
     }
 
@@ -1341,6 +1362,9 @@ bool MissionRunner::queue_extension(
         request, plan->second.progress[step]);
 
     extensions_.emplace(mission->id, std::move(command));
+    // От постановки команды до установки резерва нет await.
+    static_assert(std::is_nothrow_move_assignable_v<traffic::ProtectedRoute>);
+    held->second = std::move(reserved);
     return true;
 }
 
@@ -1390,6 +1414,73 @@ void MissionRunner::observe_extension(
     }
 }
 
+bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
+                                     const Graph& graph) const {
+    if (plan.traffic_version != graph.version || plan.status_instance != mission_stream_instance_ ||
+        step >= mission.steps.size() || !mission.steps[step].actions.empty() ||
+        step >= plan.progress.size() || step >= plan.step_attempts.size() ||
+        plan.step_attempts[step] != 1) return false;
+
+    const auto& progress = plan.progress[step];
+    if (!progress.waiting_for_release() || !progress.released_nodes() ||
+        progress.released_nodes() >= progress.total_nodes() ||
+        progress.last_node_index() != progress.released_nodes() - 1 ||
+        progress.revision() != progress.confirmed_revision() || !progress.update_rejected().empty() ||
+        progress.revision() == std::numeric_limits<std::uint32_t>::max()) return false;
+
+    const auto* robot = traffic_availability_->live_status(mission.robot_id, mission_stream_instance_);
+    return robot && stopped_on_node(*robot, graph, progress.last_node_id()) &&
+           recovery_assessment::matches_move(*robot, mission.id, step, progress);
+}
+
+bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,
+                                 const dpv1::ExtendMissionRequest& request) const {
+    if (!mission.current_step || *mission.current_step < 0 ||
+        request.move_node_id() != "s" + std::to_string(*mission.current_step)) return false;
+
+    const auto step = static_cast<std::size_t>(*mission.current_step);
+    const auto* graph = maps_.find(mission.map_id);
+    const auto found = traffic_routes_.find(mission.robot_id);
+    if (!graph || found == traffic_routes_.end() || !at_tail_boundary(mission, plan, step, *graph))
+        return false;
+
+    const auto& progress = plan.progress[step];
+    const auto& base = found->second;
+    const auto& tail = request.replace_tail();
+    const auto anchor = progress.last_node_index();
+    if (request.revision() != progress.revision() + 1 || tail.from_index() != anchor ||
+        base.key != mission.id + "/" + std::to_string(journal_attempt(mission.id)) + "/" + request.move_node_id() ||
+        base.version != graph->version || base.map != graph->map_id || base.reached != anchor ||
+        base.nodes.size() != request.released_nodes() || base.edges.size() + 1 != base.nodes.size() ||
+        tail.nodes_size() != tail.edges_size() ||
+        base.edges.size() != static_cast<std::size_t>(anchor) + tail.edges_size()) return false;
+
+    // Сверяем тот же зарезервированный объезд с текущими роботами и проездами.
+    try {
+        for (int i = 0; i < tail.edges_size(); ++i) {
+            const auto at = static_cast<std::size_t>(anchor) + i;
+            if (graph->nodes.at(base.nodes[at + 1]).id != tail.nodes(i).node_id() ||
+                graph->edges.at(base.edges[at]).id != tail.edges(i).edge_id()) return false;
+        }
+        std::vector<traffic::ProtectedRoute> held;
+        held.reserve(traffic_routes_.size());
+        for (const auto& [robot, route] : traffic_routes_) held.push_back(route);
+        return traffic_gate_.check(*graph, traffic_availability_->traffic_occupants(), held, base).granted;
+    } catch (const std::logic_error&) {
+        return false;
+    }
+}
+
+void MissionRunner::discard_unstaged_detour(const Mission& mission,
+                                            const dpv1::ExtendMissionRequest& request) {
+    // До первой записи команда не могла уйти. Освобождаем только новый остаток.
+    auto& held = traffic_routes_.at(mission.robot_id);
+    const auto anchor = request.replace_tail().from_index();
+    held.nodes.resize(static_cast<std::size_t>(anchor) + 1);
+    held.edges.resize(anchor);
+    extensions_.erase(mission.id);
+}
+
 asio::awaitable<void> MissionRunner::extension_loop() {
     std::string cursor;
 
@@ -1411,12 +1502,16 @@ asio::awaitable<void> MissionRunner::extension_loop() {
         const std::string id = entry->first;
         cursor = id;
         const auto epoch = mission_stream_epoch_;
+        const bool replacing = entry->second.request().has_replace_tail();
         Mission* mission = missions_.find(id);
 
         if (!mission ||
             mission->finished() ||
             entry->second.state() ==
                 ExtensionCommand::State::Confirmed) {
+            const auto plan = plans_.find(id);
+            if (replacing && mission && !mission->finished() && plan != plans_.end() && plan->second.tail_write)
+                continue; // Стрим ещё не установил подтверждённую геометрию.
             extensions_.erase(entry);
             continue;
         }
@@ -1428,7 +1523,7 @@ asio::awaitable<void> MissionRunner::extension_loop() {
         }
 
         if (!traffic_ready()) {
-            if (!recovery_move(*mission)) continue;
+            if (replacing || !recovery_move(*mission)) continue;
             entry->second.require_scope();
         }
         // During recovery observe_checkpoint() already verifies the robot's
@@ -1464,9 +1559,17 @@ asio::awaitable<void> MissionRunner::extension_loop() {
         const auto request = entry->second.request();
         ControlCommandJournal::Handle saved_command;
         try {
+            if (replacing) {
+                const auto& plan = plans_.at(id);
+                if (epoch != mission_stream_epoch_ || !detour_ready(*mission, plan, request)) {
+                    if (!plan.tail_write) discard_unstaged_detour(*mission, request);
+                    continue;
+                }
+            }
             saved_command = stage_command(id,
                 fms::database::v1::CONTROL_COMMAND_KIND_EXTEND_MISSION,
                 request.SerializeAsString(), request.move_node_id(), request.revision());
+            if (replacing) plans_.at(id).tail_write = saved_command;
         } catch (const std::exception& error) {
             entry->second.block(error.what());
             spdlog::error("[journal] cannot stage extension {}: {}", id, error.what());
@@ -1486,8 +1589,16 @@ asio::awaitable<void> MissionRunner::extension_loop() {
 
         grpc::Status sent;
         if (!traffic_ready() || epoch != mission_stream_epoch_) {
-            if (!recovery_move(*mission)) continue;
+            if (replacing || !recovery_move(*mission)) continue;
             entry->second.require_scope();
+        }
+        if (replacing) {
+            const auto plan = plans_.find(id);
+            if (plan == plans_.end() ||
+                plan->second.tail_write != saved_command || !detour_ready(*mission, plan->second, request)) {
+                // Журнал уже записан. Оставляем защиту и позже сверяем тот же запрос.
+                continue;
+            }
         }
         if (entry->second.requires_scope()) {
             const auto permit = assess_motion(id, mission->robot_id, false, &request);
@@ -1519,8 +1630,13 @@ asio::awaitable<void> MissionRunner::extension_loop() {
         } else {
             switch (sent.error_code()) {
                 case grpc::StatusCode::ABORTED:
-                    if (sent.error_message() == "scoped extension retry required")
+                    if (!replacing && sent.error_message() == "scoped extension retry required")
                         entry->second.require_scope();
+                    break;
+                case grpc::StatusCode::FAILED_PRECONDITION:
+                    if (replacing && sent.error_message() ==
+                        "robot must confirm the current order and stop at the end of base") break;
+                    entry->second.block(sent.error_message());
                     break;
                 case grpc::StatusCode::UNAVAILABLE:
                 case grpc::StatusCode::DEADLINE_EXCEEDED:
@@ -1574,11 +1690,8 @@ bool MissionRunner::queue_recovery_extension(const Mission& mission) {
     command.set_move_node_id("s0");
     command.set_revision(previous.revision() + 1);
     command.set_released_nodes(previous.total_nodes());
-    auto held = traffic_routes_.find(mission.robot_id);
-    if (held == traffic_routes_.end()) return false;
-    if (!queue_extension(command)) return false;
+    if (!queue_extension(command, std::move(permit.proposed))) return false;
     extensions_.at(mission.id).require_scope();
-    held->second = std::move(permit.proposed);
     return true;
 }
 
@@ -1676,6 +1789,7 @@ void MissionRunner::track_traffic(
 
     std::size_t released = progress.released_nodes();
     auto old = traffic_routes_.find(mission.robot_id);
+    bool pending_detour = false;
 
     if (old != traffic_routes_.end()) {
         const auto& held = old->second;
@@ -1687,7 +1801,12 @@ void MissionRunner::track_traffic(
                     "protected traffic map changed");
             }
 
-            released = std::max(released, held.nodes.size());
+            if (const auto pending = extensions_.find(mission.id); pending != extensions_.end()) {
+                const auto& request = pending->second.request();
+                pending_detour = request.has_replace_tail() &&
+                    request.move_node_id() == "s" + std::to_string(step) && progress.revision() < request.revision();
+            }
+            if (!pending_detour) released = std::max(released, held.nodes.size());
             next.reached = std::max(next.reached, held.reached);
         } else {
             const auto start = graph->find_node(nodes.front());
@@ -1739,6 +1858,15 @@ void MissionRunner::track_traffic(
         }
     }
 
+    if (pending_detour) {
+        const auto& held = old->second;
+        if (next.nodes.size() > held.nodes.size() || next.edges.size() > held.edges.size() ||
+            !std::equal(next.nodes.begin(), next.nodes.end(), held.nodes.begin()) ||
+            !std::equal(next.edges.begin(), next.edges.end(), held.edges.begin()))
+            throw std::runtime_error("protected prefix changed while waiting for detour");
+        // Старый статус проверяем по старому пути. Возможный новый участок сохраняем целиком.
+        return;
+    }
     if (old != traffic_routes_.end() &&
         old->second.key == next.key &&
         (!std::equal(
@@ -1909,6 +2037,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
                 if (progress.revision() !=
                         progress.confirmed_revision() ||
+                    progress.revision() == std::numeric_limits<std::uint32_t>::max() ||
                     !progress.update_rejected().empty() ||
                     progress.released_nodes() ==
                         progress.total_nodes()) {
@@ -1951,8 +2080,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     const auto use = map->second.find(graph->nodes[node].id);
                     return use == map->second.end() || use->second == mission->robot_id;
                 };
+                auto* detour_router = at_tail_boundary(*mission, plan, step, *graph)
+                    ? maps_.router(mission->map_id) : nullptr;
                 const auto allowed = traffic_gate_.plan_extension(
-                    *graph, occupants, held, wanted, can_wait);
+                    *graph, occupants, held, wanted, can_wait, detour_router);
 
                 if (allowed.reason.empty()) {
                     traffic_wait_reason_.erase(mission->id);
@@ -1965,28 +2096,34 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 }
 
                 if (!allowed.granted) continue;
-                wanted.nodes.resize(allowed.released_nodes);
-                wanted.edges.resize(allowed.released_nodes - 1);
-                const auto released = static_cast<std::uint32_t>(allowed.released_nodes);
-
                 dpv1::ExtendMissionRequest request;
                 request.set_mission_id(mission->id);
                 request.set_move_node_id("s" + std::to_string(step));
                 request.set_revision(progress.revision() + 1);
-                request.set_released_nodes(released);
+                request.set_released_nodes(static_cast<std::uint32_t>(allowed.released_nodes));
 
-                if (queue_extension(request)) {
-                    // Зафиксировать резерв до следующего await.
-                    static_assert(
-                        std::is_nothrow_move_assignable_v<
-                            traffic::ProtectedRoute>);
+                if (const auto& detour = allowed.detour) {
+                    // Из одного пути получаются и байты команды, и защищённые индексы.
+                    wanted.nodes.resize(old_size);
+                    wanted.edges.resize(old_size - 1);
+                    auto* tail = request.mutable_replace_tail();
+                    tail->set_from_index(static_cast<std::uint32_t>(old_size - 1));
+                    for (std::size_t i = 0; i < detour->edges.size(); ++i) {
+                        const auto node = detour->nodes[i + 1];
+                        const auto edge = detour->edges[i];
+                        *tail->add_nodes() = route_node(*graph, node, i + 1 == detour->edges.size());
+                        *tail->add_edges() = route_edge(graph->edges[edge]);
+                        wanted.nodes.push_back(node);
+                        wanted.edges.push_back(edge);
+                    }
+                } else {
+                    wanted.nodes.resize(allowed.released_nodes);
+                    wanted.edges.resize(allowed.released_nodes - 1);
+                }
 
-                    traffic_routes_.at(mission->robot_id) =
-                        std::move(wanted);
-
-                    spdlog::info(
-                        "[traffic] mission {}: reserved {}/{} nodes before extension",
-                        mission->id, released, progress.total_nodes());
+                if (queue_extension(request, std::move(wanted))) {
+                    spdlog::info("[traffic] mission {}: reserved {} nodes for {}",
+                                 mission->id, request.released_nodes(), allowed.detour ? "detour" : "extension");
                 }
 
                 break;
@@ -2025,7 +2162,8 @@ ControlCommandJournal::Handle MissionRunner::stage_command(
     if (!graph || graph->version != plan->second.traffic_version) {
         throw std::runtime_error("journal map version mismatch");
     }
-    // AddMission ещё не ушёл: защищаем его старт и фиксируем поколение.
+    // Для Add защищаем старт. Для продления сохраняем установленный резерв,
+    // включая возможный новый участок, пока робот подтверждает прежний путь.
     track_traffic(*mission, plan->second, static_cast<std::size_t>(step));
     const auto& held = traffic_routes_.at(mission->robot_id);
     json progress = json::array();
@@ -2082,6 +2220,26 @@ asio::awaitable<grpc::Status> MissionRunner::journaled_cancel(std::string id) {
     if (!journal_loaded_) {
         co_return grpc::Status{grpc::StatusCode::UNAVAILABLE, "command journal is loading"};
     }
+
+    ControlCommandJournal::Handle tail_write;
+    if (const auto plan = plans_.find(id); plan != plans_.end()) {
+        tail_write = plan->second.tail_write;
+        const auto pending = extensions_.find(id);
+        if (!tail_write && pending != extensions_.end() && pending->second.request().has_replace_tail() &&
+            pending->second.state() != ExtensionCommand::State::Confirmed) {
+            // Такой объезд существовал только в памяти. Снимок отмены берёт прежний резерв.
+            discard_unstaged_detour(*mission, pending->second.request());
+        }
+    }
+    if (tail_write) {
+        // Если запись объезда уже началась, сначала получаем её ACK для восстановления.
+        const auto saved_tail = co_await command_journal_.persist(tail_write);
+        if (!saved_tail.ok()) co_return saved_tail;
+        if (stopped_) co_return grpc::Status{grpc::StatusCode::CANCELLED, "control stopping"};
+        mission = missions_.find(id);
+        if (!mission || mission->finished()) co_return grpc::Status::OK;
+    }
+
     dpv1::CancelMissionRequest request;
     request.set_mission_id(id);
     ControlCommandJournal::Handle entry;

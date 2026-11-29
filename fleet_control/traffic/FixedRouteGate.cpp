@@ -31,9 +31,10 @@ GateResult FixedRouteGate::plan_extension(
     std::span<const TrafficOccupant> occupants,
     std::span<const ProtectedRoute> routes,
     const ProtectedRoute& wanted,
-    const CanWait& can_wait) const {
+    const CanWait& can_wait,
+    routing::Router* detour_router) const {
     return check_impl(graph, occupants, routes, wanted,
-                      RecoveryBounds{graph.map_id, graph.version, true, {}}, &can_wait);
+                      RecoveryBounds{graph.map_id, graph.version, true, {}}, &can_wait, detour_router);
 }
 
 GateResult FixedRouteGate::check_impl(
@@ -42,7 +43,8 @@ GateResult FixedRouteGate::check_impl(
     std::span<const ProtectedRoute> routes,
     const ProtectedRoute& wanted,
     const RecoveryBounds& recovery,
-    const CanWait* can_wait) const {
+    const CanWait* can_wait,
+    routing::Router* detour_router) const {
 
     if (!recovery.complete || recovery.map != graph.map_id ||
         recovery.version != graph.version) {
@@ -275,6 +277,20 @@ GateResult FixedRouteGate::check_impl(
             // i — число узлов перед конфликтом. Ищем границу назад,
             // пока она ещё удлиняет прежний base.
             while (i > old_size && !(*can_wait)(wanted.nodes[i - 1])) --i;
+            if (i == old_size && detour_router && old.reached + 1 == old_size) {
+                const auto free = [&](std::uint32_t edge, std::uint32_t to) {
+                    const auto lane = guard.owner(resources.lane_resource(edge));
+                    const auto node = guard.owner(resources.node_resource(to));
+                    return (!lane || *lane == robot) && (!node || *node == robot);
+                };
+                // Ищем свободный путь до той же физической точки прибытия.
+                const auto goal = wanted.nodes.back();
+                auto detour = detour_router->route(old.nodes.back(), std::span(&goal, 1), free);
+                if (detour && !detour->edges.empty() &&
+                    !guard.extend(robot, 1, detour->nodes, detour->edges)) {
+                    return {true, {}, old_size + detour->edges.size(), std::move(detour)};
+                }
+            }
             return {i > old_size, std::move(reason), i};
         }
         return {true, {}, wanted.nodes.size()};

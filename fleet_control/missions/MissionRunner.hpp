@@ -58,12 +58,6 @@ public:
     bool try_map_edit(const std::string& map);
 
     void end_map_edit(const std::string& map);
-    // До вызова traffic обязан захватить hard-ресурсы нового base.
-    // true — команда сохранена для отправки, НЕ подтверждение робота.
-    // false — сейчас нельзя принять команду; invalid_argument — неверные данные.
-    // При false/исключении вызывающий не должен слепо снимать резервы:
-    // необходимо согласовать их с уже выданным base.
-    bool queue_extension(const fms::dispatch::v1::ExtendMissionRequest& request);
 
     std::optional<ExtensionCommand::State> extension_state(const std::string& mission_id) const;
 
@@ -121,6 +115,8 @@ private:
     // Маршрут отправленной миссии
     struct Plan {
         std::uint32_t traffic_version = 0;
+        // Живёт от постановки записи до установки пути по подтверждённому прогрессу.
+        ControlCommandJournal::Handle tail_write;
         std::vector<fms::database::v1::ControlCommandRecord> restored_commands;
         struct Assessment { Mission request; recovery_assessment::LocalEvidence evidence; };
         mutable std::optional<Assessment> assessment;
@@ -182,10 +178,20 @@ private:
     asio::awaitable<void> restore_loop();
     asio::awaitable<void> uncertain_loop();
     asio::awaitable<void> extension_loop();
+    // Команда и проверенный резерв устанавливаются вместе до первого await.
+    bool queue_extension(const fms::dispatch::v1::ExtendMissionRequest& request,
+                         traffic::ProtectedRoute reserved);
+    bool at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
+                          const Graph& graph) const;
+    bool detour_ready(const Mission& mission, const Plan& plan,
+                      const fms::dispatch::v1::ExtendMissionRequest& request) const;
+    void discard_unstaged_detour(const Mission& mission,
+                                const fms::dispatch::v1::ExtendMissionRequest& request);
 
     void observe_extension(const fms::v1::MissionStatus& status);
 
-    void update_plan(Plan& plan, const fms::v1::MissionStatus& status);
+    void update_plan(Plan& plan, const fms::v1::MissionStatus& status,
+                     const ExtensionCommand* extension = nullptr);
 
     void on_update(const fms::dispatch::v1::MissionStatusUpdate& update);
     void reconcile(const fms::dispatch::v1::MissionSnapshot& snapshot);

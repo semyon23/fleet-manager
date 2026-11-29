@@ -75,6 +75,32 @@ void ExtensionCommand::observe(const fms::v1::MoveProgress &progress) {
         : State::RobotPending;
 }
 
+bool ExtensionCommand::install_tail(const fms::v1::MoveProgress& progress,
+                                    std::vector<std::string>& nodes,
+                                    std::vector<std::string>& edges) const {
+    if (!request_.has_replace_tail() || state_ != State::Confirmed ||
+        progress.revision() != request_.revision() || progress.confirmed_revision() != request_.revision() ||
+        progress.total_nodes() != total_nodes_ || progress.released_nodes() != released_nodes_ ||
+        progress.last_node_index() >= released_nodes_ || !progress.update_rejected().empty()) return false;
+
+    const auto& tail = request_.replace_tail();
+    const auto anchor = tail.from_index();
+    if (anchor >= nodes.size() || progress.last_node_index() < anchor ||
+        edges.size() + 1 != nodes.size()) return false;
+
+    // Префикс остаётся на своих индексах, весь новый остаток берём из отправленной команды.
+    std::vector<std::string> next_nodes(nodes.begin(), nodes.begin() + anchor + 1);
+    std::vector<std::string> next_edges(edges.begin(), edges.begin() + anchor);
+    for (const auto& node : tail.nodes()) next_nodes.push_back(node.node_id());
+    for (const auto& edge : tail.edges()) next_edges.push_back(edge.edge_id());
+    if (next_nodes.back() != nodes.back() || next_nodes[progress.last_node_index()] != progress.last_node_id())
+        return false;
+
+    nodes.swap(next_nodes);
+    edges.swap(next_edges);
+    return true;
+}
+
 const std::string &ExtensionCommand::reason() const {
     return reason_;
 }

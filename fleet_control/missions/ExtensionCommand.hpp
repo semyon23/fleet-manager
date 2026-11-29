@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "fleet_dispatch.pb.h"
 
@@ -32,6 +33,8 @@ public:
     const std::string& reason() const;
     void block(std::string reason);
     void observe(const fms::v1::MoveProgress& progress);
+    bool install_tail(const fms::v1::MoveProgress& progress,
+                      std::vector<std::string>& nodes, std::vector<std::string>& edges) const;
 
 
 private:

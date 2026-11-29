@@ -241,3 +241,39 @@ TEST_CASE("extension: tail update follows the new geometry", "[extension-command
     cmd.observe(next);
     CHECK(cmd.state() == ExtensionCommand::State::Confirmed);
 }
+
+TEST_CASE("A detour becomes the displayed route after robot confirmation", "[solo-detour]") {
+    auto saved = request();
+    auto previous = progress();
+    previous.set_last_node_index(1);
+    previous.set_waiting_for_release(true);
+    auto* tail = saved.mutable_replace_tail();
+    tail->set_from_index(1);
+    tail->add_nodes()->set_node_id("D");
+    tail->add_nodes()->set_node_id("C");
+    tail->add_edges()->set_edge_id("BD");
+    tail->add_edges()->set_edge_id("DC");
+    ExtensionCommand command(saved, previous);
+
+    std::vector<std::string> nodes{"A", "B", "X", "Y", "C"};
+    std::vector<std::string> edges{"AB", "BX", "XY", "YC"};
+    auto applied = progress(1, 0, 4);
+    applied.set_total_nodes(4);
+    applied.set_last_node_index(1);
+    applied.set_last_node_id("B");
+    command.observe(applied);
+    CHECK_FALSE(command.install_tail(applied, nodes, edges));
+    CHECK(nodes == std::vector<std::string>{"A", "B", "X", "Y", "C"});
+
+    // Ответ RPC может подтвердить команду раньше, чем старый статус дойдёт по стриму.
+    auto confirmed = applied;
+    confirmed.set_confirmed_revision(1);
+    command.observe(confirmed);
+    CHECK_FALSE(command.install_tail(applied, nodes, edges));
+
+    confirmed.set_last_node_index(2);
+    confirmed.set_last_node_id("D");
+    REQUIRE(command.install_tail(confirmed, nodes, edges));
+    CHECK(nodes == std::vector<std::string>{"A", "B", "D", "C"});
+    CHECK(edges == std::vector<std::string>{"AB", "BD", "DC"});
+}

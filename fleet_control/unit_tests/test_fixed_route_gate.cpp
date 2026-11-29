@@ -328,3 +328,78 @@ TEST_CASE("Assignment routes avoid closing a cycle of waits", "[assignment-deadl
         CHECK(nominal->nodes == ordinary);
     }
 }
+
+TEST_CASE("A stopped robot can bypass a blocked continuation", "[solo-detour]") {
+    auto g = graph();
+    g.nodes.push_back({"5"});
+    g.node_index.emplace("5", 5);
+    // Уже выдано 4→0. Номинально дальше через 1, объезд проходит через 2.
+    g.edges = {{"40", 4, 0, 1}, {"01", 0, 1, 1}, {"13", 1, 3, 1},
+               {"02", 0, 2, 3}, {"23", 2, 3, 3}, {"05", 0, 5, 1}, {"51", 5, 1, 1}};
+    routing::Router router(g, 1);
+    FixedRouteGate gate;
+    auto base = route("A", 4);
+    base.nodes.push_back(0);
+    base.edges.push_back(0);
+    base.reached = 1;
+    auto wanted = base;
+    wanted.nodes = {4, 0, 1, 3};
+    wanted.edges = {0, 1, 2};
+    std::vector<TrafficOccupant> robots{{"A", "test", "0", false, true},
+                                        {"B", "test", "1", true, false}};
+    const auto plan = [&] {
+        return gate.plan_extension(g, robots, std::span(&base, 1), wanted,
+                                   [](std::uint32_t) { return true; }, &router);
+    };
+
+    SECTION("both continuations are occupied") {
+        robots.push_back({"C", "test", "2", true, false});
+        const auto result = plan();
+        CHECK_FALSE(result.granted);
+        CHECK_FALSE(result.detour);
+        CHECK(result.reason == "node 1 is reserved by robot B");
+        return;
+    }
+    SECTION("the robot is still approaching its released boundary") {
+        base.reached = wanted.reached = 0;
+        robots[0].node = "4";
+        const auto result = plan();
+        CHECK_FALSE(result.granted);
+        CHECK_FALSE(result.detour);
+        return;
+    }
+    SECTION("there is a safe ordinary approach") {
+        wanted.nodes = {4, 0, 5, 1, 3};
+        wanted.edges = {0, 5, 6, 2};
+        const auto result = plan();
+        REQUIRE(result.granted);
+        CHECK(result.released_nodes == 3);
+        CHECK_FALSE(result.detour);
+        return;
+    }
+    SECTION("the original path can be released") {
+        robots[1].node = "5";
+        const auto result = plan();
+        REQUIRE(result.granted);
+        CHECK(result.released_nodes == 4);
+        CHECK_FALSE(result.detour);
+        return;
+    }
+
+    const auto result = plan();
+    REQUIRE(result.granted);
+    REQUIRE(result.detour);
+    CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 2, 3});
+    CHECK(result.detour->edges == std::vector<std::uint32_t>{3, 4});
+    CHECK(result.released_nodes == 4);
+    CHECK(base.nodes == std::vector<std::uint32_t>{4, 0});
+
+    // После записи проверяем именно выделенный путь на обновившемся снимке.
+    auto reserved = base;
+    reserved.nodes = {4, 0, 2, 3};
+    reserved.edges = {0, 3, 4};
+    robots.push_back({"C", "test", "2", true, false});
+    CHECK_FALSE(gate.check(g, robots, std::span(&reserved, 1), reserved).granted);
+    robots.back().node = "5";
+    CHECK(gate.check(g, robots, std::span(&reserved, 1), reserved).granted);
+}
