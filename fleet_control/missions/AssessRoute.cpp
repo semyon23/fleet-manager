@@ -85,6 +85,8 @@ MissionRunner::Assessment MissionRunner::assess_motion(const std::string& id, co
         }
         wanted.key = key + "0";
     } else {
+        // Даже смена одного горизонта с прежней base занимает следующую ревизию.
+        if (observed && observed->pending_tail) return deny("route replacement is awaiting confirmation");
         const bool streamed = traffic_snapshot_ && !checkpoint_jobs_.contains(id) &&
                               mission_stream_instance_ == inventory->instance_id();
         if ((!streamed && !observed) || mission->state != "RUNNING" || mission->robot_id != robot ||

@@ -872,7 +872,8 @@ void MissionRunner::reconcile(
 // Маршруты — ровно те, что ушли роботу: из миссии в dispatch, а не построенные заново (карта могла измениться).
 // Время шагов — по графу от начала до конца маршрута: нужно только для оценки «скоро свободен» (c1b)
 asio::awaitable<void> MissionRunner::restore(std::string mission_id, Job job, std::uint64_t epoch,
-                                           RecoveryCommands commands) {
+                                           RecoveryCommands commands,
+                                           std::optional<execution_recovery::Authority> authority) {
     if (stopped_) {
         co_return;
     }
@@ -896,7 +897,7 @@ asio::awaitable<void> MissionRunner::restore(std::string mission_id, Job job, st
         mission->finished() ||
         mission->state == "QUEUED" ||
         (!job && (plans_.contains(mission_id) || checkpoint_jobs_.contains(mission_id))) ||
-        (job && (!checkpoint_current(mission_id, job, epoch) || !traffic_snapshot_))) {
+        (job && (!authority || !checkpoint_current(mission_id, job, epoch) || !traffic_snapshot_))) {
         co_return;
     }
 
@@ -1043,17 +1044,19 @@ asio::awaitable<void> MissionRunner::restore(std::string mission_id, Job job, st
         const auto previous = plans_.find(mission_id);
         if (previous != plans_.end()) {
             const auto& old = previous->second;
-            if (plan.routes != old.routes || plan.edges != old.edges || plan.progress.size() != old.progress.size())
-                co_return;
+            if (plan.progress.size() != old.progress.size()) co_return;
             for (std::size_t i = 0; i < plan.progress.size(); ++i) {
                 const auto& p = plan.progress[i];
                 const auto& prior = old.progress[i];
                 if (p.revision() < prior.revision() || p.confirmed_revision() < prior.confirmed_revision() ||
                     p.last_node_index() < prior.last_node_index() || p.released_nodes() < prior.released_nodes())
                     co_return;
+                // Поздний ответ не может заменить геометрию той же ревизии.
+                if (p.revision() == prior.revision() &&
+                    (plan.routes[i] != old.routes[i] || plan.edges[i] != old.edges[i])) co_return;
             }
         }
-        if (!restore_journal_base(*mission, plan, live, commands)) co_return;
+        if (!restore_journal_base(*mission, plan, source, live, *authority)) co_return;
         if (job->assessment && job->proof_epoch == epoch &&
             job->proof_source_epoch == assessment_source_epoch_) {
             plan.restored_commands = std::move(commands);
@@ -1306,6 +1309,9 @@ asio::awaitable<void> MissionRunner::uncertain_loop() {
 
 bool MissionRunner::queue_extension(
     const dpv1::ExtendMissionRequest& request) {
+
+    // Обычная выдача резервирует префикс прежнего пути. Для объезда будет своя подготовка резерва.
+    if (request.has_replace_tail()) return false;
 
     Mission* mission = missions_.find(request.mission_id());
 
@@ -2147,206 +2153,39 @@ asio::awaitable<void> MissionRunner::journal_startup() {
 
 
 bool MissionRunner::restore_journal_base(
-    Mission& mission, Plan& plan, const fms1::MissionStatus& status,
-    const RecoveryCommands& commands) {
-    namespace db = fms::database::v1;
-
-    if (status.mission_id() != mission.id || status.robot_id() != mission.robot_id ||
-        (status.state() != fms1::MISSION_STATE_RUNNING &&
-         status.state() != fms1::MISSION_STATE_PAUSED) ||
-        mission.state == "CANCELING") {
+    Mission& mission, Plan& plan, const fms1::Mission& effective, const fms1::MissionStatus& status,
+    const execution_recovery::Authority& authority) {
+    if (mission.state == "CANCELING" || authority.add.attempt() != journal_attempt(mission.id))
         return false;
-    }
+    const auto step = execution_recovery::resumable_step(authority, effective, status);
+    if (!step || plan.traffic_version != authority.steps[*step].base.version) return false;
 
-    int current_step = 0;
-    while (current_step < static_cast<int>(plan.routes.size()) &&
-           status.current_node_id() != "s" + std::to_string(current_step)) ++current_step;
-    if (static_cast<std::size_t>(current_step) >= plan.routes.size()) {
-        return false;
-    }
-
-    const auto* graph = maps_.find(mission.map_id);
-    if (!graph || graph->version != plan.traffic_version) return false;
-
-    const auto attempt = journal_attempt(mission.id);
-    const db::ControlCommandRecord* add = nullptr;
-    std::map<std::string, const db::ControlCommandRecord*> extensions;
-
-    for (const auto& command : commands) {
-        if (command.attempt() != attempt) continue;
-        if (command.recovery_version() != 1 || command.robot_id() != mission.robot_id ||
-            command.map_id() != mission.map_id || command.map_version() != graph->version) {
-            return false;
-        }
-
-        switch (command.kind()) {
-            case db::CONTROL_COMMAND_KIND_ADD_MISSION:
-                if (add) return false;
-                add = &command;
-                break;
-            case db::CONTROL_COMMAND_KIND_EXTEND_MISSION: {
-                auto& latest = extensions[command.move_node_id()];
-                if (!latest || latest->revision() < command.revision()) latest = &command;
-                break;
-            }
-            default:
-                // Включая отмену, исход которой надо сверять отдельно.
-                return false;
+    // Предыдущие шаги сверка уже признала завершёнными. Прежний резерв убираем
+    // только если он относится к одному из этих шагов и совпадает с журналом.
+    auto old = traffic_routes_.find(mission.robot_id);
+    decltype(traffic_routes_)::node_type previous;
+    if (old != traffic_routes_.end()) {
+        const auto& held = old->second;
+        for (int i = 0; i < *step; ++i) {
+            const auto& saved = authority.steps[i].base;
+            if (held.key != saved.key) continue;
+            if (held.map != saved.map || held.version != saved.version ||
+                held.nodes.size() > saved.nodes.size() || held.edges.size() > saved.edges.size() ||
+                !std::equal(held.nodes.begin(), held.nodes.end(), saved.nodes.begin()) ||
+                !std::equal(held.edges.begin(), held.edges.end(), saved.edges.begin())) return false;
+            previous = traffic_routes_.extract(old);
+            break;
         }
     }
-
-    dpv1::AddMissionRequest original;
-    if (!add || !original.ParseFromString(add->request_proto()) ||
-        !original.has_mission()) {
-        return false;
-    }
-
-    const auto& saved_mission = original.mission();
-    if (saved_mission.mission_id() != mission.id ||
-        saved_mission.robot_id() != mission.robot_id ||
-        saved_mission.nodes_size() != static_cast<int>(plan.routes.size())) {
-        return false;
-    }
-
     try {
-        const auto add_snapshot = json::parse(add->recovery_json());
-        if (add_snapshot.at("routes") != json(plan.routes) ||
-            add_snapshot.at("edges") != json(plan.edges)) {
-            return false;
-        }
-
-        const db::ControlCommandRecord* current_command = nullptr;
-        for (int i = 0; i < saved_mission.nodes_size(); ++i) {
-            const auto step_id = std::format("s{}", i);
-            const auto& saved_step = saved_mission.nodes(i);
-            if (saved_step.id() != step_id || !saved_step.has_move()) return false;
-
-            const auto& move = saved_step.move();
-            const auto& nodes = plan.routes[i];
-            const auto& edges = plan.edges[i];
-            if (move.nodes_size() != static_cast<int>(nodes.size()) ||
-                move.edges_size() != static_cast<int>(edges.size()) ||
-                !move.has_released_nodes() || move.released_nodes() != 1) {
-                return false;
-            }
-            for (int j = 0; j < move.nodes_size(); ++j) {
-                if (move.nodes(j).node_id() != nodes[j]) return false;
-            }
-            for (int j = 0; j < move.edges_size(); ++j) {
-                if (move.edges(j).edge_id() != edges[j]) return false;
-            }
-
-            auto extension = extensions.find(step_id);
-            if (i > current_step) {
-                if (extension != extensions.end()) return false;
-                continue;
-            }
-
-            auto step = std::find_if(status.steps().begin(), status.steps().end(),
-                [&](const auto& item) { return item.node_id() == step_id; });
-            if (step == status.steps().end() || !step->has_move()) return false;
-
-            const auto& progress = step->move();
-            std::uint32_t revision = 0;
-            std::uint32_t released = 1;
-            if (extension != extensions.end()) {
-                const auto& command = *extension->second;
-                dpv1::ExtendMissionRequest request;
-                if (!request.ParseFromString(command.request_proto()) ||
-                    request.mission_id() != mission.id || request.move_node_id() != step_id ||
-                    request.revision() == 0 || request.revision() != command.revision() ||
-                    request.has_replace_tail() || !request.has_released_nodes()) {
-                    return false;
-                }
-                revision = request.revision();
-                released = request.released_nodes();
-                if (i == current_step) current_command = &command;
-                extensions.erase(extension);
-            }
-
-            if (released == 0 || released > nodes.size() ||
-                progress.total_nodes() != nodes.size() ||
-                progress.released_nodes() != released ||
-                progress.revision() != revision || progress.confirmed_revision() != revision ||
-                !progress.update_rejected().empty() ||
-                progress.last_node_index() >= released ||
-                progress.last_node_id() != nodes[progress.last_node_index()]) {
-                return false;
-            }
-            if (i < current_step &&
-                (step->state() != fms1::STEP_STATE_COMPLETED ||
-                 progress.last_node_index() + 1 != nodes.size())) {
-                return false;
-            }
-        }
-        if (!extensions.empty()) return false;
-
-        // В s0 есть снимок от Add. Для последующих шагов без Extend
-        // исходная команда Add явно разрешает единственный стартовый узел.
-        const auto* base_command = current_command ? current_command :
-                                   (current_step == 0 ? add : nullptr);
-        if (base_command) {
-            const auto snapshot = json::parse(base_command->recovery_json());
-            const auto& base = snapshot.at("protectedBase");
-            const auto& progress = plan.progress.at(current_step);
-            const auto& nodes = plan.routes.at(current_step);
-            const auto& edges = plan.edges.at(current_step);
-            const auto expected_key = mission.id + "/" + std::to_string(attempt)
-                                    + "/s" + std::to_string(current_step);
-
-            const auto saved_nodes = base.at("nodes").get<std::vector<std::uint32_t>>();
-            const auto saved_edges = base.at("edges").get<std::vector<std::uint32_t>>();
-            if (base.at("robot") != mission.robot_id || base.at("map") != mission.map_id ||
-                base.at("version") != graph->version || base.at("key") != expected_key ||
-                saved_nodes.empty() || saved_nodes.size() != progress.released_nodes() ||
-                saved_edges.size() != saved_nodes.size() - 1 ||
-                base.at("reached").get<std::uint64_t>() > progress.last_node_index()) {
-                return false;
-            }
-
-            for (std::size_t i = 0; i < saved_nodes.size(); ++i) {
-                const auto node = graph->find_node(nodes[i]);
-                if (!node || *node != saved_nodes[i]) return false;
-            }
-            for (std::size_t i = 0; i < saved_edges.size(); ++i) {
-                const auto index = saved_edges[i];
-                if (index >= graph->edges.size()) return false;
-                const auto& edge = graph->edges[index];
-                if (edge.id != edges[i] || edge.from != saved_nodes[i] ||
-                    edge.to != saved_nodes[i + 1]) {
-                    return false;
-                }
-            }
-        }
-
-        // Every preceding step above has confirmed completion across its entire grant.
-        // A warm control may still own its last observed prefix from an earlier step.
-        auto old = traffic_routes_.find(mission.robot_id);
-        decltype(traffic_routes_)::node_type previous;
-        if (old != traffic_routes_.end()) {
-            for (int i = 0; i < current_step; ++i) {
-                if (old->second.key != mission.id + "/" + std::to_string(attempt) + "/s" + std::to_string(i))
-                    continue;
-                if (old->second.map != graph->map_id || old->second.version != graph->version ||
-                    old->second.nodes.size() > plan.routes[i].size()) return false;
-                for (std::size_t j = 0; j < old->second.nodes.size(); ++j) {
-                    if (graph->find_node(plan.routes[i][j]) != old->second.nodes[j]) return false;
-                    if (j && (old->second.edges.at(j-1) >= graph->edges.size() ||
-                        graph->edges[old->second.edges[j-1]].id != plan.edges[i][j-1])) return false;
-                }
-                previous = traffic_routes_.extract(old);
-                break;
-            }
-        }
-        try {
-            track_traffic(mission, plan, static_cast<std::size_t>(current_step));
-        } catch (...) {
-            if (!previous.empty()) traffic_routes_.insert(std::move(previous));
-            throw;
-        }
+        track_traffic(mission, plan, static_cast<std::size_t>(*step));
         return true;
     } catch (const std::exception& error) {
+        if (!previous.empty()) traffic_routes_.insert(std::move(previous));
         spdlog::warn("[journal] cannot restore mission {}: {}", mission.id, error.what());
         return false;
+    } catch (...) {
+        if (!previous.empty()) traffic_routes_.insert(std::move(previous));
+        throw;
     }
 }

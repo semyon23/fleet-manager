@@ -2,6 +2,8 @@
 #include "missions/RecoveryAssessment.hpp"
 #include "fleet/Availability.hpp"
 #include <algorithm>
+#include <cmath>
+#include <iterator>
 #include <map>
 #include <google/protobuf/util/message_differencer.h>
 
@@ -11,12 +13,12 @@ namespace db = fms::database::v1;
 namespace dp = fms::dispatch::v1;
 namespace fms1 = fms::v1;
 using nlohmann::json;
+using google::protobuf::util::MessageDifferencer;
 
-bool snapshot_matches(const Command& cmd, const Grant& grant) {
-    const auto snapshot = json::parse(cmd.recovery_json());
+bool snapshot_matches(const json& snapshot, std::uint32_t attempt, const Grant& grant) {
     const auto& base = snapshot.at("protectedBase");
     const auto& route = grant.base;
-    return snapshot.at("version") == 1 && snapshot.at("attempt") == cmd.attempt() &&
+    return snapshot.at("version") == 1 && snapshot.at("attempt") == attempt &&
            snapshot.at("mapVersion") == route.version && base.at("robot") == route.robot &&
            base.at("key") == route.key && base.at("map") == route.map &&
            base.at("version") == route.version && base.at("nodes") == route.nodes &&
@@ -24,11 +26,11 @@ bool snapshot_matches(const Command& cmd, const Grant& grant) {
            base.at("reached").get<std::uint64_t>() < route.nodes.size();
 }
 
-bool set_prefix(Grant& grant, const fms1::MoveStep& move, const Graph& graph,
+bool set_prefix(traffic::ProtectedRoute& route, const fms1::MoveStep& move, const Graph& graph,
                 std::uint32_t count) {
-    if (!count || count < grant.base.nodes.size() || count > static_cast<unsigned>(move.nodes_size()))
+    if (!count || count < route.nodes.size() || count > static_cast<unsigned>(move.nodes_size()))
         return false;
-    for (auto i = grant.base.nodes.size(); i < count; ++i) {
+    for (auto i = route.nodes.size(); i < count; ++i) {
         const auto& n = move.nodes(static_cast<int>(i));
         const auto v = graph.find_node(n.node_id());
         if (!v || n.map_id() != graph.map_id || n.x() != graph.nodes[*v].x || n.y() != graph.nodes[*v].y)
@@ -38,10 +40,10 @@ bool set_prefix(Grant& grant, const fms1::MoveStep& move, const Graph& graph,
             const auto pos = graph.edge_index.find(eid);
             if (pos == graph.edge_index.end() || pos->second >= graph.edges.size()) return false;
             const auto& edge = graph.edges[pos->second];
-            if (edge.id != eid || edge.from != grant.base.nodes.back() || edge.to != *v) return false;
-            grant.base.edges.push_back(pos->second);
+            if (edge.id != eid || edge.from != route.nodes.back() || edge.to != *v) return false;
+            route.edges.push_back(pos->second);
         }
-        grant.base.nodes.push_back(*v);
+        route.nodes.push_back(*v);
     }
     return true;
 }
@@ -53,6 +55,62 @@ bool compatible_progress(const fms1::MoveProgress& p, const fms1::MoveStep& move
            p.last_node_index() < p.released_nodes() &&
            p.last_node_id() == move.nodes(static_cast<int>(p.last_node_index())).node_id() &&
            p.confirmed_revision() <= p.revision() && p.revision() <= grant.revision;
+}
+
+bool replay_tail(fms1::MoveStep& move, const dp::RouteTail& tail, const Graph& graph,
+                 std::size_t issued, std::size_t reached) {
+    const auto total = static_cast<std::size_t>(move.nodes_size());
+    if (issued >= total || tail.from_index() < issued - 1 || tail.from_index() >= total ||
+        tail.nodes_size() != tail.edges_size() || reached != issued - 1) return false;
+
+    const auto has_actions = [](const auto& item) { return !item.actions().empty(); };
+    if (std::ranges::any_of(move.nodes(), has_actions) || std::ranges::any_of(move.edges(), has_actions))
+        return false;
+    for (const auto& node : tail.nodes()) {
+        if (has_actions(node) || !std::isfinite(node.theta()) ||
+            !std::isfinite(node.allowed_deviation_xy()) || node.allowed_deviation_xy() < 0 ||
+            !std::isfinite(node.allowed_deviation_theta()) || node.allowed_deviation_theta() < 0)
+            return false;
+    }
+    for (const auto& edge : tail.edges()) {
+        if (has_actions(edge) || !std::isfinite(edge.orientation()) ||
+            (edge.has_maximum_speed() && (!std::isfinite(edge.maximum_speed()) || edge.maximum_speed() <= 0)))
+            return false;
+    }
+
+    // Узел стыка и выданные рёбра остаются на исходных индексах.
+    const auto goal = move.nodes(move.nodes_size() - 1);
+    const int anchor = static_cast<int>(tail.from_index());
+    move.mutable_nodes()->DeleteSubrange(anchor + 1, move.nodes_size() - anchor - 1);
+    move.mutable_edges()->DeleteSubrange(anchor, move.edges_size() - anchor);
+    move.mutable_nodes()->MergeFrom(tail.nodes());
+    move.mutable_edges()->MergeFrom(tail.edges());
+    traffic::ProtectedRoute geometry;
+    return MessageDifferencer::Equals(goal, move.nodes(move.nodes_size() - 1)) &&
+           set_prefix(geometry, move, graph, move.nodes_size());
+}
+
+bool matches_route(const Authority& a, const fms1::Mission& effective, const fms1::MissionStatus& status) {
+    auto expected = a.add.mission();
+    if (effective.nodes_size() != expected.nodes_size() || status.steps_size() != expected.nodes_size() ||
+        a.steps.size() != static_cast<std::size_t>(expected.nodes_size()))
+        return false;
+    for (int i = 0; i < expected.nodes_size(); ++i) {
+        auto* node = expected.mutable_nodes(i);
+        const auto& step = status.steps(i);
+        const auto& grant = a.steps[i];
+        const auto revision = step.move().revision();
+        if (step.node_id() != node->id() || revision > grant.revision) return false;
+        const auto released = grant.released_by_revision[revision];
+        if (step.has_move() && step.move().released_nodes() != released) return false;
+
+        // Dispatch может ещё видеть предыдущую ревизию. Сверяем именно её путь.
+        const auto tail = grant.tails.upper_bound(revision);
+        auto* move = node->mutable_move();
+        if (tail != grant.tails.begin()) *move = std::prev(tail)->second;
+        move->set_released_nodes(released);
+    }
+    return MessageDifferencer::Equals(effective, expected);
 }
 } // namespace
 
@@ -121,7 +179,7 @@ std::optional<Authority> read_authority(const Mission& mission, const Graph& gra
                 if (paths[i][j] != move.nodes(j).node_id() ||
                     (j && links[i][j - 1] != move.edges(j - 1).edge_id())) return {};
             }
-            Grant geometry;
+            traffic::ProtectedRoute geometry;
             if (!set_prefix(geometry, move, graph, move.nodes_size())) return {};
             const auto goal = graph.find_node(mission.steps[i].node_id);
             const auto dest = graph.find_node(move.nodes(move.nodes_size()-1).node_id());
@@ -133,19 +191,32 @@ std::optional<Authority> read_authority(const Mission& mission, const Graph& gra
             g.base.map = mission.map_id;
             g.base.version = graph.version;
             g.base.key = mission.id + "/" + std::to_string(attempt) + "/" + sid;
-            if (!set_prefix(g, move, graph, 1) || (i == 0 && !snapshot_matches(*add, g))) return {};
+            if (!set_prefix(g.base, move, graph, 1) || (i == 0 && !snapshot_matches(saved, attempt, g))) return {};
+            const auto* route = &move;
             if (const auto it = extensions.find(sid); it != extensions.end()) {
                 for (const auto& [rev, cmd] : it->second) {
                     dp::ExtendMissionRequest req;
                     if (rev != g.revision + 1 || !req.ParseFromString(cmd->request_proto()) ||
                         req.mission_id() != mission.id || req.move_node_id() != sid ||
-                        req.revision() != rev || req.has_replace_tail() || !req.has_released_nodes() ||
-                        req.released_nodes() <= g.base.nodes.size() ||
-                        !set_prefix(g, move, graph, req.released_nodes()) || !snapshot_matches(*cmd, g))
+                        req.revision() != rev)
                         return {};
+
+                    const auto snapshot = json::parse(cmd->recovery_json());
+                    const auto reached = snapshot.at("protectedBase").at("reached").get<std::size_t>();
+                    const auto issued = g.released_by_revision.back();
+                    const auto released = req.has_released_nodes() ? req.released_nodes() : issued;
+                    if (req.has_replace_tail()) {
+                        auto replacement = *route;
+                        if (!replay_tail(replacement, req.replace_tail(), graph, issued, reached)) return {};
+                        route = &g.tails.emplace(rev, std::move(replacement)).first->second;
+                    } else if (released <= issued) {
+                        return {};
+                    }
+                    // Даже без ответа от dispatch сохраняем весь новый выданный префикс.
+                    if (reached < g.base.reached || !set_prefix(g.base, *route, graph, released) ||
+                        !snapshot_matches(snapshot, attempt, g)) return {};
                     g.revision = rev;
-                    const auto reached = json::parse(cmd->recovery_json()).at("protectedBase").at("reached").get<size_t>();
-                    if (reached < g.base.reached) return {};
+                    g.released_by_revision.push_back(released);
                     g.base.reached = reached;
                 }
                 extensions.erase(it);
@@ -153,9 +224,10 @@ std::optional<Authority> read_authority(const Mission& mission, const Graph& gra
         }
         if (!extensions.empty()) return {};
         if (cancel) {
-            auto held = std::ranges::find_if(a.steps, [&](const Grant& g) { return snapshot_matches(*cancel, g); });
+            const auto snapshot = json::parse(cancel->recovery_json());
+            auto held = std::ranges::find_if(a.steps, [&](const Grant& g) { return snapshot_matches(snapshot, attempt, g); });
             if (held == a.steps.end()) return {};
-            const auto reached = json::parse(cancel->recovery_json()).at("protectedBase").at("reached").get<std::size_t>();
+            const auto reached = snapshot.at("protectedBase").at("reached").get<std::size_t>();
             held->base.reached = std::max(held->base.reached, reached);
             a.cancel = true;
         }
@@ -166,24 +238,38 @@ std::optional<Authority> read_authority(const Mission& mission, const Graph& gra
 }
 
 bool matches_execution(const Authority& a, const Checkpoint& cp) {
-    using google::protobuf::util::MessageDifferencer;
     dp::AddMissionRequest receipt;
-    if (cp.accepted_add().empty() || !receipt.ParseFromString(cp.accepted_add()) ||
-        !MessageDifferencer::Equals(receipt, a.add) || !cp.has_executed_mission()) return false;
-    auto effective = cp.executed_mission();
-    if (effective.nodes_size() != static_cast<int>(a.steps.size()) ||
-        cp.status().steps_size() != effective.nodes_size()) return false;
+    return !cp.accepted_add().empty() && receipt.ParseFromString(cp.accepted_add()) &&
+           MessageDifferencer::Equals(receipt, a.add) && cp.has_executed_mission() &&
+           matches_route(a, cp.executed_mission(), cp.status());
+}
+
+std::optional<int> resumable_step(const Authority& a, const fms1::Mission& effective,
+                                  const fms1::MissionStatus& status) {
+    if (a.cancel || status.mission_id() != effective.mission_id() || status.robot_id() != effective.robot_id() ||
+        (status.state() != fms1::MISSION_STATE_RUNNING && status.state() != fms1::MISSION_STATE_PAUSED) ||
+        !matches_route(a, effective, status)) return {};
+
+    int index = 0;
+    while (index < effective.nodes_size() && effective.nodes(index).id() != status.current_node_id()) ++index;
+    if (index == effective.nodes_size()) return {};
     for (int i = 0; i < effective.nodes_size(); ++i) {
-        auto* node = effective.mutable_nodes(i);
-        if (!node->has_move() || cp.status().steps(i).node_id() != node->id()) return false;
-        auto* move = node->mutable_move();
-        if (!move->has_released_nodes() || move->released_nodes() == 0 ||
-            move->released_nodes() > a.steps[i].base.nodes.size()) return false;
-        if (cp.status().steps(i).has_move() &&
-            cp.status().steps(i).move().released_nodes() != move->released_nodes()) return false;
-        move->set_released_nodes(a.add.mission().nodes(i).move().released_nodes());
+        const auto& grant = a.steps[i];
+        if (i > index) {
+            if (grant.revision) return {};
+            continue;
+        }
+        const auto& step = status.steps(i);
+        const auto& p = step.move();
+        const auto& move = effective.nodes(i).move();
+        // Пока робот не подтвердил последнюю возможную выдачу, резерв не сужаем.
+        if (!step.has_move() || !compatible_progress(p, move, grant) ||
+            p.revision() != grant.revision || p.confirmed_revision() != grant.revision ||
+            !p.update_rejected().empty() || p.last_node_index() < grant.base.reached ||
+            (i < index && (step.state() != fms1::STEP_STATE_COMPLETED ||
+                           p.last_node_index() + 1 != p.total_nodes()))) return {};
     }
-    return MessageDifferencer::Equals(effective, a.add.mission());
+    return index;
 }
 
 std::optional<ObservedMove> observe_move(const Checkpoint& cp, const dp::GetMissionRequest& request,
@@ -327,7 +413,7 @@ Decision terminal(const Authority& a, const Graph& graph, const Checkpoint& cp) 
             continue;
         }
         const auto& p = st.move();
-        if (!compatible_progress(p, n.move(), g)) return {};
+        if (!compatible_progress(p, cp.executed_mission().nodes(i).move(), g)) return {};
         if (st.state() != fms1::STEP_STATE_COMPLETED || p.waiting_for_release() ||
             !std::ranges::all_of(st.actions(), [](const auto& act) { return act.status() == fms1::ACTION_STATUS_FINISHED; }) ||
             p.confirmed_revision() != g.revision ||

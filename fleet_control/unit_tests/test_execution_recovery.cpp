@@ -178,3 +178,133 @@ TEST_CASE("After handoff B is free and a second robot still cannot enter C", "[e
     ++g.version;
     CHECK_FALSE(final.stopped_on_node(g, &trip.robot));
 }
+
+TEST_CASE("Control recovers a replacement by the last applied revision", "[control-tail-recovery]") {
+    Trip trip;
+    auto& graph = trip.graph;
+    graph.node_index["D"] = 2;
+    graph.nodes.push_back({"D", 3, 4});
+    for (const auto& edge : std::vector<GraphEdge>{{"BD", 0, 2, 5}, {"DC", 2, 1, 6}, {"CD", 1, 2, 6}, {"DB", 2, 0, 5}}) {
+        graph.edge_index[edge.id] = graph.edges.size();
+        graph.edges.push_back(edge);
+    }
+    auto& executed = *trip.cp.mutable_executed_mission();
+    executed = trip.add.mission();
+    auto& status = *trip.cp.mutable_status();
+    trip.cp.set_kind(Checkpoint::ACTIVE);
+    trip.cp.set_grant_update(0);
+    status.set_state(t::MISSION_STATE_RUNNING);
+    status.set_current_node_id("s0");
+    auto& step = *status.mutable_steps(0);
+    step.set_state(t::STEP_STATE_RUNNING);
+    auto& p = *step.mutable_move();
+    p.set_revision(0);
+    p.set_confirmed_revision(0);
+    p.set_released_nodes(1);
+    p.set_last_node_index(0);
+    p.set_last_node_id("B");
+    p.set_waiting_for_release(true);
+
+    // В БД control уже есть объезд B–D–C, но до C пока разрешения нет.
+    dp::ExtendMissionRequest edit;
+    edit.set_mission_id("trip");
+    edit.set_move_node_id("s0");
+    edit.set_revision(1);
+    edit.set_released_nodes(2);
+    auto& tail = *edit.mutable_replace_tail();
+    tail.set_from_index(0);
+    auto* d = tail.add_nodes();
+    d->set_node_id("D");
+    d->set_map_id("map");
+    d->set_x(3);
+    d->set_y(4);
+    *tail.add_nodes() = executed.nodes(0).move().nodes(1);
+    tail.add_edges()->set_edge_id("BD");
+    tail.add_edges()->set_edge_id("DC");
+    trip.snapshot["protectedBase"]["nodes"] = {0, 2};
+    trip.snapshot["protectedBase"]["edges"] = {2};
+
+    SECTION("an edge in the new horizon must connect its two nodes") {
+        tail.mutable_edges(1)->set_edge_id("CB");
+        trip.journal[1].set_request_proto(edit.SerializeAsString());
+        trip.journal[1].set_recovery_json(trip.snapshot.dump());
+        CHECK_FALSE(trip.authority());
+        return;
+    }
+    SECTION("the destination cannot change") {
+        *tail.mutable_nodes(1) = executed.nodes(0).move().nodes(0);
+        tail.mutable_edges(1)->set_edge_id("DB");
+        trip.journal[1].set_request_proto(edit.SerializeAsString());
+        trip.journal[1].set_recovery_json(trip.snapshot.dump());
+        CHECK_FALSE(trip.authority());
+        return;
+    }
+    trip.journal[1].set_request_proto(edit.SerializeAsString());
+    trip.journal[1].set_recovery_json(trip.snapshot.dump());
+    const auto pending = trip.authority();
+    REQUIRE(pending);
+    CHECK(execution_recovery::matches_execution(*pending, trip.cp));
+    CHECK_FALSE(execution_recovery::resumable_step(*pending, executed, status));
+    const auto& held = pending->steps[0].base;
+    CHECK(held.nodes == std::vector<std::uint32_t>{0, 2});
+    CHECK(held.edges == std::vector<std::uint32_t>{2});
+    traffic::ProtectedRoute crossing{"other", "next/0/s0", "map", 7, {1, 2}, {4}, 0};
+    CHECK_FALSE(traffic::FixedRouteGate{}.check(graph, {}, std::span(&held, 1), crossing).granted);
+
+    auto* move = executed.mutable_nodes(0)->mutable_move();
+    move->mutable_nodes()->RemoveLast();
+    move->mutable_nodes()->MergeFrom(tail.nodes());
+    move->mutable_edges()->Clear();
+    move->mutable_edges()->MergeFrom(tail.edges());
+    move->set_released_nodes(2);
+    p.set_total_nodes(3);
+    p.set_released_nodes(2);
+    p.set_revision(1);
+    trip.cp.set_grant_update(1);
+    CHECK(execution_recovery::matches_execution(*pending, trip.cp));
+    CHECK_FALSE(execution_recovery::resumable_step(*pending, executed, status));
+
+    p.set_confirmed_revision(1);
+    p.set_last_node_index(1);
+    p.set_last_node_id("D");
+    REQUIRE(execution_recovery::resumable_step(*pending, executed, status) == 0);
+
+    SECTION("different serialized geometry at the same revision is rejected") {
+        move->mutable_nodes(1)->set_y(5);
+        CHECK_FALSE(execution_recovery::matches_execution(*pending, trip.cp));
+        return;
+    }
+
+    // После восстановления обычное продление берёт ребро DC из нового маршрута.
+    dp::ExtendMissionRequest extend;
+    extend.set_mission_id("trip");
+    extend.set_move_node_id("s0");
+    extend.set_revision(2);
+    extend.set_released_nodes(3);
+    trip.snapshot["protectedBase"]["nodes"] = {0, 2, 1};
+    trip.snapshot["protectedBase"]["edges"] = {2, 3};
+    trip.snapshot["protectedBase"]["reached"] = 1;
+    trip.record(db::CONTROL_COMMAND_KIND_EXTEND_MISSION, extend.SerializeAsString());
+    trip.journal.back().set_move_node_id("s0");
+    trip.journal.back().set_revision(2);
+
+    move->set_released_nodes(3);
+    trip.cp.set_kind(Checkpoint::CONFIRMED_TERMINAL);
+    trip.cp.set_grant_update(2);
+    p.set_revision(2);
+    p.set_confirmed_revision(2);
+    p.set_released_nodes(3);
+    p.set_last_node_index(2);
+    p.set_last_node_id("C");
+    p.set_waiting_for_release(false);
+    status.clear_current_node_id();
+    status.set_state(t::MISSION_STATE_COMPLETED);
+    step.set_state(t::STEP_STATE_COMPLETED);
+    trip.robot.mutable_observed_order()->set_update_id(2);
+    trip.robot.mutable_observed_order()->set_node_sequence(4);
+    const auto final = trip.decide();
+    REQUIRE(final.terminal);
+    REQUIRE(final.held);
+    CHECK(final.held->edges == std::vector<std::uint32_t>{2, 3});
+    CHECK(final.stopped_on_node(graph, &trip.robot));
+}

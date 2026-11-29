@@ -37,6 +37,7 @@ public:
 private:
     fms::dispatch::v1::ExtendMissionRequest request_;
     std::uint32_t total_nodes_ = 0;
+    std::uint32_t released_nodes_ = 0;
     State state_ = State::DispatchPending;
     std::string reason_;
     bool scoped_ = false;

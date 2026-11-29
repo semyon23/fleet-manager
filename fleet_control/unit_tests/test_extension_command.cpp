@@ -200,3 +200,44 @@ TEST_CASE(
         ExtensionCommand(r, p),
         std::invalid_argument);
 }
+
+TEST_CASE("extension: tail update follows the new geometry", "[extension-command]") {
+    auto saved = request();
+    auto at_boundary = progress();
+    at_boundary.set_last_node_index(1);
+    at_boundary.set_waiting_for_release(true);
+    auto* tail = saved.mutable_replace_tail();
+    tail->set_from_index(1);
+    tail->add_nodes()->set_node_id("D");
+    tail->add_nodes()->set_node_id("C");
+    tail->add_edges()->set_edge_id("BD");
+    tail->add_edges()->set_edge_id("DC");
+
+    std::uint32_t released = 4;
+    SECTION("a tail-only change keeps the existing grant") {
+        saved.clear_released_nodes();
+        released = 2;
+    }
+    SECTION("the robot has not reached the last issued node") {
+        at_boundary.set_last_node_index(0);
+        CHECK_THROWS_AS(ExtensionCommand(saved, at_boundary), std::invalid_argument);
+        return;
+    }
+    SECTION("an update cannot remove an issued node") {
+        tail->set_from_index(0);
+        CHECK_THROWS_AS(ExtensionCommand(saved, at_boundary), std::invalid_argument);
+        return;
+    }
+
+    ExtensionCommand cmd(saved, at_boundary);
+    cmd.observe(at_boundary);
+    CHECK(cmd.state() == ExtensionCommand::State::DispatchPending);
+    CHECK(cmd.request().SerializeAsString() == saved.SerializeAsString());
+    auto next = progress(1, 0, released);
+    next.set_total_nodes(4); // Точка стыка остаётся под индексом 1, за ней два узла.
+    cmd.observe(next);
+    CHECK(cmd.state() == ExtensionCommand::State::RobotPending);
+    next.set_confirmed_revision(1);
+    cmd.observe(next);
+    CHECK(cmd.state() == ExtensionCommand::State::Confirmed);
+}

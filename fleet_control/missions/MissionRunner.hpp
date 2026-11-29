@@ -168,14 +168,16 @@ private:
     using Job = std::shared_ptr<CheckpointJob>;
     void queue_checkpoint(const std::string& id);
     asio::awaitable<void> observe_checkpoint(const std::string& id, const Job& job,
-        std::uint64_t epoch, const execution_recovery::Checkpoint& cp, const RecoveryCommands& journal);
+        std::uint64_t epoch, const execution_recovery::Checkpoint& cp, const RecoveryCommands& journal,
+        const execution_recovery::Authority& authority);
     const execution_recovery::ObservedMove* scoped_progress(const Mission& mission) const;
     bool checkpoint_current(const std::string& id, const Job& job, std::uint64_t epoch) const;
     asio::awaitable<void> checkpoint_loop();
     asio::awaitable<void> recover_checkpoint(std::string id, Job job, std::uint64_t epoch);
     asio::awaitable<void> handoff_checkpoint(std::string id, Job job, std::uint64_t epoch);
     asio::awaitable<void> restore(std::string mission_id, Job job = {}, std::uint64_t epoch = 0,
-                                  RecoveryCommands commands = {});
+                                  RecoveryCommands commands = {},
+                                  std::optional<execution_recovery::Authority> authority = std::nullopt);
     void request_restore(const std::string& mission_id);
     asio::awaitable<void> restore_loop();
     asio::awaitable<void> uncertain_loop();
@@ -249,7 +251,8 @@ private:
     asio::awaitable<grpc::Status> journaled_cancel(std::string id);
     asio::awaitable<void> journal_startup();
 
-    bool restore_journal_base(Mission& mission, Plan& plan, const fms::v1::MissionStatus& status, const RecoveryCommands& commands);
+    bool restore_journal_base(Mission& mission, Plan& plan, const fms::v1::Mission& effective,
+                              const fms::v1::MissionStatus& status, const execution_recovery::Authority& authority);
 
     std::map<std::string, Job> checkpoint_jobs_;
     asio::steady_timer checkpoint_timer_;

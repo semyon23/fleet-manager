@@ -162,7 +162,8 @@ std::optional<recovery_assessment::Local> MissionRunner::assessment_evidence(con
 // Bind the observation to the checkpoint epoch. An extension consumes it only
 // after reassessing the complete fleet and the traffic reservation.
 asio::awaitable<void> MissionRunner::observe_checkpoint(const std::string& id, const Job& job,
-    std::uint64_t epoch, const execution_recovery::Checkpoint& cp, const RecoveryCommands& journal) {
+    std::uint64_t epoch, const execution_recovery::Checkpoint& cp, const RecoveryCommands& journal,
+    const execution_recovery::Authority& authority) {
     const auto* view = current_inventory();
     if (!view || view->state() != Inventory::READY || !view->has_live_restrictions() ||
         !traffic_availability_ || !job->assessment || job->assessment->steps.empty()) co_return;
@@ -216,6 +217,8 @@ asio::awaitable<void> MissionRunner::observe_checkpoint(const std::string& id, c
         }
     }
     if (!move || move->step < m->current_step.value_or(0)) co_return;
+    const auto& tails = authority.steps[move->step].tails;
+    move->pending_tail = tails.upper_bound(move->progress.confirmed_revision()) != tails.end();
     const auto old = plans_.find(id);
     if (old != plans_.end() && move->step < static_cast<int>(old->second.progress.size())) {
         const auto& prior = old->second.progress[move->step];
@@ -224,15 +227,21 @@ asio::awaitable<void> MissionRunner::observe_checkpoint(const std::string& id, c
             move->progress.released_nodes() < prior.released_nodes()) co_return;
     }
     if (old != plans_.end() && recovery_move(*m) && move->step == 0) {
-        // The Add response can precede the first running status. Accept only
-        // the status whose route, step, attempt and robot we just verified.
-        uncertain_.erase(id);
-        update_plan(old->second, reply.status());
-        observe_extension(reply.status());
-        if (m->state == "ASSIGNED" || !m->current_step || m->step_states.empty() ||
-            m->step_states.front().state != "RUNNING") {
-            copy_status(*m, reply.status());
-            missions_.changed(*m, "running move confirmed by robot during recovery");
+        const auto& path = reply.mission().nodes(0).move();
+        auto& plan = old->second;
+        // Прогресс новой геометрии доступен для просмотра. Старый план им не обновляем.
+        if (std::ranges::equal(plan.routes.front(), path.nodes(),
+                              [](const auto& id, const auto& node) { return id == node.node_id(); }) &&
+            std::ranges::equal(plan.edges.front(), path.edges(),
+                              [](const auto& id, const auto& edge) { return id == edge.edge_id(); })) {
+            uncertain_.erase(id);
+            update_plan(plan, reply.status());
+            observe_extension(reply.status());
+            if (m->state == "ASSIGNED" || !m->current_step || m->step_states.empty() ||
+                m->step_states.front().state != "RUNNING") {
+                copy_status(*m, reply.status());
+                missions_.changed(*m, "running move confirmed by robot during recovery");
+            }
         }
     }
     job->observed = std::move(move);
@@ -427,11 +436,11 @@ asio::awaitable<void> MissionRunner::recover_checkpoint(std::string id, Job job,
         // A durable ACTIVE may precede MQTT. Only the live view may resume execution.
         if (auth->cancel) job->observed_until = {};
         if (active && !traffic_snapshot_ && refresh.checked && !auth->cancel)
-            co_await observe_checkpoint(id, job, epoch, cp, commands);
+            co_await observe_checkpoint(id, job, epoch, cp, commands, *auth);
         else if (active && traffic_snapshot_ && live != waiting_plans_.end() &&
             (live->second.state() == types::MISSION_STATE_RUNNING ||
              live->second.state() == types::MISSION_STATE_PAUSED))
-            co_await restore(id, job, epoch, std::move(commands));
+            co_await restore(id, job, epoch, std::move(commands), std::move(*auth));
         co_return;
     }
     job->observed_until = {};

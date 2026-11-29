@@ -6,22 +6,37 @@ ExtensionCommand::ExtensionCommand(fms::dispatch::v1::ExtendMissionRequest reque
 
     if (request_.mission_id().empty() ||
         request_.move_node_id().empty() ||
-        request_.has_replace_tail() ||
-        !request_.has_released_nodes() ||
         previous.released_nodes() == 0 ||
         previous.released_nodes() > previous.total_nodes() ||
         previous.revision() != previous.confirmed_revision() ||
         !previous.update_rejected().empty() ||
         previous.revision() ==
             std::numeric_limits<std::uint32_t>::max() ||
-        request_.revision() != previous.revision() + 1 ||
-        request_.released_nodes() <= previous.released_nodes() ||
-        request_.released_nodes() > previous.total_nodes()) {
+        request_.revision() != previous.revision() + 1) {
         throw std::invalid_argument(
             "invalid extension command or unconfirmed previous base");
     }
 
-    total_nodes_ = previous.total_nodes();
+    const auto released = previous.released_nodes();
+    released_nodes_ = request_.has_released_nodes() ? request_.released_nodes() : released;
+    std::uint64_t total = previous.total_nodes();
+    if (request_.has_replace_tail()) {
+        const auto& tail = request_.replace_tail();
+        const auto anchor = tail.from_index();
+        if (released == total || !previous.waiting_for_release() || previous.last_node_index() != released - 1 ||
+            anchor < released - 1 || anchor >= total || tail.edges_size() != tail.nodes_size()) {
+            throw std::invalid_argument("invalid route replacement at the end of the base");
+        }
+        // Считаем узлы с сохранённой точкой стыка. Выдача может остаться прежней.
+        total = std::uint64_t{anchor} + 1 + tail.nodes_size();
+    } else if (released_nodes_ <= released) {
+        throw std::invalid_argument("an extension without a replacement must release new nodes");
+    }
+    if (released_nodes_ < released || released_nodes_ > total ||
+        total > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("extension changes the already issued base or exceeds the route");
+    }
+    total_nodes_ = static_cast<std::uint32_t>(total);
 }
 
 void ExtensionCommand::block(std::string reason) {
@@ -43,7 +58,7 @@ void ExtensionCommand::observe(const fms::v1::MoveProgress &progress) {
     }
 
     if (progress.revision() != request_.revision() ||
-        progress.released_nodes() != request_.released_nodes() ||
+        progress.released_nodes() != released_nodes_ ||
         progress.total_nodes() != total_nodes_ ||
         progress.confirmed_revision() > progress.revision()) {
         block("extension progress differs from saved command");

@@ -30,6 +30,9 @@ void finish_checkpoint_job(std::map<std::string, Job>& pending,
 struct Grant {
     traffic::ProtectedRoute base;
     std::uint32_t revision = 0;
+    std::vector<std::uint32_t> released_by_revision{1};
+    // Обычное продление добавляет только границу. Геометрию храним при замене хвоста.
+    std::map<std::uint32_t, fms::v1::MoveStep> tails;
 };
 
 struct Authority {
@@ -44,11 +47,16 @@ std::optional<Authority> read_authority(const Mission& mission, const Graph& gra
 
 bool matches_execution(const Authority& authority, const Checkpoint& checkpoint);
 
+// Возвращает текущий шаг, если dispatch подтвердил последние записанные выдачи.
+std::optional<int> resumable_step(const Authority& authority, const fms::v1::Mission& effective,
+                                  const fms::v1::MissionStatus& status);
+
 struct ObservedMove {
     std::uint32_t add_attempt;
     int step;
     fms::v1::MoveProgress progress;
     RouteParts parts;
+    bool pending_tail = false; // Старый подтверждённый путь можно показать во время сверки.
 };
 
 // cp was checked against the local Add/Extend journal by matches_execution().
