@@ -183,6 +183,8 @@ private:
                          traffic::ProtectedRoute reserved);
     bool at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
                           const Graph& graph) const;
+    traffic::DetourObservation detour_observation(
+        const Graph& graph, const traffic::ProtectedRoute& base, std::int64_t wall_now) const;
     bool detour_ready(const Mission& mission, const Plan& plan,
                       const fms::dispatch::v1::ExtendMissionRequest& request) const;
     void discard_unstaged_detour(const Mission& mission,
@@ -247,6 +249,7 @@ private:
     std::set<std::string> traffic_editing_;
     std::map<std::string, traffic::ProtectedRoute> traffic_routes_;
     std::map<std::string, std::string> traffic_wait_reason_;
+    std::map<std::string, traffic::DetourWait> detour_waits_;
 
     traffic::FixedRouteGate traffic_gate_;
     asio::steady_timer traffic_timer_;

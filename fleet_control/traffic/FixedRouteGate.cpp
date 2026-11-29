@@ -1,11 +1,72 @@
 #include "FixedRouteGate.hpp"
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <limits>
 #include <set>
 #include <stdexcept>
 
 namespace traffic {
+
+namespace {
+
+struct TimedChoice {
+    routing::Route route;
+    std::chrono::milliseconds max_wait;
+};
+
+std::optional<TimedChoice> timed_detour(
+    const Graph& graph, std::span<const TrafficOccupant> occupants,
+    const std::map<std::string, const ProtectedRoute*>& held,
+    const std::map<std::string, RobotId>& ids, RobotId robot,
+    const routing::Route& available, const DetourTiming& timing) {
+    std::vector<ForecastBase> bases;
+    bases.reserve(ids.size());
+    bool has_progress = false;
+    for (const auto& [owner, route] : held) {
+        const auto id = ids.at(owner);
+        if (id == robot) continue;
+        const auto progress = timing.observe(*route).progress;
+        has_progress |= progress.has_value();
+        bases.push_back({id, std::span(route->nodes).subspan(route->reached),
+                        std::span(route->edges).subspan(route->reached), progress});
+    }
+    if (!has_progress) return std::nullopt;
+
+    // Места стоящих роботов уже проверены при построении BaseGuard.
+    // reserve сохраняет адреса одиночных узлов до конца поиска.
+    std::vector<std::uint32_t> parked;
+    parked.reserve(occupants.size());
+    for (const auto& o : occupants) {
+        if (o.map != graph.map_id || held.contains(o.robot)) continue;
+        parked.push_back(graph.node_index.at(o.node));
+        bases.push_back({ids.at(o.robot), std::span(&parked.back(), 1), {}, std::nullopt});
+    }
+    const auto table = timing.planner.forecast.build(DetourTiming::now, bases, timing.limits);
+    if (!table) return std::nullopt;
+
+    // Дольше уже свободного объезда ждать нет смысла. Ограничиваем
+    // горизонт и число раскрытий на один вызов SIPP.
+    const auto horizon = static_cast<Time>(std::min(120'000.0, std::ceil(available.seconds * 1'000.0)));
+    auto result = timing.planner.sipp.search(*table, {
+        .robot = robot, .from = available.nodes.front(), .goals = {available.nodes.back()},
+        .start_time = DetourTiming::now, .latest_arrival = DetourTiming::now + horizon,
+        .max_expansions = 4'000
+    });
+    if (result.status != SippStatus::Found) return std::nullopt;
+
+    routing::Route route;
+    route.nodes.reserve(result.visits.size());
+    for (const auto& visit : result.visits) route.nodes.push_back(visit.node);
+    route.edges = std::move(result.edges);
+    route.seconds = (result.visits.back().arrival - DetourTiming::now) / 1'000.0;
+    Time driving = 0;
+    for (std::size_t i = 0; i < route.edges.size(); ++i)
+        driving += result.visits[i + 1].arrival - result.visits[i].departure;
+    return TimedChoice{std::move(route), std::chrono::milliseconds(horizon - driving)};
+}
+
+}  // namespace
 
 GateResult FixedRouteGate::check(
     const Graph& graph,
@@ -32,9 +93,10 @@ GateResult FixedRouteGate::plan_extension(
     std::span<const ProtectedRoute> routes,
     const ProtectedRoute& wanted,
     const CanWait& can_wait,
-    routing::Router* detour_router) const {
+    routing::Router* detour_router,
+    const DetourTiming* timing) const {
     return check_impl(graph, occupants, routes, wanted,
-                      RecoveryBounds{graph.map_id, graph.version, true, {}}, &can_wait, detour_router);
+                      RecoveryBounds{graph.map_id, graph.version, true, {}}, &can_wait, detour_router, timing);
 }
 
 GateResult FixedRouteGate::check_impl(
@@ -44,7 +106,8 @@ GateResult FixedRouteGate::check_impl(
     const ProtectedRoute& wanted,
     const RecoveryBounds& recovery,
     const CanWait* can_wait,
-    routing::Router* detour_router) const {
+    routing::Router* detour_router,
+    const DetourTiming* timing) const {
 
     if (!recovery.complete || recovery.map != graph.map_id ||
         recovery.version != graph.version) {
@@ -286,9 +349,43 @@ GateResult FixedRouteGate::check_impl(
                 // Ищем свободный путь до той же физической точки прибытия.
                 const auto goal = wanted.nodes.back();
                 auto detour = detour_router->route(old.nodes.back(), std::span(&goal, 1), free);
-                if (detour && !detour->edges.empty() &&
-                    !guard.extend(robot, 1, detour->nodes, detour->edges)) {
-                    return {true, {}, old_size + detour->edges.size(), std::move(detour)};
+                if (detour && !detour->edges.empty()) {
+                    const auto wait_here = [&](const DetourWait& wait) {
+                        return GateResult{false, reason + " (SIPP waits for confirmed release)",
+                                          old_size, std::nullopt, wait};
+                    };
+                    if (timing) {
+                        const auto* wait = timing->waiting;
+                        const auto peer = wait ? by_robot.find(wait->blocker) : by_robot.end();
+                        const bool same_wait = peer != by_robot.end() && wait->route_key == old.key &&
+                            peer->second->key == wait->blocker_key &&
+                            peer->second->reached == wait->blocker_reached;
+                        if (same_wait) {
+                            // Сохраняем выбор между кадрами. Дедлайн одного
+                            // и того же ожидания повторно не запускаем.
+                            if (timing->tick < wait->until && timing->observe(*peer->second).fresh)
+                                return wait_here(*wait);
+                        } else if (auto preferred = timed_detour(
+                                       graph, occupants, by_robot, ids, robot, *detour, *timing)) {
+                            auto& route = preferred->route;
+                            const auto conflict = guard.extend(robot, 1, route.nodes, route.edges);
+                            if (!conflict)
+                                return {true, {}, old_size + route.edges.size(), std::move(route)};
+
+                            const auto holder = std::ranges::find_if(by_robot, [&](const auto& entry) {
+                                return ids.at(entry.first) == conflict->owner;
+                            });
+                            if (holder != by_robot.end() && preferred->max_wait.count() > 0 &&
+                                timing->observe(*holder->second).fresh) {
+                                const auto& held = *holder->second;
+                                return wait_here({old.key, holder->first, held.key, held.reached,
+                                                  timing->tick + preferred->max_wait});
+                            }
+                        }
+                    }
+                    if (!guard.extend(robot, 1, detour->nodes, detour->edges)) {
+                        return {true, {}, old_size + detour->edges.size(), std::move(detour)};
+                    }
                 }
             }
             return {i > old_size, std::move(reason), i};

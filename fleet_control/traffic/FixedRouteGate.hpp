@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,6 +14,8 @@
 #include <vector>
 
 #include "traffic/BaseGuard.hpp"
+#include "traffic/SippPlanner.hpp"
+#include "traffic/TrafficForecast.hpp"
 #include "routing/Router.hpp"
 
 namespace traffic {
@@ -38,6 +41,14 @@ namespace traffic {
         std::size_t reached = 0;
     };
 
+    struct DetourWait {
+        std::string route_key;
+        std::string blocker;
+        std::string blocker_key;
+        std::size_t blocker_reached;
+        std::chrono::steady_clock::time_point until;
+    };
+
     struct GateResult {
         bool granted = false;
         std::string reason;
@@ -45,6 +56,7 @@ namespace traffic {
         std::size_t released_nodes = 0;
         // Путь от выданной границы до прежней цели, если обычная выдача невозможна.
         std::optional<routing::Route> detour;
+        std::optional<DetourWait> wait;
     };
 
     // All possibly issued step bases from one verified mission/attempt.
@@ -62,6 +74,31 @@ namespace traffic {
         bool complete = false;
         std::vector<RecoveryMission> missions;
     };
+
+    struct TimedDetourPlanner {
+        TrafficForecast forecast;
+        SippPlanner sipp;
+
+        TimedDetourPlanner(const Graph& graph, double speed)
+            : forecast(graph, speed), sipp(graph, speed) {}
+    };
+
+    struct DetourObservation {
+        bool fresh = false;
+        std::optional<ForecastProgress> progress;
+    };
+
+    struct DetourTiming {
+        // Отсчёт SIPP начинается здесь, чтобы вместить давность кадра.
+        static constexpr ForecastLimits limits{2'000, 500};
+        static constexpr Time now = limits.max_sample_age;
+
+        const TimedDetourPlanner& planner;
+        std::function<DetourObservation(const ProtectedRoute&)> observe;
+        std::chrono::steady_clock::time_point tick;
+        const DetourWait* waiting = nullptr;
+    };
+
     // Один поток. Нет освобождения по ETA и нет геометрии роботов.
     // Реестр защищённых маршрутов хранится вызывающим кодом.
     //
@@ -93,7 +130,8 @@ namespace traffic {
             std::span<const ProtectedRoute> protected_routes,
             const ProtectedRoute& wanted,
             const CanWait& can_wait,
-            routing::Router* detour_router = nullptr) const;
+            routing::Router* detour_router = nullptr,
+            const DetourTiming* timing = nullptr) const;
 
     private:
         GateResult check_impl(
@@ -103,7 +141,8 @@ namespace traffic {
             const ProtectedRoute& wanted,
             const RecoveryBounds& recovery,
             const CanWait* can_wait,
-            routing::Router* detour_router = nullptr) const;
+            routing::Router* detour_router = nullptr,
+            const DetourTiming* timing = nullptr) const;
     };
 
 } // namespace traffic

@@ -40,6 +40,15 @@ routing::Router* MapStore::router(const std::string& map_id) {
     return it == maps_.end() ? nullptr : &it->second.router;
 }
 
+const traffic::TimedDetourPlanner* MapStore::timed_detour(const std::string& map_id) {
+    const auto it = maps_.find(map_id);
+    if (it == maps_.end()) return nullptr;
+    auto& map = it->second;
+    // Планировщик относится к одной версии карты и удаляется вместе с ней.
+    if (!map.detour) map.detour.emplace(map.graph, default_speed_);
+    return &*map.detour;
+}
+
 void MapStore::put(Graph graph) {
     routing::Router router(graph, default_speed_);
     put(std::move(graph), std::move(router));

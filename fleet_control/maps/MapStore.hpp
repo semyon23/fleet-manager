@@ -6,12 +6,14 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
 #include "maps/Graph.hpp"
 #include "services/Services.hpp"
 #include "routing/Router.hpp"
+#include "traffic/FixedRouteGate.hpp"
 
 class MapStore {
 public:
@@ -25,6 +27,7 @@ public:
     std::function<void()> on_change;
     const Graph* find(const std::string& map_id) const;
     routing::Router* router(const std::string& map_id);   // поиск пути по карте; nullptr — карты нет
+    const traffic::TimedDetourPlanner* timed_detour(const std::string& map_id);
     void remove(const std::string& map_id);
 
     void put(Graph graph);                            // строит Router сам — при загрузке карт
@@ -43,6 +46,7 @@ private:
     struct Map {
         Graph graph;
         routing::Router router;
+        std::optional<traffic::TimedDetourPlanner> detour;
     };
     std::unordered_map<std::string, Map> maps_;
     double default_speed_;

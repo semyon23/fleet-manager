@@ -1,6 +1,7 @@
 #include "MissionRunner.hpp"
 #include "fleet/Availability.hpp"
 
+#include <cmath>
 #include <limits>
 
 #include <boost/asio/as_tuple.hpp>
@@ -1433,6 +1434,55 @@ bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, s
            recovery_assessment::matches_move(*robot, mission.id, step, progress);
 }
 
+traffic::DetourObservation MissionRunner::detour_observation(
+    const Graph& graph, const traffic::ProtectedRoute& base, std::int64_t wall_now) const {
+    if (base.reached >= base.edges.size()) return {};
+    const auto* robot = traffic_availability_->live_status(base.robot, mission_stream_instance_);
+    if (!robot || !robot->localized() || !robot->has_pose() ||
+        robot->pose().map_id() != graph.map_id || robot->paused() ||
+        robot->safety().emergency_stop() != fms1::EMERGENCY_STOP_NONE ||
+        robot->safety().field_violation()) return {};
+    const auto sample = millis(robot->last_state_at());
+    if (!sample || *sample > wall_now ||
+        *sample < wall_now - traffic::DetourTiming::limits.max_sample_age) return {};
+    // Свежий статус позволяет удержать прежний выбор до дедлайна,
+    // даже когда для новой оценки поза и направление уже не подходят.
+    const traffic::DetourObservation fresh{true, std::nullopt};
+    if (!robot->driving()) return fresh;
+
+    const auto* mission = missions_.find(robot->mission_id());
+    if (!mission || mission->robot_id != base.robot || mission->state != "RUNNING" ||
+        !mission->current_step || *mission->current_step < 0) return fresh;
+    const auto step = static_cast<std::size_t>(*mission->current_step);
+    const auto found = plans_.find(mission->id);
+    if (found == plans_.end() || found->second.status_instance != mission_stream_instance_ ||
+        found->second.traffic_version != graph.version || step >= found->second.progress.size() ||
+        base.key != mission->id + "/" + std::to_string(journal_attempt(mission->id)) +
+                    "/s" + std::to_string(step)) return fresh;
+
+    const auto& progress = found->second.progress[step];
+    if (progress.last_node_index() != base.reached || progress.revision() != progress.confirmed_revision() ||
+        progress.waiting_for_release() || progress.released_nodes() <= base.reached + 1 ||
+        !progress.update_rejected().empty() ||
+        !recovery_assessment::matches_move(*robot, mission->id, step, progress)) return fresh;
+
+    // Оцениваем остаток только если свежая поза внутри выданного ребра
+    // и робот движется в сторону следующего узла.
+    const auto& from = graph.nodes.at(base.nodes[base.reached]);
+    const auto& to = graph.nodes.at(base.nodes[base.reached + 1]);
+    const double dx = to.x - from.x, dy = to.y - from.y;
+    const auto& pose = robot->pose();
+    const double x = pose.x() - from.x, y = pose.y() - from.y;
+    const double length_sq = dx * dx + dy * dy;
+    if (!(length_sq > 0.0)) return fresh;
+    const double fraction = (x * dx + y * dy) / length_sq;
+    if (!(fraction > 0.0 && fraction < 1.0) ||
+        !(std::hypot(x - dx * fraction, y - dy * fraction) <= kOnNodeTolerance) ||
+        !(dx * std::cos(pose.theta()) + dy * std::sin(pose.theta()) > 0.0)) return fresh;
+    return {true, traffic::ForecastProgress{
+        traffic::DetourTiming::now - (wall_now - *sample), 1.0 - fraction}};
+}
+
 bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,
                                  const dpv1::ExtendMissionRequest& request) const {
     if (!mission.current_step || *mission.current_step < 0 ||
@@ -1896,10 +1946,12 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
         if (stopped_) co_return;
         try {
             const auto active = missions_.active();
-            std::erase_if(traffic_wait_reason_, [&](const auto& entry) {
+            const auto no_longer_running = [&](const auto& entry) {
                 const auto* mission = missions_.find(entry.first);
                 return !mission || mission->state != "RUNNING";
-            });
+            };
+            std::erase_if(traffic_wait_reason_, no_longer_running);
+            std::erase_if(detour_waits_, no_longer_running);
             if (!traffic_ready()) {
                 for (const auto* mission : active)
                     if (queue_recovery_extension(*mission)) break;
@@ -2082,8 +2134,21 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 };
                 auto* detour_router = at_tail_boundary(*mission, plan, step, *graph)
                     ? maps_.router(mission->map_id) : nullptr;
+                std::optional<traffic::DetourTiming> timing;
+                if (detour_router) {
+                    if (const auto* timed = maps_.timed_detour(mission->map_id)) {
+                        const auto waiting = detour_waits_.find(mission->id);
+                        timing.emplace(traffic::DetourTiming{*timed, [&](const traffic::ProtectedRoute& peer) {
+                            return detour_observation(*graph, peer, now);
+                        }, std::chrono::steady_clock::now(),
+                            waiting == detour_waits_.end() ? nullptr : &waiting->second});
+                    }
+                }
                 const auto allowed = traffic_gate_.plan_extension(
-                    *graph, occupants, held, wanted, can_wait, detour_router);
+                    *graph, occupants, held, wanted, can_wait, detour_router,
+                    timing ? &*timing : nullptr);
+
+                if (allowed.wait) detour_waits_.insert_or_assign(mission->id, *allowed.wait);
 
                 if (allowed.reason.empty()) {
                     traffic_wait_reason_.erase(mission->id);
@@ -2122,6 +2187,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 }
 
                 if (queue_extension(request, std::move(wanted))) {
+                    detour_waits_.erase(mission->id);
                     spdlog::info("[traffic] mission {}: reserved {} nodes for {}",
                                  mission->id, request.released_nodes(), allowed.detour ? "detour" : "extension");
                 }

@@ -403,3 +403,83 @@ TEST_CASE("A stopped robot can bypass a blocked continuation", "[solo-detour]") 
     robots.back().node = "5";
     CHECK(gate.check(g, robots, std::span(&reserved, 1), reserved).granted);
 }
+
+TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live-detour]") {
+    auto g = graph();
+    // Короткий путь 0→1→3 за 2 с, объезд 0→2→3 за 10 с.
+    // B занимает 1 и едет в 4. Ресурс 1 освободится после подтверждения 4.
+    g.edges = {{"01", 0, 1, 1}, {"13", 1, 3, 1}, {"02", 0, 2, 5},
+               {"23", 2, 3, 5}, {"14", 1, 4, 16}};
+    const auto a = route("A", 0);
+    auto b = route("B", 1);
+    b.nodes = {1, 4};
+    b.edges = {4};
+    auto wanted = a;
+    wanted.nodes = {0, 1, 3};
+    wanted.edges = {0, 1};
+    auto robots = occupants();
+    robots[1].stationary = false;
+
+    routing::Router router(g, 1.0);
+    const TimedDetourPlanner planner(g, 1.0);
+    std::optional<ForecastProgress> progress = ForecastProgress{DetourTiming::now, 0.125};
+    bool fresh = true;
+    DetourTiming timing{planner, [&](const ProtectedRoute&) {
+        return DetourObservation{fresh, progress};
+    }, {}};
+    const auto plan = [&] {
+        const std::vector held{a, b};
+        return FixedRouteGate{}.plan_extension(g, robots, held, wanted,
+            [](std::uint32_t) { return true; }, &router, &timing);
+    };
+
+    const auto check_detour = [](const GateResult& result) {
+        REQUIRE(result.granted);
+        REQUIRE(result.detour);
+        CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 2, 3});
+        CHECK(result.released_nodes == 3);
+    };
+
+    SECTION("a fresh state without a usable ETA keeps the same bounded wait") {
+        const auto waiting = plan();
+        REQUIRE_FALSE(waiting.granted);
+        REQUIRE(waiting.wait);
+        CHECK(waiting.released_nodes == 1);
+        CHECK(waiting.reason.ends_with("(SIPP waits for confirmed release)"));
+        timing.waiting = &*waiting.wait;
+        // B доворачивает. Новый расчёт невозможен, хотя связь и резерв в порядке.
+        progress.reset();
+        timing.tick += std::chrono::seconds(3);
+        const auto held = plan();
+        REQUIRE_FALSE(held.granted);
+        REQUIRE(held.wait);
+        CHECK(held.wait->until == waiting.wait->until);
+
+        b.reached = 1;
+        robots[1].node = "4";
+        const auto released = plan();
+        REQUIRE(released.granted);
+        CHECK_FALSE(released.detour);
+        CHECK(released.released_nodes == 3);
+    }
+
+    SECTION("expiration or stale telemetry ends the wait") {
+        const auto waiting = plan();
+        REQUIRE(waiting.wait);
+        timing.waiting = &*waiting.wait;
+        SECTION("maximum useful wait exhausted, even with a new ETA") {
+            timing.tick = waiting.wait->until;
+        }
+        SECTION("telemetry lost before the deadline") {
+            fresh = false;
+            progress.reset();
+        }
+        check_detour(plan());
+    }
+
+    SECTION("long or unknown wait: the free detour is issued") {
+        SECTION("long") { progress->remaining_fraction = 1.0; }
+        SECTION("unknown") { progress.reset(); }
+        check_detour(plan());
+    }
+}
