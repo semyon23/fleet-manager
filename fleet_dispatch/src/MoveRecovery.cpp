@@ -149,6 +149,26 @@ Result reconcile(const fms::database::v1::RobotSpec& robot, const Execution& hea
             return conflict("checkpoint position");
     }
 
+    const auto* tail = saved.order_update_id() && grant.has_tail_revision() ? &grant.tail_revision() : nullptr;
+    std::uint32_t before_release = 0;
+    if (tail) {
+        const auto& original_move = tail->previous_move();
+        before_release = original_move.has_released_nodes() ? original_move.released_nodes()
+                                                             : original_move.nodes_size();
+        fms::dispatch::v1::ExtendMissionRequest edit;
+        fms::v1::MoveStep rebuilt;
+        if (!edit.ParseFromString(tail->request_proto()) || !edit.has_replace_tail() ||
+            edit.mission_id() != head.mission().mission_id() || edit.move_node_id() != step.node_id() ||
+            edit.revision() != previous.move().revision() || !before_release ||
+            previous.move().last_node_index() != before_release - 1 ||
+            !prepare_move_tail(original_move, edit.replace_tail(),
+                               edit.has_released_nodes() ? edit.released_nodes() : before_release,
+                               rebuilt).empty() ||
+            !Equal::Equals(current, rebuilt)) {
+            return conflict("tail revision");
+        }
+    }
+
     if (!state || request_id.empty()) return wait("stateRequest");
     if (state->header.manufacturer != robot.manufacturer() ||
         state->header.serial_number != robot.serial_number()) return conflict("robot");
@@ -190,7 +210,8 @@ Result reconcile(const fms::database::v1::RobotSpec& robot, const Execution& hea
 
         const auto first = full.nodes.size() - nodes.size();
         if ((!saved.order_update_id() && first) || first >= released ||
-            (saved.order_update_id() && first + 1 >= released)) return conflict("stitch");
+            (!tail && saved.order_update_id() && first + 1 >= released) ||
+            (tail && first + 1 != before_release)) return conflict("stitch");
 
         const auto& edges = payload.at("edges");
         if (!edges.is_array() || edges.size() + 1 != nodes.size()) return conflict("payload edges");
@@ -200,7 +221,7 @@ Result reconcile(const fms::database::v1::RobotSpec& robot, const Execution& hea
                 return conflict("payload edge");
         }
 
-        if (older) {
+        if (older && !tail) {
             // Точка стыка последнего update — конец предыдущей base.
             if (index > first) return conflict("old base");
             observed_base = index + 1;
@@ -214,6 +235,20 @@ Result reconcile(const fms::database::v1::RobotSpec& robot, const Execution& hea
         }
     } catch (const nlohmann::json::exception&) {
         return conflict("invalid order JSON");
+    }
+
+    // Записанный update мог ещё не попасть в MQTT. Проверяем старый маршрут
+    // именно под предыдущим orderUpdateId и сохраняем ожидание у прежней base.
+    if (older && tail) {
+        auto original_order = build_move_order(order_id, tail->previous_move());
+        original_order.order_update_id = static_cast<std::uint32_t>(saved.order_update_id() - 1);
+        auto original_step = previous;
+        original_step.mutable_move()->set_released_nodes(before_release);
+        if (state->driving || index != before_release - 1 ||
+            !matches_attached_move(original_order, original_step, *state)) {
+            return conflict("previous route before tail change");
+        }
+        return wait("older update");
     }
 
     const auto remaining = full.nodes.size() - index - 1;

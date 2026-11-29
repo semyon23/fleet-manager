@@ -157,8 +157,7 @@ asio::awaitable<grpc::Status> DatabaseWriter::save_execution(
                                     asio::use_awaitable);
 }
 
-asio::awaitable<grpc::Status> DatabaseWriter::load_snapshot(
-    dbv1::LoadDispatchSnapshotResponse& response, bool recovery_only) {
+asio::awaitable<grpc::Status> DatabaseWriter::load_snapshot(dbv1::LoadDispatchSnapshotResponse& response, bool recovery_only) {
     using RPC = agrpc::ClientRPC<
         &dbv1::DispatchStorage::Stub::PrepareAsyncLoadDispatchSnapshot>;
 
@@ -167,8 +166,7 @@ asio::awaitable<grpc::Status> DatabaseWriter::load_snapshot(
     grpc::ClientContext context;
     context.set_deadline(std::chrono::system_clock::now() + kTimeout);
 
-    co_return co_await RPC::request(grpc_context_, *stub_, context,
-                                    request, response, asio::use_awaitable);
+    co_return co_await RPC::request(grpc_context_, *stub_, context, request, response, asio::use_awaitable);
 }
 
 asio::awaitable<grpc::Status> DatabaseWriter::get_execution_checkpoint(

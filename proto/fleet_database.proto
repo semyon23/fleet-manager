@@ -144,16 +144,23 @@ message VdaOrderState {
   google.protobuf.Timestamp sent_at = 6;
 }
 
+// Сохранённая правка пути и маршрут, который видел робот до этого update.
+message MoveTailRevision {
+  bytes request_proto = 1; // точный ExtendMissionRequest для проверки повтора
+  fms.v1.MoveStep previous_move = 2;
+}
+
 // Выполнение одной миссии в dispatch. Это его собственные данные:
 // миссия в терминах control (тип, назначение, приоритет) хранится у control отдельно,
-// здесь — ровно то, что пришло в AddMission, и как оно исполняется.
+// здесь — миссия, её действующие маршруты и прогресс исполнения.
 message MissionExecution {
-  fms.v1.Mission mission = 1;        // как пришла в AddMission — чтобы после перезапуска построить дерево заново
+  fms.v1.Mission mission = 1;        // с применёнными ExtendMission
   fms.v1.MissionStatus status = 2;   // статусы шагов — какие шаги пропустить при восстановлении
   optional VdaOrderState order = 3;  // текущий order; нет — шаг без order'а (Wait/Notify) или миссия завершена
   uint64 checkpoint_version = 4;
   string cancel_action_id = 5;
   bool stopped_after_cancel = 6;
+  optional MoveTailRevision tail_revision = 7; // последняя правка текущего шага, если она меняла хвост
 }
 
 message UnresolvedExecution {

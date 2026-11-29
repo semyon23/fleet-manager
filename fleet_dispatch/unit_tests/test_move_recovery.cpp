@@ -3,6 +3,78 @@
 #include "../include/OrderBuilder.hpp"
 #include "../include/ActiveMission.hpp"
 namespace {
+struct TailChange {
+    fms::v1::MoveStep before;
+    fms::dispatch::v1::ExtendMissionRequest request;
+
+    TailChange() {
+        for (const auto* id : {"A", "B", "C"}) {
+            auto* node = before.add_nodes();
+            node->set_node_id(id);
+            node->set_map_id("map");
+        }
+        for (const auto* id : {"AB", "BC"}) before.add_edges()->set_edge_id(id);
+        before.set_released_nodes(2);
+
+        request.set_mission_id("m");
+        request.set_move_node_id("s");
+        request.set_revision(1);
+        request.set_released_nodes(3);
+        auto* tail = request.mutable_replace_tail();
+        tail->set_from_index(1);
+        auto* detour = tail->add_nodes();
+        detour->set_node_id("D");
+        detour->set_map_id("map");
+        *tail->add_nodes() = before.nodes(2);
+        for (const auto* id : {"BD", "DC"}) tail->add_edges()->set_edge_id(id);
+    }
+};
+}  // namespace
+
+TEST_CASE("A move can replace only its unissued tail", "[replace-tail]") {
+    TailChange change;
+    auto tail = change.request.replace_tail();
+    auto result = change.before;
+    auto wanted = change.request.released_nodes();
+    bool valid = false;
+    SECTION("detour keeps the released prefix and destination") { valid = true; }
+    SECTION("the released prefix cannot be cut") { tail.set_from_index(0); }
+    SECTION("an empty tail cannot change the destination to B") {
+        tail.clear_nodes();
+        tail.clear_edges();
+        wanted = 2;
+    }
+    SECTION("replacement cannot revoke permission") { wanted = 1; }
+    SECTION("replacement cannot introduce actions") {
+        auto* action = tail.mutable_nodes(0)->add_actions();
+        action->set_action_type("scan");
+        action->set_blocking_type(fms::v1::BLOCKING_TYPE_HARD);
+    }
+
+    const auto error = prepare_move_tail(change.before, tail, wanted, result);
+    if (!valid) {
+        CHECK_FALSE(error.empty());
+        CHECK(result.SerializeAsString() == change.before.SerializeAsString());
+        return;
+    }
+    REQUIRE(error.empty());
+    REQUIRE(result.nodes_size() == 4);
+    CHECK(result.nodes(2).node_id() == "D");
+    for (int i = 0; i < 2; ++i)
+        CHECK(result.nodes(i).SerializeAsString() == change.before.nodes(i).SerializeAsString());
+    CHECK(result.nodes(3).SerializeAsString() == change.before.nodes(2).SerializeAsString());
+    CHECK(result.edges(0).SerializeAsString() == change.before.edges(0).SerializeAsString());
+
+    const auto update = build_move_update("m-s", 1, result, 2);
+    REQUIRE(update.nodes.size() == 3);
+    CHECK(update.nodes[0].node_id == "B");
+    CHECK(update.nodes[0].sequence_id == 2);
+    CHECK(update.nodes[1].node_id == "D");
+    CHECK(update.nodes[1].released);
+    CHECK_FALSE(update.nodes[2].released);
+}
+
+namespace {
 using namespace move_recovery;
 namespace db = fms::database::v1;
 namespace v = vda5050;
@@ -95,6 +167,73 @@ struct Example {
     Result check() const { return reconcile(robot, head, grant, "probe", &state); }
 };
 }  // namespace
+
+TEST_CASE("Tail recovery distinguishes old and new robot routes", "[replace-tail][move-recovery]") {
+    TailChange change;
+    bool old_revision = false;
+    bool old_geometry = false;
+    auto expected = move_recovery::Decision::Attach;
+    SECTION("accepted detour can be restored") {}
+    SECTION("horizon can change while the base stays at B") { change.request.clear_released_nodes(); }
+    SECTION("checkpoint committed before publishing keeps the robot waiting at B") {
+        old_revision = old_geometry = true;
+        expected = move_recovery::Decision::Wait;
+    }
+    SECTION("old revision with a mismatched route is a conflict") {
+        old_revision = true;
+        expected = move_recovery::Decision::Conflict;
+    }
+
+    Example x;
+    fms::v1::MoveStep route;
+    auto granted = change.request.has_released_nodes() ? change.request.released_nodes() : 2u;
+    REQUIRE(prepare_move_tail(change.before, change.request.replace_tail(), granted, route).empty());
+    *x.head.mutable_mission()->mutable_nodes(0)->mutable_move() = route;
+    auto* step = x.head.mutable_status()->mutable_steps(0);
+    step->clear_actions();
+    auto* progress = step->mutable_move();
+    progress->set_last_node_id("B");
+    progress->set_last_node_index(1);
+    progress->set_released_nodes(granted);
+    progress->set_total_nodes(4);
+    auto* tail = x.head.mutable_tail_revision();
+    tail->set_request_proto(change.request.SerializeAsString());
+    *tail->mutable_previous_move() = change.before;
+    auto update = build_move_update("m-s", 1, route, 2);
+    update.header = x.state.header;
+    x.head.mutable_order()->set_sent_order_json(nlohmann::json(update).dump());
+    x.grant = x.head;
+
+    // Робот остаётся в B. Порядок будущих узлов берём из реально видимого им order.
+    auto seen = build_move_order("m-s", old_geometry ? change.before : route);
+    x.state.order_update_id = old_revision ? 0 : 1;
+    x.state.driving = false;
+    x.state.node_states.clear();
+    x.state.edge_states.clear();
+    x.state.action_states.clear();
+    for (std::size_t i = 2; i < seen.nodes.size(); ++i) {
+        const auto& node = seen.nodes[i];
+        const auto& edge = seen.edges[i - 1];
+        auto& n = x.state.node_states.emplace_back();
+        n.node_id = node.node_id;
+        n.sequence_id = node.sequence_id;
+        n.released = node.released;
+        auto& e = x.state.edge_states.emplace_back();
+        e.edge_id = edge.edge_id;
+        e.sequence_id = edge.sequence_id;
+        e.released = edge.released;
+    }
+    REQUIRE(x.check().decision == expected);
+    if (expected == move_recovery::Decision::Attach) {
+        auto restored = ActiveMission::restore_move(x.robot, x.head, x.grant, "probe", x.state,
+                                                     ActiveMission::Clock::now(), {});
+        REQUIRE(restored);
+        REQUIRE(restored->tail_revision());
+        CHECK(restored->current_step().move().nodes(2).node_id() == "D");
+        CHECK(restored->status().steps(0).move().confirmed_revision() == 1);
+        CHECK(restored->tail_revision()->request_proto() == change.request.SerializeAsString());
+    }
+}
 
 TEST_CASE("Move recovery reconciles one fresh state", "[move-recovery]") {
     Example x;

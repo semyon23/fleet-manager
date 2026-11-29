@@ -26,6 +26,8 @@ public:
                  DatabaseWriter& database, std::string robot_id, std::string manufacturer, std::string serial_number);
 
     std::optional<std::uint32_t> unpublished_revision() const;
+    const fms::database::v1::MoveTailRevision* unpublished_tail_revision() const;
+    bool can_replace_tail() const;
     using MotionGuard = std::function<bool()>;
     std::uint64_t observation_epoch() const { return observation_epoch_; }
     void start();
@@ -53,7 +55,9 @@ public:
     bool post(VdaMessage message);
     asio::awaitable<bool> start_mission(const fms::v1::Mission& mission,fms::v1::MissionStatus& initial_status, MotionGuard guard = {});
 
-    asio::awaitable<bool> extend_mission(std::uint32_t revision,std::uint32_t released_nodes,fms::v1::MoveProgress& progress, MotionGuard guard = {});
+    asio::awaitable<bool> extend_mission(std::uint32_t revision, fms::v1::MoveStep move,
+                                         std::string tail_request, fms::v1::MoveProgress& progress,
+                                         MotionGuard guard = {});
 
     asio::awaitable<bool> cancel_mission();
     bool checkpoint_pending() const {

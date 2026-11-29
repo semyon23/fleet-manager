@@ -49,8 +49,12 @@ public:
     // ExtendMission (T1). Проверки — в DispatchService, здесь только применить.
     // Сколько узлов текущего шага MoveStep выдано (или уйдёт в base первым order'ом)
     std::uint32_t released_nodes() const;
-    // Правка revision: base текущего шага — до released_nodes узлов
-    void extend(std::uint32_t revision, std::uint32_t released_nodes);
+    // Применить подготовленный MoveStep. tail_request хранится для повторов и сверки.
+    void extend(std::uint32_t revision, const fms::v1::MoveStep& move,
+                const std::string& tail_request);
+    const fms::database::v1::MoveTailRevision* tail_revision() const {
+        return tail_revision_ ? &*tail_revision_ : nullptr;
+    }
     // Order update с правкой отправлен роботу
     void update_sent(const vda5050::Order& update);
     // Order текущего шага у робота; nullptr — ещё не отправлен (или шаг без order'а)
@@ -93,6 +97,7 @@ private:
     int current_ = 0;                         // индекс текущего шага
     std::optional<OrderTracker> tracker_;     // order текущего шага; пусто — ещё не отправлен или шаг без order'а
     std::uint32_t last_update_id_ = 0;        // orderUpdateId, в котором ушла последняя правка (0 — в самом order'е)
+    std::optional<fms::database::v1::MoveTailRevision> tail_revision_;
     Clock::time_point mission_started_at_;
     Clock::time_point step_started_at_;
 

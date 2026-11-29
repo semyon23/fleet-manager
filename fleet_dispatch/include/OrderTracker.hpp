@@ -33,7 +33,10 @@ public:
     int total_nodes() const { return total_nodes_; }
     bool waiting_for_release() const { return waiting_for_release_; }   // base кончилась, ждёт продления
     // ExtendMission: отправлен order update с этим номером
-    void update_sent(std::uint32_t order_update_id) { order_update_id_ = order_update_id; }
+    void update_sent(std::uint32_t order_update_id, int total_nodes) {
+        order_update_id_ = order_update_id;
+        total_nodes_ = total_nodes;
+    }
     std::uint32_t sent_update_id() const { return order_update_id_; }
     std::uint32_t confirmed_update_id() const { return confirmed_update_id_; }   // orderUpdateId из state
     // Робот отклонил последний update: едет по старому маршруту. Пусто — отказа нет

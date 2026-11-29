@@ -105,7 +105,9 @@ ActiveMission::ActiveMission(const fms::database::v1::MissionExecution& head,
       status_(head.status()),
       current_(current),
       mission_started_at_(mission_start),
-      step_started_at_(step_start) {}
+      step_started_at_(step_start) {
+    if (head.has_tail_revision()) tail_revision_ = head.tail_revision();
+}
 
 std::optional<ActiveMission> ActiveMission::restore_move(
     const fms::database::v1::RobotSpec& robot,
@@ -242,17 +244,24 @@ std::uint32_t ActiveMission::released_nodes() const {
     return move.has_released_nodes() ? move.released_nodes() : static_cast<std::uint32_t>(move.nodes_size());
 }
 
-void ActiveMission::extend(std::uint32_t revision, std::uint32_t released_nodes) {
-    // В самой миссии — чтобы повтор шага (RETRY) ушёл уже с новой base
-    mission_.mutable_nodes(current_)->mutable_move()->set_released_nodes(released_nodes);
-    auto* move = step_status().mutable_move();
-    move->set_revision(revision);
-    move->set_released_nodes(released_nodes);
+void ActiveMission::extend(std::uint32_t revision, const fms::v1::MoveStep& move,
+                           const std::string& tail_request) {
+    tail_revision_.reset();
+    if (!tail_request.empty()) {
+        auto& saved = tail_revision_.emplace();
+        saved.set_request_proto(tail_request);
+        *saved.mutable_previous_move() = current_step().move();
+    }
+    *mission_.mutable_nodes(current_)->mutable_move() = move;
+    auto* progress = step_status().mutable_move();
+    progress->set_revision(revision);
+    progress->set_released_nodes(move.released_nodes());
+    progress->set_total_nodes(static_cast<std::uint32_t>(move.nodes_size()));
     *status_.mutable_updated_at() = TimeUtil::GetCurrentTime();
 }
 
 void ActiveMission::update_sent(const vda5050::Order& update) {
-    tracker_->update_sent(update.order_update_id);
+    tracker_->update_sent(update.order_update_id, current_step().move().nodes_size());
     last_update_id_ = update.order_update_id;
 }
 
@@ -302,6 +311,7 @@ bool ActiveMission::on_tick(Clock::time_point now) {
 // ------------------------------------------------------------------ шаги
 
 void ActiveMission::start_step(Clock::time_point now) {
+    tail_revision_.reset();
     auto& step = step_status();
     step.set_state(fms::v1::STEP_STATE_RUNNING);
     step.set_attempts(1);

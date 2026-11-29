@@ -8,6 +8,7 @@
 #include <set>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+#include <google/protobuf/util/message_differencer.h>
 
 struct NotifyWhenDoneTraits : agrpc::DefaultServerRPCTraits {
     static constexpr bool NOTIFY_WHEN_DONE = true;
@@ -467,8 +468,9 @@ asio::awaitable<grpc::Status> DispatchService::cancel_mission(const dv1::CancelM
 asio::awaitable<grpc::Status> DispatchService::extend_mission(const dv1::ExtendMissionRequest& request,
                                                               dv1::ExtendMissionResponse& response, const dv1::MotionScope* scope) {
     if (auto g = startup_gate(!scope); !g.ok()) co_return g;
-    if (request.has_replace_tail()) {
-        co_return grpc::Status{grpc::StatusCode::UNIMPLEMENTED, "replace_tail is not supported yet"};
+    const bool replacing = request.has_replace_tail();
+    if (scope && replacing) {
+        co_return grpc::Status{grpc::StatusCode::UNIMPLEMENTED, "replace_tail during recovery"};
     }
     if (request.revision() == 0) {
         co_return grpc::Status{grpc::StatusCode::INVALID_ARGUMENT, "revision starts at 1"};
@@ -503,12 +505,18 @@ asio::awaitable<grpc::Status> DispatchService::extend_mission(const dv1::ExtendM
     const std::uint32_t released = mission.released_nodes();
     const std::uint32_t wanted = request.has_released_nodes() ? request.released_nodes() : released;
     const std::string revision = "revision " + std::to_string(request.revision());
+    const auto already_applied = grpc::Status{grpc::StatusCode::ALREADY_EXISTS,
+                                             revision + " was already applied with other data"};
+    auto same_tail = [&](const fms::database::v1::MoveTailRevision& saved) {
+        dv1::ExtendMissionRequest original;
+        return replacing && original.ParseFromString(saved.request_proto()) &&
+               google::protobuf::util::MessageDifferencer::Equals(original, request);
+    };
 
-    // Повтор той же правки (после обрыва) — ничего не делаем
+    // Повтор сверяется до проверки точки остановки. Робот уже мог уехать.
     if (request.revision() == last) {
-        if (wanted != released) {
-            co_return grpc::Status{grpc::StatusCode::ALREADY_EXISTS, revision + " was already applied with other data"};
-        }
+        const auto* applied = mission.tail_revision();
+        if (applied ? !same_tail(*applied) : (replacing || wanted != released)) co_return already_applied;
         *response.mutable_progress() = progress;
         co_return grpc::Status::OK;
     }
@@ -521,7 +529,7 @@ asio::awaitable<grpc::Status> DispatchService::extend_mission(const dv1::ExtendM
                                revision + " skips revision " + std::to_string(last + 1)};
     }
     const auto total = static_cast<std::uint32_t>(step.move().nodes_size());
-    if (wanted < released || wanted > total) {
+    if (!replacing && (wanted < released || wanted > total)) {
         co_return grpc::Status{grpc::StatusCode::INVALID_ARGUMENT,
                                "released_nodes must be from " + std::to_string(released) + " (base can't be revoked) to " +
                                    std::to_string(total)};
@@ -532,12 +540,39 @@ asio::awaitable<grpc::Status> DispatchService::extend_mission(const dv1::ExtendM
                                "robot " + session->robot_id() + " is " + fms::v1::ConnectionState_Name(connection)};
     }
 
-    if (!scope && session->unpublished_revision() == request.revision())
-        co_return grpc::Status{grpc::StatusCode::ABORTED, "scoped extension retry required"};
+    if (session->unpublished_revision() == request.revision()) {
+        if (const auto* pending = session->unpublished_tail_revision()) {
+            if (!same_tail(*pending)) co_return already_applied;
+        } else if (!scope) {
+            co_return grpc::Status{grpc::StatusCode::ABORTED, "scoped extension retry required"};
+        }
+    }
     if (scope && wanted == released)
         co_return grpc::Status{grpc::StatusCode::INVALID_ARGUMENT, "scoped extension must release new nodes"};
+
+    // Отправляем следующую правку после подтверждения изменённой геометрии.
+    if (mission.tail_revision() && progress.confirmed_revision() != progress.revision())
+        co_return grpc::Status{grpc::StatusCode::FAILED_PRECONDITION, "route change is not confirmed"};
+
+    fms::v1::MoveStep next;
+    std::string tail_request;
+    if (replacing) {
+        if (auto error = prepare_move_tail(step.move(), request.replace_tail(), wanted, next);
+            !error.empty())
+            co_return grpc::Status{grpc::StatusCode::INVALID_ARGUMENT, error};
+        if (!session->can_replace_tail())
+            co_return grpc::Status{grpc::StatusCode::FAILED_PRECONDITION,
+                                   "robot must confirm the current order and stop at the end of base"};
+        if (!request.SerializeToString(&tail_request))
+            co_return grpc::Status{grpc::StatusCode::INTERNAL, "cannot serialize route change"};
+    } else {
+        next = step.move();
+        next.set_released_nodes(wanted);
+    }
+
     auto owner = session->shared_from_this();
-    if (!(co_await owner->extend_mission(request.revision(), wanted, *response.mutable_progress(), std::move(guard)))) {
+    if (!(co_await owner->extend_mission(request.revision(), std::move(next), std::move(tail_request),
+                                         *response.mutable_progress(), std::move(guard)))) {
         co_return grpc::Status{grpc::StatusCode::UNAVAILABLE, "order update was not queued"};
     }
     co_return grpc::Status::OK;

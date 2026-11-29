@@ -480,6 +480,7 @@ fms::database::v1::SaveMissionExecutionRequest RobotSession::checkpoint(
     e->set_checkpoint_version(++checkpoint_version_);
     e->set_cancel_action_id(cancel_id_);
     e->set_stopped_after_cancel(stopped_after_cancel_);
+    if (const auto* tail = source.tail_revision()) *e->mutable_tail_revision() = *tail;
     return request;
 }
 
@@ -707,12 +708,49 @@ std::optional<std::uint32_t> RobotSession::unpublished_revision() const {
     return revision;
 }
 
+const fms::database::v1::MoveTailRevision* RobotSession::unpublished_tail_revision() const {
+    if (unpublished_update_ && unpublished_update_->execution().has_tail_revision())
+        return &unpublished_update_->execution().tail_revision();
+    return nullptr;
+}
+
+bool RobotSession::can_replace_tail() const {
+    using namespace fms::v1;
+    if (stopped_ || awaiting_live_state_ || !mission_ || mission_->done() || mission_->canceling() ||
+        mission_->recovery_hold() != ActiveMission::RecoveryHold::None ||
+        !mission_->current_step().has_move() || !status_.has_observed_order() ||
+        !status_.has_pose() || !status_.localized() || status_.driving() ||
+        status_.connection() != CONNECTION_STATE_ONLINE ||
+        std::chrono::steady_clock::now() >= observation_deadline_) return false;
+
+    const auto* tracker = mission_->tracker();
+    const auto released = mission_->released_nodes();
+    const auto& route = mission_->current_step().move();
+    if (!tracker || tracker->phase() != OrderTracker::Phase::Accepted ||
+        !released || released > static_cast<std::uint32_t>(route.nodes_size())) return false;
+    const auto& step = mission_->status().steps(mission_->current_index());
+    const auto& move = step.move();
+    const auto& seen = status_.observed_order();
+    const auto& boundary = route.nodes(static_cast<int>(released - 1));
+    // Сверяем текущий заказ и индекс. Один nodeId может повторяться в маршруте.
+    return move.waiting_for_release() && move.revision() == move.confirmed_revision() &&
+           move.update_rejected().empty() && move.last_node_index() == released - 1 &&
+           !seen.idle() && seen.order_id() == tracker->order_id() && seen.update_id() == tracker->sent_update_id() &&
+           seen.update_id() == tracker->confirmed_update_id() &&
+           seen.node_sequence() % 2 == 0 && seen.node_sequence() / 2 == released - 1 &&
+           status_.last_node_id() == boundary.node_id() && status_.pose().map_id() == boundary.map_id();
+}
+
 asio::awaitable<bool> RobotSession::save_and_send(vda5050::Order order, const ActiveMission& proposed, MotionGuard guard) {
     fms::database::v1::SaveMissionExecutionRequest request;
     if (unpublished_update_) {
         const auto& saved = unpublished_update_->execution();
         if (saved.order().order_id() == order.order_id && saved.order().order_update_id() == order.order_update_id) {
-            if (!google::protobuf::util::MessageDifferencer::Equals(saved.mission(), proposed.mission()))
+            using Equal = google::protobuf::util::MessageDifferencer;
+            const auto* tail = proposed.tail_revision();
+            if (!Equal::Equals(saved.mission(), proposed.mission()) ||
+                saved.has_tail_revision() != (tail != nullptr) ||
+                (tail && !Equal::Equals(saved.tail_revision(), *tail)))
                 co_return false;
             if (!guard) co_return false;
             request = *unpublished_update_;
@@ -778,21 +816,30 @@ asio::awaitable<bool> RobotSession::save_and_send(vda5050::Order order, const Ac
     co_return false;
 }
 
-// Order шага уже у робота — order update; ещё нет — новая base уйдёт сразу в order.
-// Сначала отправка, потом правка: не ушло — control повторит ту же правку, и она не потеряется
-asio::awaitable<bool> RobotSession::extend_mission(std::uint32_t revision, std::uint32_t released_nodes, fms::v1::MoveProgress& progress, MotionGuard guard) {
-    if (saving_order() || mission_->done() || !mission_->tracker()) co_return false;
+// Подготовить новую ревизию, сохранить её до MQTT и применить после постановки update в очередь.
+asio::awaitable<bool> RobotSession::extend_mission(std::uint32_t revision, fms::v1::MoveStep move,
+                                                   std::string tail_request, fms::v1::MoveProgress& progress,
+                                                   MotionGuard guard) {
+    if (saving_order() || !mission_ || mission_->done() || !mission_->tracker()) co_return false;
 
     const OrderTracker* tracker = mission_->tracker();
     const std::uint32_t old_released = mission_->released_nodes();
-    if (released_nodes > old_released) {
-        fms::v1::MoveStep move = mission_->current_step().move();
-        move.set_released_nodes(released_nodes);
+    if (!tail_request.empty()) {
+        // Проверка повторно выполняется после ожидания БД и перед публикацией.
+        guard = [this, epoch = observation_epoch_, old_released, revision,
+                 admission = std::move(guard)] {
+            return (!admission || admission()) && observation_epoch_ == epoch && can_replace_tail() &&
+                   mission_->released_nodes() == old_released &&
+                   mission_->status().steps(mission_->current_index()).move().revision() == revision - 1;
+        };
+        if (!guard()) co_return false;
+    }
+    auto proposed = *mission_;
+    proposed.extend(revision, move, tail_request);
+    if (!tail_request.empty() || move.released_nodes() > old_released) {
         auto update = build_move_update(tracker->order_id(), tracker->sent_update_id() + 1,
                                         move, static_cast<int>(old_released));
 
-        auto proposed = *mission_;
-        proposed.extend(revision, released_nodes);
         saving_order_ = true;
         const bool sent = co_await save_and_send(update, proposed, std::move(guard));
         saving_order_ = false;
@@ -801,15 +848,12 @@ asio::awaitable<bool> RobotSession::extend_mission(std::uint32_t revision, std::
             co_return false;
         }
 
-        mission_->extend(revision, released_nodes);
+        mission_->extend(revision, move, tail_request);
         mission_->update_sent(update);
         spdlog::info("[{}] mission {}: step {} order {} update {} sent, released {}/{} nodes",
                      robot_id_, mission_->mission_id(), mission_->current_step().id(),
-                     update.order_id, update.order_update_id, released_nodes, move.nodes_size());
+                     update.order_id, update.order_update_id, move.released_nodes(), move.nodes_size());
     } else {
-        auto proposed = *mission_;
-        proposed.extend(revision, released_nodes);
-
         checkpoint_pending_ = true;
         const bool ok = co_await persist(checkpoint(proposed));
         checkpoint_pending_ = false;
@@ -819,7 +863,7 @@ asio::awaitable<bool> RobotSession::extend_mission(std::uint32_t revision, std::
             co_return false;
         }
         if (!ok) co_return false;
-        mission_->extend(revision, released_nodes);
+        mission_->extend(revision, move, tail_request);
     }
     progress = mission_->status().steps(mission_->current_index()).move();
     mission_hub_.publish(mission_->status());

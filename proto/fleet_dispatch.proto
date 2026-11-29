@@ -51,8 +51,9 @@ service FleetDispatch {
 
   // Изменить маршрут текущего шага MoveStep (трафик):
   //   - выдать роботу следующие узлы (расширить base);
-  //   - и/или заменить невыданную часть маршрута (horizon) — объезд, другая цель.
-  //     Пока не реализовано (T2): replace_tail → UNIMPLEMENTED.
+  //   - и/или заменить невыданную часть маршрута (horizon) для объезда.
+  //     Замена хвоста: обычный ExtendMission, шаг движения без действий,
+  //     робот подтвердил предыдущую правку и остановился в конце base.
   // Превращается в VDA order update: тот же orderId, orderUpdateId + 1, первый узел — последний
   // узел base (stitching). Released-часть не меняется никогда: по VDA её нельзя отозвать.
   // Order шага ещё не отправлен (повтор шага ждёт) — update не нужен: новая base уйдёт в order.
@@ -179,7 +180,7 @@ message RouteTail {
   repeated fms.v1.RouteEdge edges = 3;   // edges[0]: route[from_index] -> nodes[0], edges[i]: nodes[i-1] -> nodes[i];
   // размер = размер nodes
   // Action'ы на конечном узле (pick, drop, startCharging) — в nodes последнего узла, как в MoveStep.
-  // Цель шага при этом может поменяться: решает control.
+  // Первая реализация сохраняет цель шага и принимает маршрут без действий.
 }
 
 message ExtendMissionResponse {

@@ -5,12 +5,19 @@
 #include <string>
 
 #include "fms_types.pb.h"
+#include "fleet_dispatch.pb.h"
 #include "vda5050.hpp"
 
 // Проверить шаг до построения order'а. Пустая строка — всё в порядке, иначе текст ошибки
 // (уйдёт в INVALID_ARGUMENT).
 std::string validate_move_step(const fms::v1::MoveStep& step);
 std::string validate_action_step(const fms::v1::ActionStep& step);
+
+// Собрать новую геометрию, сохранив выданный префикс и цель.
+// При ошибке result сохраняется, результат функции содержит причину.
+std::string prepare_move_tail(const fms::v1::MoveStep& current,
+                              const fms::dispatch::v1::RouteTail& tail,
+                              std::uint32_t wanted, fms::v1::MoveStep& result);
 
 // MoveStep → VDA order: маршрут по узлам и рёбрам, base и horizon по released_nodes.
 // Заголовок не заполняется — это делает сессия при отправке.

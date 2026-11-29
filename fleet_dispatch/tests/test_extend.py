@@ -166,12 +166,12 @@ def test_revisions_and_invalid_requests(robot):
     # Base не отзывается и не длиннее маршрута
     expect_error(grpc.StatusCode.INVALID_ARGUMENT, extend, robot, mission_id, revision=2, released_nodes=2)
     expect_error(grpc.StatusCode.INVALID_ARGUMENT, extend, robot, mission_id, revision=2, released_nodes=5)
-    # Не тот шаг, неизвестная миссия, замена хвоста
+    # Не тот шаг, неизвестная миссия, замена хвоста с потерей цели
     expect_error(grpc.StatusCode.FAILED_PRECONDITION, extend, robot, mission_id, revision=2, released_nodes=4,
                  step="no-such-step")
     expect_error(grpc.StatusCode.NOT_FOUND, extend, robot, "no-such-mission", revision=1, released_nodes=2)
     tail = dpb.RouteTail(from_index=2)
-    expect_error(grpc.StatusCode.UNIMPLEMENTED, extend, robot, mission_id, revision=2, replace_tail=tail)
+    expect_error(grpc.StatusCode.INVALID_ARGUMENT, extend, robot, mission_id, revision=2, replace_tail=tail)
 
     # Робот встал на b — на конце новой base
     move = wait_for_release(robot, missions, mission_id, at="b", meters=3)
