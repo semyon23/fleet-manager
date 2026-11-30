@@ -51,6 +51,30 @@ def test_released_node_after_horizon(robot):
     robot.wait_error("VALIDATION_FAILURE", robot.send(order))
 
 
+def test_released_node_immediately_after_closed_edge(robot):
+    before = robot.state()
+    pose = Pose.from_state(before)
+    route = Route(pose, count=1)
+    order = build_order(new_order_id(), 0, route.nodes, released=2, map_id=route.map_id)
+    # Узел B помечен released, но разрешения на единственное ребро A–B нет.
+    order["edges"][0]["released"] = False
+
+    s = robot.wait_error("VALIDATION_FAILURE", robot.send(order))
+    assert_order_unchanged(s, before["orderId"], before["orderUpdateId"])
+    robot.assert_stays(
+        lambda s: not s["driving"] and s["lastNodeId"] == before["lastNodeId"]
+        and s["mobileRobotPosition"]["x"] == pytest.approx(pose.x)
+        and s["mobileRobotPosition"]["y"] == pytest.approx(pose.y),
+        1.0, "a closed edge must not cause motion",
+    )
+
+    # После фактической выдачи ребра робот может выполнить тот же заказ.
+    order["edges"][0]["released"] = True
+    mark = robot.send(order)
+    robot.wait_accepted(order, mark)
+    assert robot.wait_idle(robot.drive_timeout(1))["lastNodeId"] == route.node_id(1)
+
+
 def test_unknown_enum_value(robot):
     route = Route(robot.pose(), count=1)
     order = build_order(new_order_id(), 0, route.nodes, released=2, map_id=route.map_id)

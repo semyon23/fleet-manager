@@ -121,11 +121,12 @@ std::optional<OrderManager::Rejection> OrderManager::validate_structure(const vd
         if (edge.released && !next.released){
             return fail("Released edge " + edge.edge_id + " leads to unreleased node");
         }
-        if (horizon_started && (edge.released || next.released)){
-            return fail("Released element after horizon at edgeId " + edge.edge_id);
-        }
+        // Horizon начинается на первом закрытом ребре. Узел сразу за ним тоже закрыт.
         if (!edge.released){
             horizon_started = true;
+        }
+        if (horizon_started && (edge.released || next.released)){
+            return fail("Released element after horizon at edgeId " + edge.edge_id);
         }
     }
     return std::nullopt;

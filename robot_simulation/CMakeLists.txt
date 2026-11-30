@@ -38,10 +38,17 @@ if(FMS_BUILD_TESTS)
 
     add_executable(robot_simulation_unit
             unit_tests/test_robot_drive_arrival.cpp
+            unit_tests/test_order_release.cpp
             src/motion/RobotDriveController.cpp
+            src/vda/OrderManager.cpp
     )
     target_include_directories(robot_simulation_unit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(robot_simulation_unit PRIVATE Catch2::Catch2WithMain)
+    target_link_libraries(robot_simulation_unit PRIVATE
+            Catch2::Catch2WithMain
+            vda5050
+            nlohmann_json::nlohmann_json
+            spdlog::spdlog
+    )
     catch_discover_tests(robot_simulation_unit)
 endif()
 #// /home/ubuntu/fleet-manager/robot_simulation/trees/robot_tree.xml
