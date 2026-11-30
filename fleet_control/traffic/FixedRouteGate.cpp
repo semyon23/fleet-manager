@@ -337,10 +337,10 @@ GateResult FixedRouteGate::check_impl(
                 lane_blocked ? "lane" : "node", lane_blocked ? graph.edges[edge].id : graph.nodes[node].id,
                 blocker->first);
 
-            // i — число узлов перед конфликтом. Ищем границу назад,
-            // пока она ещё удлиняет прежний base.
+            // Сначала найдём безопасный подъезд. До выдачи проверим,
+            // стоит ли проезжать поворот на свободный объезд.
             while (i > old_size && !(*can_wait)(wanted.nodes[i - 1])) --i;
-            if (i == old_size && detour_router && old.reached + 1 == old_size) {
+            if (detour_router && old.reached + 1 == old_size) {
                 const auto free = [&](std::uint32_t edge, std::uint32_t to) {
                     const auto lane = guard.owner(resources.lane_resource(edge));
                     const auto node = guard.owner(resources.node_resource(to));
@@ -377,6 +377,13 @@ GateResult FixedRouteGate::check_impl(
                             });
                             if (holder != by_robot.end() && preferred->max_wait.count() > 0 &&
                                 timing->observe(*holder->second).fresh) {
+                                const auto approach = std::span(wanted.edges).subspan(old_size - 1, i - old_size);
+                                // Подъезд полезен, если SIPP тоже идёт этим путём.
+                                // Выдаём только уже проверенную свободную часть до точки ожидания.
+                                if (!approach.empty() && approach.size() <= route.edges.size() &&
+                                    std::equal(approach.begin(), approach.end(), route.edges.begin())) {
+                                    return {true, reason + " (SIPP chooses the original approach)", i};
+                                }
                                 const auto& held = *holder->second;
                                 return wait_here({old.key, holder->first, held.key, held.reached,
                                                   timing->tick + preferred->max_wait});

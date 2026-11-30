@@ -371,6 +371,8 @@ TEST_CASE("A stopped robot can bypass a blocked continuation", "[solo-detour]") 
     SECTION("there is a safe ordinary approach") {
         wanted.nodes = {4, 0, 5, 1, 3};
         wanted.edges = {0, 5, 6, 2};
+        // Объезд через 2 закрыт. Можно лишь подъехать к безопасному узлу 5.
+        robots.push_back({"C", "test", "2", true, false});
         const auto result = plan();
         REQUIRE(result.granted);
         CHECK(result.released_nodes == 3);
@@ -481,5 +483,76 @@ TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live
         SECTION("long") { progress->remaining_fraction = 1.0; }
         SECTION("unknown") { progress.reset(); }
         check_detour(plan());
+    }
+}
+
+TEST_CASE("A stopped robot can take a detour before the ordinary approach", "[preemptive-detour]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"start"}, {"n008"}, {"n006"}, {"n005"}, {"n004"}, {"n001"}, {"n019"}, {"exit"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i)
+        g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"start-n008", 0, 1, 1}, {"n008-n006", 1, 2, 1}, {"n006-n005", 2, 3, 1},
+               {"n005-n004", 3, 4, 1}, {"n004-n001", 4, 5, 1}, {"n006-n019", 2, 6, 5},
+               {"n019-n001", 6, 5, 5}, {"n004-exit", 4, 7, 16}};
+
+    const ProtectedRoute base{"A", "A/s1", "test", 1, {0, 1}, {0}, 1};
+    const ProtectedRoute wanted{"A", "A/s1", "test", 1, {0, 1, 2, 3, 4, 5}, {0, 1, 2, 3, 4}, 1};
+    const ProtectedRoute blocker{"B", "B/s0", "test", 1, {4, 7}, {7}, 0};
+    std::vector held{base, blocker};
+    std::vector<TrafficOccupant> robots{{"A", "test", "n008", true, true},
+                                        {"B", "test", "n004", false, true}};
+    routing::Router router(g, 1.0);
+    const TimedDetourPlanner planner(g, 1.0);
+    std::optional<ForecastProgress> progress = ForecastProgress{DetourTiming::now, 0.25};
+    const DetourTiming timing{planner, [&](const ProtectedRoute&) {
+        return DetourObservation{true, progress};
+    }, {}};
+    const auto plan = [&] {
+        return FixedRouteGate{}.plan_extension(g, robots, held, wanted,
+            [](std::uint32_t) { return true; }, &router, &timing);
+    };
+
+    SECTION("waiting is slow or its duration is unknown") {
+        SECTION("known slow release") { progress = ForecastProgress{DetourTiming::now, 1.0}; }
+        SECTION("no release forecast") { progress.reset(); }
+
+        // n005 безопасен для остановки, но заезд туда оставит ответвление позади.
+        const auto result = plan();
+        REQUIRE(result.granted);
+        REQUIRE(result.detour);
+        CHECK(result.detour->nodes == std::vector<std::uint32_t>{1, 2, 6, 5});
+        CHECK(result.detour->edges == std::vector<std::uint32_t>{1, 5, 6});
+        CHECK(result.released_nodes == 5);
+    }
+
+    SECTION("a short forecast wait favors the safe approach") {
+        // B освободит n004 примерно за 4,5 с. Исходный ход до цели
+        // с небольшой паузой быстрее объезда за 11 с.
+        const auto result = plan();
+        REQUIRE(result.granted);
+        CHECK_FALSE(result.detour);
+        CHECK_FALSE(result.wait);
+        CHECK(result.released_nodes == 4); // Резерв заканчивается перед занятым n004.
+    }
+
+    SECTION("the detour is also blocked") {
+        robots.push_back({"C", "test", "n019", true, false});
+        const auto result = plan();
+        REQUIRE(result.granted);
+        CHECK_FALSE(result.detour);
+        CHECK(result.released_nodes == 4); // До n005 включительно. n004 остаётся занятым.
+        CHECK(result.reason == "node n004 is reserved by robot B");
+    }
+
+    SECTION("the original route is open") {
+        held[1].reached = 1;
+        robots[1].node = "exit";
+        const auto result = plan();
+        REQUIRE(result.granted);
+        CHECK_FALSE(result.detour);
+        CHECK(result.released_nodes == wanted.nodes.size());
+        CHECK(result.reason.empty());
     }
 }

@@ -54,7 +54,7 @@ namespace traffic {
         std::string reason;
         // Абсолютное число узлов base, включая уже пройденные.
         std::size_t released_nodes = 0;
-        // Путь от выданной границы до прежней цели, если обычная выдача невозможна.
+        // Выбранный путь от выданной границы до прежней цели.
         std::optional<routing::Route> detour;
         std::optional<DetourWait> wait;
     };
@@ -121,8 +121,8 @@ namespace traffic {
             const ProtectedRoute &wanted,
             const RecoveryBounds &recovery) const;
 
-        // Возвращает границу для штатного продления. При конфликте разрешает
-        // подъезд до последнего свободного узла, где допустимо ждать.
+        // При конфликте сравнивает объезд с продолжением исходного пути.
+        // Подъезд заканчивается на свободном узле, где допустимо ждать.
         // Router передаётся после подтверждения остановки на границе base.
         GateResult plan_extension(
             const Graph& graph,
