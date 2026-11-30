@@ -14,6 +14,7 @@ struct DriveWaypoint {
     std::string node_id;
     bool stop = false;
     std::optional<double> theta;
+    std::optional<double> maximum_speed;  // [м/с] лимит входящего ребра
 };
 
 class RobotDriveController {
@@ -58,6 +59,8 @@ private:
 
     double remaining_to_stop() const;
     double corner_speed(std::size_t i) const;
+    double edge_speed_limit(const DriveWaypoint& waypoint) const;
+    double speed_limit_ahead(double dt) const;
     void pass_transit_nodes(std::vector<std::string>& reached);
 
     MotionConfig config_;

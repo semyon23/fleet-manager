@@ -38,6 +38,7 @@ if(FMS_BUILD_TESTS)
 
     add_executable(robot_simulation_unit
             unit_tests/test_robot_drive_arrival.cpp
+            unit_tests/test_robot_drive_speed.cpp
             unit_tests/test_order_release.cpp
             src/motion/RobotDriveController.cpp
             src/vda/OrderManager.cpp

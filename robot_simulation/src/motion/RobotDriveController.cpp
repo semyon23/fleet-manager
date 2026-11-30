@@ -20,6 +20,7 @@ void RobotDriveController::append_path(std::vector<DriveWaypoint> wps){
     // прошлой base. Если робот ещё не доехал до неё, она уже в очереди:
     // обновляем её параметры и не дублируем.
     if (!path_.empty() && path_.back().node_id == wps.front().node_id) {
+        // Стыковочный узел уже хранит лимит выданного входящего ребра.
         path_.back().stop = wps.front().stop;
         path_.back().theta = wps.front().theta;
         wps.erase(wps.begin());
@@ -92,13 +93,50 @@ double RobotDriveController::corner_speed(std::size_t i) const{
     return std::max(config_.max_speed * std::cos(turn / 2.0), config_.min_corner_speed);
 }
 
+double RobotDriveController::edge_speed_limit(const DriveWaypoint& waypoint) const {
+    return std::min(config_.max_speed, waypoint.maximum_speed.value_or(config_.max_speed));
+}
+
+double RobotDriveController::speed_limit_ahead(double dt) const {
+    double limit = edge_speed_limit(path_.front());
+    const double dv = config_.max_accel * dt;
+    double distance = 0.0;
+    double previous_radius = 0.0;
+    double x = x_;
+    double y = y_;
+
+    for (std::size_t i = 0; i + 1 < path_.size() && !path_[i].stop; ++i) {
+        const auto& waypoint = path_[i];
+        // Контроллер может перейти на следующее ребро внутри радиуса узла.
+        // Берём самый ранний переход, который возможен при лимите этого ребра.
+        const double radius = std::max(config_.switch_radius, edge_speed_limit(waypoint) * 0.5);
+        distance += std::max(0.0, std::hypot(waypoint.x - x, waypoint.y - y) - previous_radius - radius);
+        const double next_limit = edge_speed_limit(path_[i + 1]);
+        if (next_limit < limit) {
+            // За тик пройдём v * dt. После него нужен запас для торможения с v до next_limit.
+            const double braking_speed = std::sqrt(dv * dv + next_limit * next_limit +
+                                                   2.0 * config_.max_accel * distance) - dv;
+            limit = std::min(limit, std::max(next_limit, braking_speed));
+        }
+        previous_radius = radius;
+        x = waypoint.x;
+        y = waypoint.y;
+    }
+    return limit;
+}
+
 // Проезжаем транзитные вершины: вошли в радиус переключения — берём следующую
 void RobotDriveController::pass_transit_nodes(std::vector<std::string>& reached){
     while (!path_.empty() && !path_.front().stop) {
-        const auto& wp = path_.front();
+        auto& wp = path_.front();
         const double r = std::max(config_.switch_radius, speed_ * 0.5);  // на скорости раньше
         if (std::hypot(wp.x - x_, wp.y - y_) > r)
             break;
+        if (path_.size() > 1 && speed_ > edge_speed_limit(path_[1]) + 1e-9) {
+            // При позднем продлении сохраняем остановку перед более медленным ребром.
+            wp.stop = true;
+            break;
+        }
         reached.push_back(wp.node_id);
         path_.pop_front();
     }
@@ -140,7 +178,7 @@ void RobotDriveController::update_position(double dt){
             const double d_corner = std::max(0.0, dist - r);
             const double v_turn = std::sqrt(v_corner * v_corner + 2.0 * config_.max_accel * d_corner);
 
-            desired_speed = std::min({config_.max_speed, v_stop, v_turn})
+            desired_speed = std::min({speed_limit_ahead(dt), v_stop, v_turn})
                             * std::max(0.0, std::cos(bearing));
             // Даже в нескольких сантиметрах от цели робот должен иметь
             // возможность развернуться и доехать до неё.

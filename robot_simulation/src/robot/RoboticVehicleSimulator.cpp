@@ -304,6 +304,10 @@ std::vector<DriveWaypoint> RoboticVehicleSimulator::build_segment(std::uint32_t 
             std::cerr << "[Robot] node '" << node.node_id << "' has no nodePosition, segment cut\n";
             break;
         }
+        const auto* incoming = find_edge(node.sequence_id - 1);
+        if (!incoming || !incoming->released) {
+            break;
+        }
 
         DriveWaypoint wp;
         wp.x = node.node_position->x;
@@ -311,6 +315,7 @@ std::vector<DriveWaypoint> RoboticVehicleSimulator::build_segment(std::uint32_t 
         wp.node_id = node.node_id;
         wp.theta = node.node_position->theta;
         wp.stop = is_blocking(node);
+        wp.maximum_speed = incoming->maximum_speed;
 
         wps.push_back(std::move(wp));
 

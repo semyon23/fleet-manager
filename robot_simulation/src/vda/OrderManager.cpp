@@ -1,4 +1,5 @@
 #include "include/vda/OrderManager.hpp"
+#include <cmath>
 #include <spdlog/spdlog.h>
 
 namespace {
@@ -118,6 +119,10 @@ std::optional<OrderManager::Rejection> OrderManager::validate_structure(const vd
     for (std::size_t i = 0; i < order.edges.size(); ++i){
         const auto& edge = order.edges[i];
         const auto& next = order.nodes[i + 1];
+        // Нулевой или отрицательный лимит делает проезд невыполнимым.
+        if (edge.maximum_speed && (!std::isfinite(*edge.maximum_speed) || *edge.maximum_speed <= 0.0)){
+            return fail("Invalid maximumSpeed on edgeId " + edge.edge_id);
+        }
         if (edge.released && !next.released){
             return fail("Released edge " + edge.edge_id + " leads to unreleased node");
         }
