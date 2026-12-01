@@ -29,7 +29,7 @@ class SippStand(MotionStand):
                                HTTP_ADDRESS=self.ctladdr)
         wait(lambda: self.http("GET", "/api/health")[0] == 200, "control HTTP", 25)
 
-    def prepare(self, map_geometry=None, *, peer_start="X"):
+    def prepare(self, map_geometry=None, *, peer_start="X", lead_start="A", layout=None):
         import yaml
 
         cfg = yaml.safe_load((self.tmp / "simulator.yaml").read_text())
@@ -45,20 +45,21 @@ class SippStand(MotionStand):
         rc, _ = self.wire.client.subscribe("amr/v3/ktc/amr102/#", qos=1)
         assert rc == 0 and self.wire.sub.wait(5)
 
-        if map_geometry is None:
-            # B–X–C занимает 6 м. Свободный обход через D длиннее, чем
-            # короткая ветка плюс оставшееся время выезда второго робота из X.
-            points = {"A": (1, 4), "B": (2, 4), "X": (4, 4), "C": (8, 4),
-                      "D": (4, 17), "Y": (4, 15)}
-            edges = ["AB", "BA", "BX", "XB", "XC", "CX", "BD", "DB", "DC", "CD", "XY", "YX"]
-        else:
-            points, edges = map_geometry
-        layout = dict(id="map_1", name="SIPP detour", width=220, height=380,
-                      meta={"resolution": .05, "origin": [0, 0, 0]},
-                      waypoints=[dict(id=node, u=round(x / .05), v=380 - round(y / .05))
-                                 for node, (x, y) in points.items()],
-                      edges=[{"id": e, "from": e[0], "to": e[1]} for e in edges],
-                      stations=[], zones=[], assignedRobots=[])
+        if layout is None:
+            if map_geometry is None:
+                # B–X–C занимает 6 м. Свободный обход через D длиннее, чем
+                # короткая ветка плюс оставшееся время выезда второго робота из X.
+                points = {"A": (1, 4), "B": (2, 4), "X": (4, 4), "C": (8, 4),
+                          "D": (4, 17), "Y": (4, 15)}
+                edges = ["AB", "BA", "BX", "XB", "XC", "CX", "BD", "DB", "DC", "CD", "XY", "YX"]
+            else:
+                points, edges = map_geometry
+            layout = dict(id="map_1", name="SIPP detour", width=220, height=380,
+                          meta={"resolution": .05, "origin": [0, 0, 0]},
+                          waypoints=[dict(id=node, u=round(x / .05), v=380 - round(y / .05))
+                                     for node, (x, y) in points.items()],
+                          edges=[{"id": e, "from": e[0], "to": e[1]} for e in edges],
+                          stations=[], zones=[], assignedRobots=[])
 
         def save_map():
             code, body = self.http("POST", "/api/fms/maps", layout)
@@ -68,7 +69,7 @@ class SippStand(MotionStand):
             return True
 
         wait(save_map, "map saved")
-        for robot, start in (("A", "A"), ("D", peer_start)):
+        for robot, start in (("A", lead_start), ("D", peer_start)):
             reply = self.http("POST", "/api/fms/robots",
                               dict(id=robot, manufacturer="ktc", serialNumber=SERIAL[robot]))
             assert reply[0] == 201, reply

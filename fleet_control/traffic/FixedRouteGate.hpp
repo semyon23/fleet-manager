@@ -47,6 +47,7 @@ namespace traffic {
         std::string blocker_key;
         std::size_t blocker_reached;
         std::chrono::steady_clock::time_point until;
+        std::string reason;  // Сравнение при выборе ожидания для журнала.
     };
 
     struct GateResult {
@@ -84,6 +85,8 @@ namespace traffic {
     };
 
     struct DetourObservation {
+        // Свежесть позволяет сохранить прежний срок ожидания.
+        // Для новой оценки progress требуется подтверждённое движение.
         bool fresh = false;
         std::optional<ForecastProgress> progress;
     };
@@ -124,6 +127,7 @@ namespace traffic {
         // При конфликте сравнивает объезд с продолжением исходного пути.
         // Подъезд заканчивается на свободном узле, где допустимо ждать.
         // Router передаётся после подтверждения остановки на границе base.
+        // Пока робот подтверждает новый шаг, разрешается только целиком свободный путь.
         GateResult plan_extension(
             const Graph& graph,
             std::span<const TrafficOccupant> occupants,
@@ -131,7 +135,8 @@ namespace traffic {
             const ProtectedRoute& wanted,
             const CanWait& can_wait,
             routing::Router* detour_router = nullptr,
-            const DetourTiming* timing = nullptr) const;
+            const DetourTiming* timing = nullptr,
+            bool wait_for_step_confirmation = false) const;
 
     private:
         GateResult check_impl(
@@ -142,7 +147,8 @@ namespace traffic {
             const RecoveryBounds& recovery,
             const CanWait* can_wait,
             routing::Router* detour_router = nullptr,
-            const DetourTiming* timing = nullptr) const;
+            const DetourTiming* timing = nullptr,
+            bool wait_for_step_confirmation = false) const;
     };
 
 } // namespace traffic

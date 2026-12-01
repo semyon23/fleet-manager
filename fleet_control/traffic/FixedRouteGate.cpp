@@ -94,9 +94,11 @@ GateResult FixedRouteGate::plan_extension(
     const ProtectedRoute& wanted,
     const CanWait& can_wait,
     routing::Router* detour_router,
-    const DetourTiming* timing) const {
+    const DetourTiming* timing,
+    bool wait_for_step_confirmation) const {
     return check_impl(graph, occupants, routes, wanted,
-                      RecoveryBounds{graph.map_id, graph.version, true, {}}, &can_wait, detour_router, timing);
+                      RecoveryBounds{graph.map_id, graph.version, true, {}},
+                      &can_wait, detour_router, timing, wait_for_step_confirmation);
 }
 
 GateResult FixedRouteGate::check_impl(
@@ -107,7 +109,8 @@ GateResult FixedRouteGate::check_impl(
     const RecoveryBounds& recovery,
     const CanWait* can_wait,
     routing::Router* detour_router,
-    const DetourTiming* timing) const {
+    const DetourTiming* timing,
+    bool wait_for_step_confirmation) const {
 
     if (!recovery.complete || recovery.map != graph.map_id ||
         recovery.version != graph.version) {
@@ -337,6 +340,11 @@ GateResult FixedRouteGate::check_impl(
                 lane_blocked ? "lane" : "node", lane_blocked ? graph.edges[edge].id : graph.nodes[node].id,
                 blocker->first);
 
+            if (wait_for_step_confirmation) {
+                // После первого state можно сравнить безопасный подъезд с объездом.
+                return {false, reason + " (waiting for new step confirmation)", old_size};
+            }
+
             // Сначала найдём безопасный подъезд. До выдачи проверим,
             // стоит ли проезжать поворот на свободный объезд.
             while (i > old_size && !(*can_wait)(wanted.nodes[i - 1])) --i;
@@ -351,8 +359,7 @@ GateResult FixedRouteGate::check_impl(
                 auto detour = detour_router->route(old.nodes.back(), std::span(&goal, 1), free);
                 if (detour && !detour->edges.empty()) {
                     const auto wait_here = [&](const DetourWait& wait) {
-                        return GateResult{false, reason + " (SIPP waits for confirmed release)",
-                                          old_size, std::nullopt, wait};
+                        return GateResult{false, wait.reason, old_size, std::nullopt, wait};
                     };
                     if (timing) {
                         const auto* wait = timing->waiting;
@@ -363,14 +370,18 @@ GateResult FixedRouteGate::check_impl(
                         if (same_wait) {
                             // Сохраняем выбор между кадрами. Дедлайн одного
                             // и того же ожидания повторно не запускаем.
-                            if (timing->tick < wait->until && timing->observe(*peer->second).fresh)
+                            const bool expired = timing->tick >= wait->until;
+                            if (!expired && timing->observe(*peer->second).fresh)
                                 return wait_here(*wait);
+                            reason += expired ? " (wait deadline expired)" : " (peer motion unconfirmed)";
                         } else if (auto preferred = timed_detour(
                                        graph, occupants, by_robot, ids, robot, *detour, *timing)) {
                             auto& route = preferred->route;
+                            const auto comparison = std::format("{} (SIPP arrival {:.2f}s, free detour {:.2f}s)",
+                                                                reason, route.seconds, detour->seconds);
                             const auto conflict = guard.extend(robot, 1, route.nodes, route.edges);
                             if (!conflict)
-                                return {true, {}, old_size + route.edges.size(), std::move(route)};
+                                return {true, comparison, old_size + route.edges.size(), std::move(route)};
 
                             const auto holder = std::ranges::find_if(by_robot, [&](const auto& entry) {
                                 return ids.at(entry.first) == conflict->owner;
@@ -382,16 +393,18 @@ GateResult FixedRouteGate::check_impl(
                                 // Выдаём только уже проверенную свободную часть до точки ожидания.
                                 if (!approach.empty() && approach.size() <= route.edges.size() &&
                                     std::equal(approach.begin(), approach.end(), route.edges.begin())) {
-                                    return {true, reason + " (SIPP chooses the original approach)", i};
+                                    return {true, comparison + " (SIPP chooses the original approach)", i};
                                 }
                                 const auto& held = *holder->second;
                                 return wait_here({old.key, holder->first, held.key, held.reached,
-                                                  timing->tick + preferred->max_wait});
+                                                  timing->tick + preferred->max_wait,
+                                                  comparison + " (SIPP waits for confirmed release)"});
                             }
                         }
                     }
                     if (!guard.extend(robot, 1, detour->nodes, detour->edges)) {
-                        return {true, {}, old_size + detour->edges.size(), std::move(detour)};
+                        return {true, std::format("{} (free detour {:.2f}s)", reason, detour->seconds),
+                                old_size + detour->edges.size(), std::move(detour)};
                     }
                 }
             }

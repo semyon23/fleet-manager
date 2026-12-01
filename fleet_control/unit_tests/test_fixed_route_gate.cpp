@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <numbers>
 #include <stdexcept>
 
 #include "traffic/FixedRouteGate.hpp"
@@ -406,6 +407,59 @@ TEST_CASE("A stopped robot can bypass a blocked continuation", "[solo-detour]") 
     CHECK(gate.check(g, robots, std::span(&reserved, 1), reserved).granted);
 }
 
+TEST_CASE("First release on a new step can wait for route comparison", "[traffic-step-start]") {
+    auto g = graph();
+    // Короткий путь 0–1–2–3. Из 0 можно объехать через 4, прежде чем проехать узел 1.
+    g.edges = {{"01", 0, 1, 1}, {"12", 1, 2, 1}, {"23", 2, 3, 1},
+               {"04", 0, 4, 4}, {"43", 4, 3, 4}};
+    auto base = route("A", 0);
+    base.key = "trip/0/s1";
+    auto wanted = base;
+    wanted.nodes = {0, 1, 2, 3};
+    wanted.edges = {0, 1, 2};
+    std::vector<TrafficOccupant> robots{{"A", "test", "0", true, true},
+                                        {"B", "test", "2", true, false}};
+    routing::Router router(g, 1);
+    FixedRouteGate gate;
+    const auto plan = [&](bool confirmed) {
+        return gate.plan_extension(g, robots, std::span(&base, 1), wanted,
+                                   [](std::uint32_t) { return true; },
+                                   confirmed ? &router : nullptr, nullptr, !confirmed);
+    };
+
+    SECTION("a free route can be released while the step is being confirmed") {
+        robots.pop_back();
+        const auto result = plan(false);
+        REQUIRE(result.granted);
+        CHECK(result.released_nodes == 4);
+        CHECK_FALSE(result.detour);
+
+        // Пока ждали запись команды, другой робот занял один из выбранных узлов.
+        robots.push_back({"B", "test", "2", true, false});
+        CHECK_FALSE(gate.check(g, robots, std::span(&wanted, 1), wanted).granted);
+    }
+    SECTION("the first moving update takes the available detour") {
+        const auto pending = plan(false);
+        CHECK_FALSE(pending.granted);
+        CHECK(pending.released_nodes == 1);
+        CHECK_FALSE(pending.detour);
+
+        const auto result = plan(true);
+        REQUIRE(result.granted);
+        REQUIRE(result.detour);
+        CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 4, 3});
+        CHECK(result.released_nodes == 3);
+    }
+    SECTION("a blocked detour leaves a safe approach after confirmation") {
+        robots.push_back({"C", "test", "4", true, false});
+        CHECK_FALSE(plan(false).granted);
+        const auto result = plan(true);
+        REQUIRE(result.granted);
+        CHECK_FALSE(result.detour);
+        CHECK(result.released_nodes == 2);
+    }
+}
+
 TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live-detour]") {
     auto g = graph();
     // Короткий путь 0→1→3 за 2 с, объезд 0→2→3 за 10 с.
@@ -554,5 +608,74 @@ TEST_CASE("A stopped robot can take a detour before the ordinary approach", "[pr
         CHECK_FALSE(result.detour);
         CHECK(result.released_nodes == wanted.nodes.size());
         CHECK(result.reason.empty());
+    }
+}
+
+TEST_CASE("traffic: a near transit sample keeps the faster short route", "[traffic-transit]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"B", 0, 0}, {"X", 2, 0}, {"C", 6, 0},
+               {"W", 6, -8}, {"P", 2, -3}, {"Y", 2, 4}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i)
+        g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"BX", 0, 1, 2}, {"XC", 1, 2, 4}, {"BW", 0, 3, 10}, {"WC", 3, 2, 8},
+               {"PX", 4, 1, 3, 0.5}, {"XY", 1, 5, 4}};
+
+    const ProtectedRoute base{"A", "A/s0", "test", 1, {0}, {}, 0};
+    const ProtectedRoute wanted{"A", "A/s0", "test", 1, {0, 1, 2}, {0, 1}, 0};
+    const ProtectedRoute peer{"D", "D/s0", "test", 1, {4, 1, 5}, {4, 5}, 1};
+    std::vector held{base, peer};
+    std::vector<TrafficOccupant> robots{{"A", "test", "B", true, true},
+                                       {"D", "test", "X", false, true}};
+    routing::Router router(g, 1.0);
+    const TimedDetourPlanner planner(g, 1.0);
+    const FixedRouteGate gate;
+    // D подтвердил X, но до центра осталось 0,375 м на ребре со скоростью 0,5 м/с.
+    ForecastPose pose{DetourTiming::now, 2, -0.375, std::numbers::pi_v<double> / 2};
+    const auto observe = [&](const ProtectedRoute& route) {
+        return DetourObservation{true, planner.forecast.progress_at(
+            g, route.edges, route.reached, pose, 0.5)};
+    };
+    const DetourTiming timing{planner, observe, {}};
+    const auto plan = [&] {
+        return gate.plan_extension(g, robots, held, wanted,
+            [](std::uint32_t) { return true; }, &router, &timing);
+    };
+
+    SECTION("arrival forecast includes the remainder before X") {
+        const auto observation = observe(peer);
+        REQUIRE(observation.progress);
+        const ForecastBase view{1, std::span(peer.nodes).subspan(1),
+                                std::span(peer.edges).subspan(1), observation.progress};
+        const auto table = planner.forecast.build(DetourTiming::now, std::span(&view, 1),
+                                                  DetourTiming::limits);
+        REQUIRE(table);
+        // 2,0 с на шкале SIPP + 0,75 с до X + 4,0 с до Y + 0,5 с запаса.
+        CHECK(table->safe_intervals(table->resources().node_resource(1), {2'000, 10'000}) ==
+              std::vector<Interval>{{7'250, 10'000}});
+
+        const auto waiting = plan();
+        REQUIRE(waiting.wait);
+        CHECK_FALSE(waiting.granted);
+        CHECK(waiting.released_nodes == 1);
+        CHECK_FALSE(gate.check(g, robots, held, wanted).granted);
+
+        // Только подтверждение Y позволяет выдать X по тому же маршруту.
+        held[1].reached = 2;
+        robots[1].node = "Y";
+        const auto direct = plan();
+        CHECK(direct.granted);
+        CHECK_FALSE(direct.detour);
+        CHECK(direct.released_nodes == 3);
+    }
+
+    SECTION("a pose without a matching transit observation leaves the detour available") {
+        SECTION("too far from X") { pose.y = -0.625; }
+        SECTION("heading back toward P") { pose.theta = -pose.theta; }
+        const auto detour = plan();
+        REQUIRE(detour.granted);
+        REQUIRE(detour.detour);
+        CHECK(detour.detour->nodes == std::vector<std::uint32_t>{0, 3, 2});
     }
 }

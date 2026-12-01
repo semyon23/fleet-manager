@@ -180,11 +180,12 @@ class Stand:
         for tool in ("mosquitto", "proot", "stdbuf"):
             assert shutil.which(tool), f"missing {tool}"
         name = "fms_controlcp_" + uuid.uuid4().hex[:16]
-        self.url = f"postgresql://fms:fms@127.0.0.1:5432/{name}"
+        port = str(int(os.getenv("FMS_STAND_PGPORT", "5432")))
+        self.url = f"postgresql://fms:fms@127.0.0.1:{port}/{name}"
         print(f"database={name} logs={tmp}", flush=True)
         pg = ["sudo", "-n", "-u", "postgres"]
-        subprocess.run([*pg, "createdb", "-O", "fms", name], check=True)
-        stack.callback(subprocess.run, [*pg, "dropdb", name], check=True)
+        subprocess.run([*pg, "createdb", "-p", port, "-O", "fms", name], check=True)
+        stack.callback(subprocess.run, [*pg, "dropdb", "-p", port, name], check=True)
         with ExitStack() as reserved:
             ports = []
             for _ in range(5):

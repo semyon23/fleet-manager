@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -10,9 +11,17 @@
 
 namespace traffic {
 
+struct ForecastPose {
+    Time observed_at;
+    double x;
+    double y;
+    double theta;
+};
+
 struct ForecastProgress {
     Time observed_at;
     double remaining_fraction;  // Доля первого ребра, которую осталось проехать, от 0 до 1.
+    Time incoming_remaining = 0;  // Время до центра транзитного узла, мс.
 };
 
 struct ForecastBase {
@@ -21,7 +30,7 @@ struct ForecastBase {
     // Стоящий робот без маршрута занимает один узел.
     std::span<const std::uint32_t> nodes;
     std::span<const std::uint32_t> edges;
-    // Только при подтверждённом движении по первому ребру выданного участка.
+    // Подтверждённое движение через начальный узел или по первому выданному ребру.
     std::optional<ForecastProgress> progress;
 };
 
@@ -38,6 +47,12 @@ struct ForecastLimits {
 class TrafficForecast {
 public:
     TrafficForecast(const Graph& graph, double default_speed);
+
+    // edges содержит подтверждённые рёбра шага, включая пройденные.
+    // reached указывает на первое ребро после последнего сообщённого узла.
+    std::optional<ForecastProgress> progress_at(
+        const Graph& graph, std::span<const std::uint32_t> edges, std::size_t reached,
+        const ForecastPose& pose, double tolerance) const;
 
     std::optional<ReservationTable> build(
         Time now, std::span<const ForecastBase> bases, const ForecastLimits& limits) const;

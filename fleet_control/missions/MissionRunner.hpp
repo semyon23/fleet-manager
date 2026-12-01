@@ -184,9 +184,11 @@ private:
     bool at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
                           const Graph& graph) const;
     traffic::DetourObservation detour_observation(
-        const Graph& graph, const traffic::ProtectedRoute& base, std::int64_t wall_now) const;
+        const Graph& graph, const traffic::ProtectedRoute& base,
+        const traffic::TrafficForecast& forecast, std::int64_t wall_now) const;
     bool detour_ready(const Mission& mission, const Plan& plan,
                       const fms::dispatch::v1::ExtendMissionRequest& request) const;
+    bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
     void discard_unstaged_detour(const Mission& mission,
                                 const fms::dispatch::v1::ExtendMissionRequest& request);
 

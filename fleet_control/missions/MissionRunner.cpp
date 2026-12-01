@@ -1,7 +1,6 @@
 #include "MissionRunner.hpp"
 #include "fleet/Availability.hpp"
 
-#include <cmath>
 #include <limits>
 
 #include <boost/asio/as_tuple.hpp>
@@ -1435,7 +1434,8 @@ bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, s
 }
 
 traffic::DetourObservation MissionRunner::detour_observation(
-    const Graph& graph, const traffic::ProtectedRoute& base, std::int64_t wall_now) const {
+    const Graph& graph, const traffic::ProtectedRoute& base,
+    const traffic::TrafficForecast& forecast, std::int64_t wall_now) const {
     if (base.reached >= base.edges.size()) return {};
     const auto* robot = traffic_availability_->live_status(base.robot, mission_stream_instance_);
     if (!robot || !robot->localized() || !robot->has_pose() ||
@@ -1445,8 +1445,9 @@ traffic::DetourObservation MissionRunner::detour_observation(
     const auto sample = millis(robot->last_state_at());
     if (!sample || *sample > wall_now ||
         *sample < wall_now - traffic::DetourTiming::limits.max_sample_age) return {};
-    // Свежий статус позволяет удержать прежний выбор до дедлайна,
-    // даже когда для новой оценки поза и направление уже не подходят.
+
+    // Торможение и разница во времени между потоками состояния робота и миссии
+    // могут временно скрыть ETA. Уже начатое ожидание сохраняет свой дедлайн.
     const traffic::DetourObservation fresh{true, std::nullopt};
     if (!robot->driving()) return fresh;
 
@@ -1466,21 +1467,12 @@ traffic::DetourObservation MissionRunner::detour_observation(
         !progress.update_rejected().empty() ||
         !recovery_assessment::matches_move(*robot, mission->id, step, progress)) return fresh;
 
-    // Оцениваем остаток только если свежая поза внутри выданного ребра
-    // и робот движется в сторону следующего узла.
-    const auto& from = graph.nodes.at(base.nodes[base.reached]);
-    const auto& to = graph.nodes.at(base.nodes[base.reached + 1]);
-    const double dx = to.x - from.x, dy = to.y - from.y;
+    // Новый прогноз требует подтверждённого движения по текущему заказу.
     const auto& pose = robot->pose();
-    const double x = pose.x() - from.x, y = pose.y() - from.y;
-    const double length_sq = dx * dx + dy * dy;
-    if (!(length_sq > 0.0)) return fresh;
-    const double fraction = (x * dx + y * dy) / length_sq;
-    if (!(fraction > 0.0 && fraction < 1.0) ||
-        !(std::hypot(x - dx * fraction, y - dy * fraction) <= kOnNodeTolerance) ||
-        !(dx * std::cos(pose.theta()) + dy * std::sin(pose.theta()) > 0.0)) return fresh;
-    return {true, traffic::ForecastProgress{
-        traffic::DetourTiming::now - (wall_now - *sample), 1.0 - fraction}};
+    const auto observed_at = traffic::DetourTiming::now - (wall_now - *sample);
+    return {true, forecast.progress_at(
+        graph, std::span(base.edges).first(base.reached + 1), base.reached,
+        {observed_at, pose.x(), pose.y(), pose.theta()}, kOnNodeTolerance)};
 }
 
 bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,
@@ -1505,17 +1497,25 @@ bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,
         tail.nodes_size() != tail.edges_size() ||
         base.edges.size() != static_cast<std::size_t>(anchor) + tail.edges_size()) return false;
 
-    // Сверяем тот же зарезервированный объезд с текущими роботами и проездами.
     try {
         for (int i = 0; i < tail.edges_size(); ++i) {
             const auto at = static_cast<std::size_t>(anchor) + i;
             if (graph->nodes.at(base.nodes[at + 1]).id != tail.nodes(i).node_id() ||
                 graph->edges.at(base.edges[at]).id != tail.edges(i).edge_id()) return false;
         }
+    } catch (const std::logic_error&) {
+        return false;
+    }
+    return reserved_route_clear(*graph, base);
+}
+
+bool MissionRunner::reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const {
+    // Сверяем тот же зарезервированный участок с текущими роботами и проездами.
+    try {
         std::vector<traffic::ProtectedRoute> held;
         held.reserve(traffic_routes_.size());
         for (const auto& [robot, route] : traffic_routes_) held.push_back(route);
-        return traffic_gate_.check(*graph, traffic_availability_->traffic_occupants(), held, base).granted;
+        return traffic_gate_.check(graph, traffic_availability_->traffic_occupants(), held, base).granted;
     } catch (const std::logic_error&) {
         return false;
     }
@@ -1661,6 +1661,24 @@ asio::awaitable<void> MissionRunner::extension_loop() {
                 *services_.dispatch, envelope, response);
         } else {
             if (!traffic_ready()) continue;
+            if (!replacing && request.move_node_id() != "s0") {
+                if (!mission->current_step || *mission->current_step < 1 ||
+                    request.move_node_id() != std::format("s{}", *mission->current_step)) continue;
+                const auto step = static_cast<std::size_t>(*mission->current_step);
+                const auto& plan = plans_.at(id);
+                if (step >= plan.progress.size()) continue;
+                if (plan.progress[step].released_nodes() == 1) {
+                    // После ACK проверяем тот же первый участок. Байты журнала и резерв сохраняются.
+                    const auto* graph = maps_.find(mission->map_id);
+                    const auto held = traffic_routes_.find(mission->robot_id);
+                    if (!graph || graph->version != plan.traffic_version ||
+                        held == traffic_routes_.end() ||
+                        held->second.key != id + "/" + std::to_string(journal_attempt(id)) + "/" +
+                                                request.move_node_id() ||
+                        held->second.nodes.size() != request.released_nodes() ||
+                        !reserved_route_clear(*graph, held->second)) continue;
+                }
+            }
             sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMission>(*services_.dispatch, request, response);
         }
 
@@ -2132,21 +2150,30 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     const auto use = map->second.find(graph->nodes[node].id);
                     return use == map->second.end() || use->second == mission->robot_id;
                 };
-                auto* detour_router = at_tail_boundary(*mission, plan, step, *graph)
-                    ? maps_.router(mission->map_id) : nullptr;
+                const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
+                // Пока подтверждается новый заказ, частичный подъезд может увести за развилку.
+                // Ждём только там, где после подтверждения сможем проверить замену хвоста.
+                const bool wait_for_step_confirmation =
+                    step > 0 && progress.released_nodes() == 1 && !at_boundary &&
+                    mission->steps.at(step).actions.empty() &&
+                    step < plan.step_attempts.size() && plan.step_attempts[step] == 1;
+                auto* detour_router = at_boundary ? maps_.router(mission->map_id) : nullptr;
                 std::optional<traffic::DetourTiming> timing;
                 if (detour_router) {
                     if (const auto* timed = maps_.timed_detour(mission->map_id)) {
                         const auto waiting = detour_waits_.find(mission->id);
-                        timing.emplace(traffic::DetourTiming{*timed, [&](const traffic::ProtectedRoute& peer) {
-                            return detour_observation(*graph, peer, now);
-                        }, std::chrono::steady_clock::now(),
+                        timing.emplace(traffic::DetourTiming{
+                            *timed,
+                            [&, timed](const traffic::ProtectedRoute& peer) {
+                                return detour_observation(*graph, peer, timed->forecast, now);
+                            },
+                            std::chrono::steady_clock::now(),
                             waiting == detour_waits_.end() ? nullptr : &waiting->second});
                     }
                 }
                 const auto allowed = traffic_gate_.plan_extension(
                     *graph, occupants, held, wanted, can_wait, detour_router,
-                    timing ? &*timing : nullptr);
+                    timing ? &*timing : nullptr, wait_for_step_confirmation);
 
                 if (allowed.wait) detour_waits_.insert_or_assign(mission->id, *allowed.wait);
 
