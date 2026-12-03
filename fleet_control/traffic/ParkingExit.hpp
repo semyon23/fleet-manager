@@ -1,0 +1,28 @@
+#pragma once
+
+#include "routing/Router.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace traffic {
+
+struct ParkingContinuation {
+    std::uint32_t from;  // Узел, откуда робот продолжит текущую миссию.
+    std::uint32_t goal;  // Физическая цель следующего движения в текущем плане.
+};
+
+// Возвращает индекс первой миссии, которой предполагаемая стоянка закрывает
+// последний путь. Сравниваем два снимка: текущие стоянки и те же стоянки + parking.
+// Номера узлов принадлежат графу router. parked содержит подтверждённые или
+// уже разрешённые конечные стоянки других роботов. continuations — движения
+// других роботов; из обоих списков вызывающий исключает самого кандидата.
+// Временную занятость движения и жёсткие разрешения проверяет допуск выдачи.
+std::optional<std::size_t> parking_blocks_exit(
+    routing::Router& router, std::uint32_t parking,
+    std::span<const std::uint32_t> parked,
+    std::span<const ParkingContinuation> continuations);
+
+} // namespace traffic

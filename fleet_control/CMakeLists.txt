@@ -88,6 +88,7 @@ if(FMS_BUILD_TESTS)
             missions/ExecutionRecovery.cpp
             unit_tests/test_fixed_route_gate.cpp
             unit_tests/test_deadlock.cpp
+            unit_tests/test_parking_exit.cpp
             unit_tests/test_recovery_admission.cpp
             routing/Router.cpp
             maps/Graph.cpp
@@ -108,6 +109,7 @@ if(FMS_BUILD_TESTS)
             missions/ExtensionCommand.cpp
             traffic/FixedRouteGate.cpp
             traffic/Deadlock.cpp
+            traffic/ParkingExit.cpp
             traffic/GrantWindow.cpp
             traffic/AssignmentTraffic.cpp
     )
