@@ -35,6 +35,7 @@ namespace {
     constexpr auto kOverduePeriod = std::chrono::seconds(5);
     constexpr auto kLoadPoll = std::chrono::milliseconds(100);
     constexpr auto kRestorePeriod = std::chrono::seconds(2);
+    constexpr std::size_t kMaxGrantsPerTick = 16;
 
 
 void log_failure(std::exception_ptr error) {
@@ -2078,6 +2079,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             }
 
             std::vector<traffic::ProtectedRoute> held;
+            held.reserve(traffic_routes_.size());
             for (const auto& [robot, route] : traffic_routes_) {
                 held.push_back(route);
             }
@@ -2087,69 +2089,55 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
             // По карте и узлу храним робота, которому ещё нужно через него
             // проехать. Пустой владелец означает несколько роботов.
-            // Строим индекс один раз за проход, когда впервые ищем место ожидания.
+            // Строим индекс по запросу и обновляем его после постановки замены хвоста.
             std::optional<TrafficPassages> passages;
 
-            auto ordered = active;
+            struct GrantCandidate {
+                Mission* mission;
+                Plan* plan;
+                std::size_t step;
+                traffic::GrantRank rank;
+                std::int64_t assigned_at;
+            };
+            std::vector<GrantCandidate> ordered;
+            ordered.reserve(active.size());
+            const auto tick = traffic::GrantWait::Clock::now();
             const auto now = now_ms();
 
-            std::sort(
-                ordered.begin(),
-                ordered.end(),
-                [&](auto* a, auto* b) {
-                    auto score = [&](auto* mission) {
-                        const auto since =
-                            mission->assigned_at_ms.value_or(
-                                mission->created_at_ms);
-
-                        return
-                            static_cast<std::uint64_t>(
-                                mission->priority) +
-                            static_cast<std::uint64_t>(
-                                std::max<std::int64_t>(
-                                    0, now - since) / 30'000);
-                    };
-
-                    if (score(a) != score(b)) {
-                        return score(a) > score(b);
-                    }
-
-                    const auto since_a =
-                        a->assigned_at_ms.value_or(
-                            a->created_at_ms);
-                    const auto since_b =
-                        b->assigned_at_ms.value_or(
-                            b->created_at_ms);
-
-                    if (since_a != since_b) {
-                        return since_a < since_b;
-                    }
-
-                    return a->id < b->id;
-                });
-
-            // Не более одного нового запроса за цикл.
-            for (Mission* mission : ordered) {
-                if (mission->state != "RUNNING" ||
-                    extensions_.contains(mission->id) ||
-                    !mission->current_step) {
-                    continue;
-                }
-
+            for (auto* mission : active) {
+                if (mission->state != "RUNNING" || !mission->current_step) continue;
                 auto& plan = plans_.at(mission->id);
-                const auto step =
-                    static_cast<std::size_t>(
-                        *mission->current_step);
+                const auto step = static_cast<std::size_t>(*mission->current_step);
                 const auto& progress = plan.progress.at(step);
+                const auto attempt = step < plan.step_attempts.size() ? plan.step_attempts[step] : 0;
+                const bool confirmed = progress.revision() == progress.confirmed_revision() &&
+                    progress.update_rejected().empty();
+                const bool has_tail = progress.released_nodes() < progress.total_nodes();
+                const bool waiting = confirmed && has_tail && progress.waiting_for_release() &&
+                    progress.last_node_index() + 1 == progress.released_nodes() &&
+                    plan.status_instance == mission_stream_instance_;
 
-                if (progress.revision() !=
-                        progress.confirmed_revision() ||
+                // Смена причины блокировки у того же узла сохраняет начало ожидания.
+                // Наблюдаем даже в ожидании ACK, пока робот ещё не проехал дальше.
+                plan.grant_wait.observe({step, attempt, progress.last_node_index()}, waiting, tick);
+                if (!confirmed || !has_tail ||
                     progress.revision() == std::numeric_limits<std::uint32_t>::max() ||
-                    !progress.update_rejected().empty() ||
-                    progress.released_nodes() ==
-                        progress.total_nodes()) {
-                    continue;
-                }
+                    extensions_.contains(mission->id)) continue;
+                ordered.push_back({mission, &plan, step, plan.grant_wait.rank(mission->priority, tick),
+                                   mission->assigned_at_ms.value_or(mission->created_at_ms)});
+            }
+            std::ranges::sort(ordered, [](const auto& a, const auto& b) {
+                if (a.rank != b.rank) return a.rank > b.rank;
+                if (a.assigned_at != b.assigned_at) return a.assigned_at < b.assigned_at;
+                return a.mission->id < b.mission->id;
+            });
+
+            std::size_t grants = 0;
+            for (const auto& candidate : ordered) {
+                auto* mission = candidate.mission;
+                const auto& plan = *candidate.plan;
+                const auto step = candidate.step;
+                const auto& progress = plan.progress[step];
 
                 const auto* graph = maps_.find(mission->map_id);
                 const auto* timed = maps_.timed_detour(mission->map_id);
@@ -2274,11 +2262,17 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
                 if (queue_extension(request, std::move(wanted))) {
                     detour_waits_.erase(mission->id);
-                    spdlog::info("[traffic] mission {}: reserved {} nodes for {}",
-                                 mission->id, request.released_nodes(), allowed.detour ? "detour" : "extension");
+                    // Снимок отсортирован по robot, как и traffic_routes_.
+                    // Следующий кандидат уже увидит новый резерв в своей проверке.
+                    const auto held_route = std::ranges::lower_bound(
+                        held, mission->robot_id, {}, &traffic::ProtectedRoute::robot);
+                    *held_route = traffic_routes_.at(mission->robot_id);
+                    if (request.has_replace_tail()) passages.reset();
+                    spdlog::info("[traffic] mission {}: reserved {} nodes for {} (score {}, wait {} ms)",
+                                 mission->id, request.released_nodes(), detour ? "detour" : "extension",
+                                 candidate.rank.score, candidate.rank.wait_ms);
+                    if (++grants == kMaxGrantsPerTick) break;
                 }
-
-                break;
             }
         } catch (const std::exception& error) {
             traffic_fault_ = true;

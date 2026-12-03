@@ -28,6 +28,7 @@
 #include "fleet/AvailabilityTracker.hpp"
 #include "traffic/FixedRouteGate.hpp"
 #include "traffic/AssignmentTraffic.hpp"
+#include "traffic/GrantWait.hpp"
 
 // Исполнение миссий (M-3c): назначенную миссию — в dispatch, статусы из dispatch — в документ миссии.
 //
@@ -131,6 +132,7 @@ private:
         std::vector<double> seconds;                     // время каждого шага по графу
         std::string last_node;                           // где робот сейчас (из стрима)
         std::vector<fms::v1::MoveProgress> progress;
+        traffic::GrantWait grant_wait;
     };
     // Следующая миссия робота
     struct Next {

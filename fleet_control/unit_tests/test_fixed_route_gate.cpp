@@ -6,6 +6,7 @@
 
 #include "traffic/FixedRouteGate.hpp"
 #include "traffic/AssignmentTraffic.hpp"
+#include "traffic/GrantWait.hpp"
 #include "traffic/GrantWindow.hpp"
 namespace {
 
@@ -54,6 +55,46 @@ std::vector<TrafficOccupant> occupants() {
 }
 
 } // namespace
+
+TEST_CASE("Grant priority grows only with actual waiting at the same boundary", "[grant-priority]") {
+    using namespace std::chrono_literals;
+    const GrantWait::Clock::time_point start{};
+    const GrantWait::Position at_entrance{2, 1, 4};
+    GrantWait waiting, newer;
+
+    waiting.observe(at_entrance, false, start);
+    CHECK(waiting.rank(1, start + 5min).wait_ms == 0);
+
+    waiting.observe(at_entrance, true, start + 5min);
+    newer.observe(at_entrance, true, start + 5min + 10s);
+    CHECK(waiting.rank(1, start + 5min + 11s) > newer.rank(1, start + 5min + 11s));
+    CHECK(waiting.rank(1, start + 5min + 11s) < newer.rank(2, start + 5min + 11s));
+
+    // Состояние запроса менялось в ходе проверки. Индекс у робота прежний.
+    waiting.observe(at_entrance, false, start + 5min + 20s);
+    waiting.observe(at_entrance, true, start + 5min + 21s);
+    const auto old_normal = waiting.rank(1, start + 5min + 30s);
+    CHECK(old_normal.score == 2);
+    CHECK(old_normal.wait_ms == 30'000);
+    CHECK(old_normal > GrantWait{}.rank(2, start + 5min + 30s));
+    for (const auto offset : {60s, 70s, 80s}) {
+        const auto now = start + 5min + offset;
+        GrantWait fresh_critical;
+        fresh_critical.observe(at_entrance, true, now);
+        CHECK(waiting.rank(1, now) > fresh_critical.rank(3, now));
+    }
+
+    SECTION("advancing clears the old wait") {
+        waiting.observe({2, 1, 5}, false, start + 6min);
+        CHECK(waiting.rank(1, start + 6min).wait_ms == 0);
+    }
+    SECTION("a retry or a new step begins a separate wait") {
+        waiting.observe({2, 2, 4}, true, start + 6min);
+        CHECK(waiting.rank(1, start + 6min + 2s).wait_ms == 2'000);
+        waiting.observe({3, 1, 4}, true, start + 6min + 4s);
+        CHECK(waiting.rank(1, start + 6min + 4s).wait_ms == 0);
+    }
+}
 
 TEST_CASE("A grant ends at a usable stop and protects the exit of a corridor", "[rolling-base]") {
     Graph g;
