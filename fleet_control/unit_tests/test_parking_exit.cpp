@@ -81,3 +81,12 @@ TEST_CASE("Parking exit identifies the affected continuation among other mission
     CHECK(traffic::parking_blocks_exit(router, n003, parked, steps) == std::size_t{2});
     CHECK(traffic::parking_blocks_exit(router, side_goal, parked, steps) == std::size_t{0});
 }
+
+TEST_CASE("A new continuation can be checked against already reserved parking", "[parking-exit]") {
+    routing::Router router(yard(), 1.0);
+    const traffic::ParkingContinuation step{n003, n033};
+    const std::array parked_at_n004{n004};
+    const std::array parked_and_reserved{n004, n001};
+    CHECK(traffic::parking_exit_available(router, step, parked_at_n004));
+    CHECK_FALSE(traffic::parking_exit_available(router, step, parked_and_reserved));
+}

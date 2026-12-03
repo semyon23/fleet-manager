@@ -14,6 +14,9 @@ struct ParkingContinuation {
     std::uint32_t goal;  // Физическая цель следующего движения в текущем плане.
 };
 
+bool parking_exit_available(routing::Router& router, const ParkingContinuation& step,
+                            std::span<const std::uint32_t> parked);
+
 // Возвращает индекс первой миссии, которой предполагаемая стоянка закрывает
 // последний путь. Сравниваем два снимка: текущие стоянки и те же стоянки + parking.
 // Номера узлов принадлежат графу router. parked содержит подтверждённые или

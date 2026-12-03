@@ -40,6 +40,7 @@ namespace traffic {
         std::vector<std::uint32_t> nodes;
         std::vector<std::uint32_t> edges;
         std::size_t reached = 0;
+        bool terminal_parking = false;  // Base включает последнюю физическую цель миссии.
     };
 
     struct DetourWait {

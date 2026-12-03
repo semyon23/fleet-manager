@@ -1416,6 +1416,9 @@ bool MissionRunner::queue_extension(
     if (step >= plan->second.progress.size()) {
         return false;
     }
+    if (!parking_admitted(*mission, plan->second, step, request, reserved)) return false;
+    reserved.terminal_parking = reaches_step_end(plan->second, step, reserved, &request) &&
+        next_moving_step(plan->second, step) == plan->second.routes.size();
 
     ExtensionCommand command(request, plan->second.progress[step],
         traffic::GrantTiming{decision, traffic::GrantClock::now(), extensions_.size() + 1});
@@ -1666,6 +1669,7 @@ void MissionRunner::discard_unstaged_detour(const Mission& mission,
     const auto anchor = request.replace_tail().from_index();
     held.nodes.resize(static_cast<std::size_t>(anchor) + 1);
     held.edges.resize(anchor);
+    held.terminal_parking = false;
     extension_schedule_.cancel(mission.id);
     extensions_.erase(mission.id);
 }
@@ -1815,6 +1819,15 @@ asio::awaitable<void> MissionRunner::send_extension(const std::string& id) {
             co_return;
         }
     }
+    const auto parking_plan = plans_.find(id);
+    const auto parking_base = traffic_routes_.find(mission->robot_id);
+    if (!mission->current_step || *mission->current_step < 0 ||
+        request.move_node_id() != std::format("s{}", *mission->current_step) ||
+        parking_plan == plans_.end() || parking_base == traffic_routes_.end() ||
+        !parking_admitted(*mission, parking_plan->second, static_cast<std::size_t>(*mission->current_step),
+                          request, parking_base->second))
+        co_return;
+
     const bool scoped = entry->second.requires_scope();
     if (scoped) {
         const auto permit = assess_motion(id, mission->robot_id, false, &request);
@@ -2068,6 +2081,8 @@ void MissionRunner::track_traffic(
         throw std::runtime_error(
             "protected base exceeds route");
     }
+    next.terminal_parking = released == nodes.size() &&
+        next_moving_step(plan, step) == plan.routes.size();
 
     for (std::size_t i = 0; i < released; ++i) {
         const auto node = graph->find_node(nodes[i]);

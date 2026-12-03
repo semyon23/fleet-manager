@@ -4,6 +4,14 @@
 
 namespace traffic {
 
+bool parking_exit_available(routing::Router& router, const ParkingContinuation& step,
+                            std::span<const std::uint32_t> parked) {
+    const std::unordered_set<std::uint32_t> occupied(parked.begin(), parked.end());
+    if (occupied.contains(step.from) || occupied.contains(step.goal)) return false;
+    return router.route(step.from, std::span(&step.goal, 1),
+        [&](std::uint32_t, std::uint32_t to) { return !occupied.contains(to); }).has_value();
+}
+
 std::optional<std::size_t> parking_blocks_exit(
     routing::Router& router, std::uint32_t parking,
     std::span<const std::uint32_t> parked,

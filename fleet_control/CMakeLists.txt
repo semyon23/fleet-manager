@@ -26,6 +26,7 @@ add_executable(fleet_control fc_main.cpp
         api/MissionApi.cpp
         assignment/MissionAssigner.cpp
         missions/MissionRunner.cpp
+        missions/ParkingAdmission.cpp
         api/RouteApi.cpp
         alarms/AlarmRules.cpp
         journal/RobotEvents.cpp
@@ -43,6 +44,7 @@ add_executable(fleet_control fc_main.cpp
         traffic/BasePlanner.cpp
         missions/ExtensionCommand.cpp
         traffic/FixedRouteGate.cpp
+        traffic/ParkingExit.cpp
         traffic/Deadlock.cpp
         traffic/GrantWindow.cpp
         missions/ControlCommandJournal.cpp

@@ -137,6 +137,7 @@ private:
         std::vector<fms::v1::MoveProgress> progress;
         traffic::GrantWait grant_wait;
         traffic::GrantBlockWindow grant_block;
+        std::string parking_wait_reason;
     };
     // Следующая миссия робота
     struct Next {
@@ -206,6 +207,12 @@ private:
     static bool waiting_node_allowed(const TrafficPassages& passages, const Mission& mission,
                                      std::string_view node);
     bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
+    static std::size_t next_moving_step(const Plan& plan, std::size_t step);
+    static bool reaches_step_end(const Plan& plan, std::size_t step, const traffic::ProtectedRoute& base,
+                                 const fms::dispatch::v1::ExtendMissionRequest* extension = nullptr);
+    bool parking_admitted(const Mission& mission, Plan& plan, std::size_t step,
+                          const fms::dispatch::v1::ExtendMissionRequest& request,
+                          const traffic::ProtectedRoute& base);
     void discard_unstaged_detour(const Mission& mission,
                                 const fms::dispatch::v1::ExtendMissionRequest& request);
 
