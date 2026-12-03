@@ -14,6 +14,10 @@ public:
 
     GrantWindow(const Graph& graph, double default_speed);
 
+    // У узла два различных выезда и оба имеют встречное ребро.
+    // Такое место считается частью двустороннего коридора без бокового выезда.
+    bool inside_corridor(std::uint32_t node) const;
+
     Time remaining_time(std::span<const std::uint32_t> edges,
                         const ForecastProgress& progress) const;
 
@@ -28,6 +32,7 @@ private:
     static constexpr Time target = 15'000;
     std::vector<Time> durations_;
     std::vector<std::vector<std::uint32_t>> outgoing_;
+    std::vector<bool> corridor_nodes_;
 };
 
 } // namespace traffic

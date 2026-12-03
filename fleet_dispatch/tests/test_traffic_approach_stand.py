@@ -70,7 +70,7 @@ class ApproachStand(MotionStand):
 def test_traffic_approach(restart, tmp_path):
     with ExitStack() as stack:
         s = ApproachStand(stack, tmp_path)
-        s.prepare(crossing=True)
+        s.prepare(crossing=True, waiting_pocket=True)
 
         # In the existing stand layout the route B–C–E–M shares M with D.
         # D will later clear M by driving to F, independently of waiting at E.

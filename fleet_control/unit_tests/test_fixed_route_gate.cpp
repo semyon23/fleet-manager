@@ -101,6 +101,101 @@ TEST_CASE("Grant renewal includes position on the issued edge", "[rolling-base]"
     CHECK(window.remaining_time(std::span(issued).last(1), before_center) == 2'700);
 }
 
+TEST_CASE("A bidirectional corridor is granted through its exit", "[corridor-exit]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"S"}, {"A"}, {"B"}, {"C"}, {"D"}, {"G"}, {"Y"}, {"E"}, {"F"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i)
+        g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"SA", 0, 1, 1}, {"AB", 1, 2, 6}, {"BC", 2, 3, 6},
+               {"CD", 3, 4, 7}, {"DG", 4, 5, 2}, {"DY", 4, 6, 3},
+               {"AE", 1, 7, 2}, {"EF", 7, 8, 2}, {"AS", 1, 0, 1},
+               {"BA", 2, 1, 6}, {"CB", 3, 2, 6}, {"DC", 4, 3, 7},
+               {"GD", 5, 4, 2}, {"YD", 6, 4, 3}, {"EA", 7, 1, 2}, {"FE", 8, 7, 2}};
+    const ProtectedRoute wanted{"lead", "lead/s0", "test", 1, {0, 1, 2, 3, 4, 5}, {0, 1, 2, 3, 4}, 0};
+    std::vector held{route("lead", 0)};
+    std::vector<TrafficOccupant> robots{{"lead", "test", "S", true, true},
+                                       {"crossing", "test", "D", true, false}};
+    const FixedRouteGate gate;
+    const auto can_wait = [](std::uint32_t) { return true; };
+    const auto plan = [&](const ProtectedRoute& request) {
+        const GrantWindow window(g, 1.0);
+        return gate.plan_extension(g, robots, held, request, can_wait, nullptr, nullptr, false, &window);
+    };
+
+    SECTION("an occupied exit stops the grant at the entrance") {
+        const auto first = plan(wanted);
+        REQUIRE(first.granted);
+        CHECK(first.released_nodes == 2); // S–A, ни B, ни C не выданы.
+    }
+
+    SECTION("opening the exit admits the entire corridor despite the grant target") {
+        auto next = wanted;
+        held[0].nodes.push_back(1);
+        held[0].edges.push_back(0);
+        held[0].reached = next.reached = 1;
+        robots[0].node = "A";
+        const auto blocked = plan(next);
+        CHECK_FALSE(blocked.granted);
+        CHECK(blocked.released_nodes == 2);
+
+        robots[1].node = "Y";
+        const auto open = plan(next);
+        REQUIRE(open.granted);
+        CHECK(open.released_nodes == next.nodes.size());
+        const GrantWindow window(g, 1.0);
+        CHECK(window.limit(std::span(next.nodes).subspan(1),
+                           std::span(next.edges).subspan(1), 0, can_wait) == 3);
+        // A–B–C–D занимает 19 секунд и выдаётся до D целиком.
+    }
+
+    SECTION("a rival waits, but movement on the independent branch is admitted") {
+        held[0] = wanted;
+        held[0].nodes.pop_back();
+        held[0].edges.pop_back();
+        held.push_back(route("crossing", 6));
+        held.push_back(route("side", 7));
+        robots[1] = {"crossing", "test", "Y", true, true};
+        robots.push_back({"side", "test", "E", true, true});
+
+        const ProtectedRoute reverse{"crossing", "crossing/s0", "test", 1,
+                                     {6, 4, 3, 2, 1, 0}, {13, 11, 10, 9, 8}, 0};
+        const auto blocked = plan(reverse);
+        CHECK_FALSE(blocked.granted);
+        CHECK(blocked.released_nodes == 1);
+        const ProtectedRoute side{"side", "side/s0", "test", 1, {7, 8}, {7}, 0};
+        CHECK(plan(side).granted);
+    }
+
+    SECTION("a one-way through route uses the regular approach rule") {
+        g.edges[9] = {"YS", 6, 0, 3};  // B–A отсутствует.
+        g.edges[10] = {"YG", 6, 5, 3}; // C–B отсутствует.
+        const auto one_way = plan(wanted);
+        REQUIRE(one_way.granted);
+        CHECK(one_way.released_nodes == 4); // Обычный подъезд S–A–B–C.
+    }
+
+    SECTION("a partial detour cannot stop inside the same corridor") {
+        g.edges.push_back({"EG", 7, 5, 16});
+        held[0] = route("lead", 1);
+        robots[0].node = "A";
+        robots.push_back({"parked", "test", "E", true, false});
+        const ProtectedRoute direct{"lead", "lead/s0", "test", 1, {1, 7, 5}, {6, 16}, 0};
+        routing::Router router(g, 1.0);
+        const auto unguarded = gate.plan_extension(g, robots, held, direct, can_wait, &router);
+        REQUIRE(unguarded.detour);
+        CHECK(unguarded.released_nodes == 3); // Прежний подход A–B–C при занятом D.
+
+        const GrantWindow window(g, 1.0);
+        const auto protected_exit = gate.plan_extension(
+            g, robots, held, direct, can_wait, &router, nullptr, false, &window);
+        CHECK_FALSE(protected_exit.granted);
+        CHECK_FALSE(protected_exit.detour);
+        CHECK(protected_exit.released_nodes == 1);
+    }
+}
+
 TEST_CASE(
     "fixed traffic: crossing waits then clears on indexed progress",
     "[traffic-live]") {

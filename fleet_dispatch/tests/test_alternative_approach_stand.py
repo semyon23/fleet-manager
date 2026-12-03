@@ -15,9 +15,10 @@ from test_sipp_detour_stand import SippStand
 pytestmark = pytest.mark.skipif(os.getenv("ALTERNATIVE_APPROACH_STAND") != "1",
                                 reason="isolated two-simulator traffic stand")
 POINTS = {"A": (1, 4), "B": (2, 4), "X": (10, 4), "C": (12, 4),
-          "P": (4, 6), "Q": (8, 6), "Y": (10, 8)}
+          "P": (4, 6), "Q": (8, 6), "Y": (10, 8), "H": (8, 8)}
+# Боковой карман делает Q выходом из цепочки B–P–Q.
 EDGES = ["AB", "BA", "BX", "XB", "XC", "CX", "BP", "PB",
-         "PQ", "QP", "QX", "XQ", "XY", "YX"]
+         "PQ", "QP", "QX", "XQ", "XY", "YX", "QH", "HQ"]
 PEER = "peer-at-crossing"
 DIRECT = ["B", "X", "C"]
 APPROACH = ["B", "P", "Q"]

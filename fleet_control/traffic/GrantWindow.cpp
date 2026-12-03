@@ -8,12 +8,29 @@
 namespace traffic {
 
 GrantWindow::GrantWindow(const Graph& graph, double default_speed)
-    : outgoing_(graph.nodes.size()) {
+    : outgoing_(graph.nodes.size()), corridor_nodes_(graph.nodes.size()) {
     durations_.reserve(graph.edges.size());
     for (const auto& edge : graph.edges) {
         durations_.push_back(travel_time(edge, default_speed));
         outgoing_.at(edge.from).push_back(edge.to);
     }
+    // Несколько параллельных рёбер к одному соседу считаются одним выездом.
+    for (auto& neighbors : outgoing_) {
+        std::ranges::sort(neighbors);
+        neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+    }
+    // Считаем один раз на версию карты, чтобы каждый допуск смотрел готовый признак.
+    for (std::uint32_t node = 0; node < outgoing_.size(); ++node) {
+        const auto& neighbors = outgoing_[node];
+        corridor_nodes_[node] = neighbors.size() == 2 &&
+            std::ranges::all_of(neighbors, [&](auto peer) {
+                return std::ranges::binary_search(outgoing_.at(peer), node);
+            });
+    }
+}
+
+bool GrantWindow::inside_corridor(std::uint32_t node) const {
+    return corridor_nodes_.at(node);
 }
 
 Time GrantWindow::remaining_time(std::span<const std::uint32_t> edges,
@@ -49,6 +66,7 @@ std::size_t GrantWindow::limit(std::span<const std::uint32_t> nodes,
         if (count == edges.size()) return count;
 
         const auto node = nodes[count];
+        if (inside_corridor(node)) continue;
         // Ставим промежуточную границу там, где есть боковой выезд.
         // Встречное ребро в коридоре и ребро следующего шага по тому же пути не подходят.
         const auto& exits = outgoing_.at(node);

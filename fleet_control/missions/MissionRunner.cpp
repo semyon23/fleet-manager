@@ -2217,7 +2217,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 }
                 const auto allowed = traffic_gate_.plan_extension(
                     *graph, occupants, held, wanted, can_wait, detour_router,
-                    timing ? &*timing : nullptr, wait_for_step_confirmation);
+                    timing ? &*timing : nullptr, wait_for_step_confirmation, &timed->grant_window);
 
                 if (allowed.wait) detour_waits_.insert_or_assign(mission->id, *allowed.wait);
 

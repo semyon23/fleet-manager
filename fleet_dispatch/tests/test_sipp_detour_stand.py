@@ -161,6 +161,10 @@ def test_detour_before_approach(case, tmp_path):
     points = {"A": (1, 4), "B": (2, 4), "J": (4, 4), "P": (5.5, 4),
               "X": (7, 4), "C": (9, 4), "D": (5, 8), "Y": (7, 7)}
     roads = ["AB", "BJ", "JP", "PX", "XC", "XY", "DC"]
+    if case == "approach":
+        # У P есть боковой карман, поэтому подход может закончиться до занятого X.
+        points["H"] = (5.5, 6)
+        roads.append("PH")
     # В варианте approach обе ветки требуют занятого X.
     roads.append("XD" if case == "approach" else "JD")
     edges = [direction for edge in roads for direction in (edge, edge[::-1])]

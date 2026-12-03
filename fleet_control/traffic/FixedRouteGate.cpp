@@ -95,10 +95,16 @@ GateResult FixedRouteGate::plan_extension(
     const CanWait& can_wait,
     routing::Router* detour_router,
     const DetourTiming* timing,
-    bool wait_for_step_confirmation) const {
+    bool wait_for_step_confirmation,
+    const GrantWindow* grant_window) const {
+    // Если свободный префикс заканчивается внутри цепочки, выбираем точку
+    // перед ней. Один и тот же предикат применяется к исходному пути и объезду.
+    const CanWait outside_corridor = [&](auto node) {
+        return (!grant_window || !grant_window->inside_corridor(node)) && can_wait(node);
+    };
     return check_impl(graph, occupants, routes, wanted,
                       RecoveryBounds{graph.map_id, graph.version, true, {}},
-                      &can_wait, detour_router, timing, wait_for_step_confirmation);
+                      &outside_corridor, detour_router, timing, wait_for_step_confirmation);
 }
 
 GateResult FixedRouteGate::check_impl(

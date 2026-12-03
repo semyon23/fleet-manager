@@ -29,7 +29,7 @@ class MotionStand(Stand):
                                HTTP_ADDRESS=self.ctladdr)
         wait(lambda: self.http("GET", "/api/health")[0] == 200, "control HTTP", 25)
 
-    def prepare(self, crossing):
+    def prepare(self, crossing, *, waiting_pocket=False):
         import yaml
 
         # D has a separate process so A can stop replying without stopping D.
@@ -53,9 +53,14 @@ class MotionStand(Stand):
 
         # At 1 m/s leave half a minute after M to observe progress during a cold restart.
         end = 13 if crossing else 60
+        if waiting_pocket:
+            end = 6  # Подъезд B–C–E целиком помещается в окно выдачи.
         points = {"B": (1, 2.5), "C": (end, 2.5), "G": (end + 2, 2.5),
                   "E": (2, 6.5), "M": (12, 6.5), "F": (42, 6.5)}
         edges = ["BC", "CB", "CG", "GC", "EM", "ME", "MF", "FM", "EC", "CE"]
+        if waiting_pocket:
+            points["P"] = (2, 8)
+            edges.extend(["EP", "PE"])
         layout = dict(id="map_1", name="Independent trips", width=1300, height=180,
                       meta={"resolution": .05, "origin": [0, 0, 0]},
                       waypoints=[dict(id=k, u=round(x / .05), v=180-round(y / .05))
