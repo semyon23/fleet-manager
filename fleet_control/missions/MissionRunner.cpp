@@ -7,6 +7,7 @@
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <format>
 #include <google/protobuf/util/json_util.h>
@@ -38,6 +39,9 @@ namespace {
     constexpr auto kLoadPoll = std::chrono::milliseconds(100);
     constexpr auto kRestorePeriod = std::chrono::seconds(2);
     constexpr std::size_t kMaxGrantsPerTick = 16;
+    constexpr std::size_t kMaxExtensionBatch = 16;
+    constexpr auto kExtensionRetry = std::chrono::milliseconds(500);
+    constexpr auto kBlockedExtensionReview = std::chrono::seconds(2);
 
     traffic::GrantDecision grant_decision(traffic::GrantKind kind, traffic::GrantTime started,
                                           std::uint64_t wait_ms, std::uint32_t step_attempt,
@@ -621,6 +625,10 @@ void MissionRunner::apply(Mission& mission, const fms1::MissionStatus& status, s
     if (!final_version && plan != plans_.end()) {
         const auto extension = extensions_.find(mission.id);
         update_plan(plan->second, status, extension == extensions_.end() ? nullptr : &extension->second);
+        if (extension != extensions_.end() &&
+            extension->second.state() == ExtensionCommand::State::Confirmed && !plan->second.tail_write) {
+            schedule_extension(mission.id, ExtensionSchedule::Clock::now());
+        }
     } else if (!final_version) {
         waiting_plans_[mission.id] = status;
     }
@@ -676,6 +684,7 @@ void MissionRunner::apply(Mission& mission, const fms1::MissionStatus& status, s
     }
     // The checkpoint job retains ownership until storage acknowledges the final
     // and a current robot observation can take over the corridor.
+    if (extensions_.contains(mission.id)) schedule_extension(mission.id, ExtensionSchedule::Clock::now());
     missions_.changed(mission, "", final_version);
 }
 
@@ -711,6 +720,7 @@ void MissionRunner::finish(Mission& mission, const std::string& state, std::opti
     if (!checkpoint_jobs_.contains(mission.id)) journal_attempts_.erase(mission.id);
     add_rpc_started_.erase(mission.id);
     local_adds_.erase(mission.id);
+    if (extensions_.contains(mission.id)) schedule_extension(mission.id, ExtensionSchedule::Clock::now());
     missions_.changed(mission, why);   // завершённая уходит из памяти: mission дальше не трогаем
     release_next(robot_id, false, "");
 }
@@ -1415,6 +1425,7 @@ bool MissionRunner::queue_extension(
     static_assert(std::is_nothrow_move_assignable_v<traffic::ProtectedRoute>);
     held->second = std::move(reserved);
     plan->second.grant_block.reset();
+    schedule_extension(mission->id, ExtensionSchedule::Clock::now());
     return true;
 }
 
@@ -1655,215 +1666,235 @@ void MissionRunner::discard_unstaged_detour(const Mission& mission,
     const auto anchor = request.replace_tail().from_index();
     held.nodes.resize(static_cast<std::size_t>(anchor) + 1);
     held.edges.resize(anchor);
+    extension_schedule_.cancel(mission.id);
     extensions_.erase(mission.id);
 }
 
+void MissionRunner::schedule_extension(const std::string& id, ExtensionSchedule::Time due) {
+    if (extension_schedule_.schedule(id, due)) extension_timer_.cancel();
+}
+
 asio::awaitable<void> MissionRunner::extension_loop() {
-    std::string cursor;
-
+    std::size_t batch = 0;
     while (!stopped_) {
-        extension_timer_.expires_after(
-            std::chrono::milliseconds(500));
+        auto id = extension_schedule_.take_ready(ExtensionSchedule::Clock::now());
+        if (!id) {
+            batch = 0;
+            // Ждём ближайшего повтора или новой готовой команды.
+            extension_timer_.expires_at(extension_schedule_.next_due());
+            co_await extension_timer_.async_wait(asio::as_tuple(asio::use_awaitable));
+            continue;
+        }
 
-        co_await extension_timer_.async_wait(
-            asio::as_tuple(asio::use_awaitable));
-
+        co_await send_extension(*id);
         if (stopped_) co_return;
-        if (extensions_.empty()) continue;
-
-        auto entry = extensions_.upper_bound(cursor);
-        if (entry == extensions_.end()) {
-            entry = extensions_.begin();
+        const auto entry = extensions_.find(*id);
+        if (entry != extensions_.end()) {
+            // Blocked проверяем редко и только для очистки завершившихся миссий.
+            const auto retry = entry->second.state() == ExtensionCommand::State::Blocked
+                ? kBlockedExtensionReview : kExtensionRetry;
+            schedule_extension(*id, ExtensionSchedule::Clock::now() + retry);
         }
 
-        const std::string id = entry->first;
-        cursor = id;
-        const auto epoch = mission_stream_epoch_;
-        const bool replacing = entry->second.request().has_replace_tail();
-        Mission* mission = missions_.find(id);
-
-        if (!mission ||
-            mission->finished() ||
-            entry->second.state() ==
-                ExtensionCommand::State::Confirmed) {
-            const auto plan = plans_.find(id);
-            if (replacing && mission && !mission->finished() && plan != plans_.end() && plan->second.tail_write)
-                continue; // Стрим ещё не установил подтверждённую геометрию.
-            extensions_.erase(entry);
-            continue;
+        if (++batch == kMaxExtensionBatch) {
+            batch = 0;
+            co_await asio::post(io_context_, asio::use_awaitable);
         }
+    }
+}
 
-        if (mission->state != "RUNNING" ||
-            entry->second.state() ==
-                ExtensionCommand::State::Blocked) {
-            continue;
-        }
+asio::awaitable<void> MissionRunner::send_extension(const std::string& id) {
+    auto entry = extensions_.find(id);
+    if (entry == extensions_.end()) co_return;
 
-        if (!traffic_ready()) {
-            if (replacing || !recovery_move(*mission)) continue;
-            entry->second.require_scope();
-        }
-        auto timing = entry->second.begin_timing(traffic::GrantClock::now());
-        // During recovery observe_checkpoint() already verifies the robot's
-        // exact running step. A staged write must still be retried if its
-        // journal acknowledgement was lost, even while observation is stale.
-        if (!entry->second.requires_scope()) {
-            dpv1::GetMissionRequest get;
-            get.set_mission_id(id);
-            dpv1::GetMissionResponse got;
-            const auto checked = co_await services_.call<&Dispatch::PrepareAsyncGetMission>(
-                *services_.dispatch, get, got);
-            if (stopped_) co_return;
-            entry = extensions_.find(id);
-            mission = missions_.find(id);
-            if (!checked.ok() || !traffic_ready() || entry == extensions_.end() || !mission ||
-                mission->state != "RUNNING" || entry->second.state() == ExtensionCommand::State::Blocked ||
-                entry->second.state() == ExtensionCommand::State::Confirmed) continue;
-            if (got.status().mission_id() != id || got.status().robot_id() != mission->robot_id ||
-                got.status().state() != fms1::MISSION_STATE_RUNNING ||
-                got.status().current_node_id() != entry->second.request().move_node_id()) {
-                entry->second.block("mission or current step changed; reconcile before extending");
-                continue;
-            }
-            observe_extension(got.status());
-        }
+    const auto epoch = mission_stream_epoch_;
+    const bool replacing = entry->second.request().has_replace_tail();
+    Mission* mission = missions_.find(id);
 
-        if (entry->second.state() !=
-            ExtensionCommand::State::DispatchPending) {
-            continue;
-        }
+    if (!mission ||
+        mission->finished() ||
+        entry->second.state() ==
+            ExtensionCommand::State::Confirmed) {
+        const auto plan = plans_.find(id);
+        if (replacing && mission && !mission->finished() && plan != plans_.end() && plan->second.tail_write)
+            co_return; // Стрим ещё не установил подтверждённую геометрию.
+        extension_schedule_.cancel(id);
+        extensions_.erase(entry);
+        co_return;
+    }
 
-        // Копия переживает await; сохранённую команду не изменяем.
-        const auto request = entry->second.request();
-        ControlCommandJournal::Handle saved_command;
-        try {
-            if (replacing) {
-                const auto& plan = plans_.at(id);
-                if (epoch != mission_stream_epoch_ || !detour_ready(*mission, plan, request)) {
-                    if (!plan.tail_write) discard_unstaged_detour(*mission, request);
-                    continue;
-                }
-            }
-            saved_command = stage_command(id,
-                fms::database::v1::CONTROL_COMMAND_KIND_EXTEND_MISSION,
-                request.SerializeAsString(), request.move_node_id(), request.revision());
-            if (replacing) plans_.at(id).tail_write = saved_command;
-        } catch (const std::exception& error) {
-            entry->second.block(error.what());
-            spdlog::error("[journal] cannot stage extension {}: {}", id, error.what());
-            continue;
-        }
-        const bool scoped_before_write = entry->second.requires_scope();
-        if (timing) timing->journal_started = traffic::GrantClock::now();
-        const auto saved = co_await command_journal_.persist(saved_command);
-        if (stopped_) co_return;
-        if (timing) timing->journal_finished = traffic::GrantClock::now();
-        if (!saved.ok()) {
-            if (timing) log_grant(*timing, saved_command->record, scoped_before_write, "journal",
-                                  static_cast<int>(saved.error_code()), timing->journal_finished);
-            continue;
-        }
-        entry = extensions_.find(id);
-        mission = missions_.find(id);
-        if (entry == extensions_.end() || !mission ||
-            mission->state != "RUNNING" ||
-            entry->second.state() != ExtensionCommand::State::DispatchPending ||
-            entry->second.request().move_node_id() != request.move_node_id() ||
-            entry->second.request().revision() != request.revision()) continue;
-        dpv1::ExtendMissionResponse response;
-
-        grpc::Status sent;
-        if (!traffic_ready() || epoch != mission_stream_epoch_) {
-            if (replacing || !recovery_move(*mission)) continue;
-            entry->second.require_scope();
-        }
-        if (replacing) {
-            const auto plan = plans_.find(id);
-            if (plan == plans_.end() ||
-                plan->second.tail_write != saved_command || !detour_ready(*mission, plan->second, request)) {
-                // Журнал уже записан. Оставляем защиту и позже сверяем тот же запрос.
-                continue;
-            }
-        }
-        const bool scoped = entry->second.requires_scope();
-        if (scoped) {
-            const auto permit = assess_motion(id, mission->robot_id, false, &request);
-            if (!permit.route.granted || !traffic_availability_->robot_epoch()) continue;
-            dpv1::RecoveryExtendRequest envelope;
-            fill_scope(*envelope.mutable_scope(), permit, mission->robot_id,
-                       journal_attempt(id), traffic_availability_->robot_epoch());
-            *envelope.mutable_command() = request;
-            if (timing) timing->rpc_started = traffic::GrantClock::now();
-            sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMissionDuringRecovery>(
-                *services_.dispatch, envelope, response);
-        } else {
-            if (!traffic_ready()) continue;
-            if (!replacing) {
-                if (!mission->current_step || *mission->current_step < 0 ||
-                    request.move_node_id() != std::format("s{}", *mission->current_step)) continue;
-                const auto step = static_cast<std::size_t>(*mission->current_step);
-                const auto& plan = plans_.at(id);
-                const auto* graph = maps_.find(mission->map_id);
-                const auto held = traffic_routes_.find(mission->robot_id);
-                // Пока БД записывала команду, робот мог проехать часть старого base,
-                // а другой робот мог занять новый участок. Используем свежий резерв.
-                if (step >= plan.progress.size() || !graph || graph->version != plan.traffic_version ||
-                    held == traffic_routes_.end() ||
-                    held->second.key != id + "/" + std::to_string(journal_attempt(id)) + "/" +
-                                            request.move_node_id() ||
-                    held->second.nodes.size() != request.released_nodes() ||
-                    !reserved_route_clear(*graph, held->second)) continue;
-            }
-            if (timing) timing->rpc_started = traffic::GrantClock::now();
-            sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMission>(*services_.dispatch, request, response);
-        }
-
-        if (stopped_) co_return;
-        if (timing) log_grant(*timing, saved_command->record, scoped, "dispatch",
-                              static_cast<int>(sent.error_code()), traffic::GrantClock::now());
-
-        entry = extensions_.find(id);
-        mission = missions_.find(id);
-
-        if (entry == extensions_.end() ||
-            !mission ||
-            mission->state != "RUNNING") {
-            continue;
-        }
-
-        if (sent.ok()) {
-            entry->second.observe(response.progress());
-        } else {
-            switch (sent.error_code()) {
-                case grpc::StatusCode::ABORTED:
-                    if (!replacing && sent.error_message() == "scoped extension retry required")
-                        entry->second.require_scope();
-                    break;
-                case grpc::StatusCode::FAILED_PRECONDITION:
-                    if (replacing && sent.error_message() ==
-                        "robot must confirm the current order and stop at the end of base") break;
-                    entry->second.block(sent.error_message());
-                    break;
-                case grpc::StatusCode::UNAVAILABLE:
-                case grpc::StatusCode::DEADLINE_EXCEEDED:
-                case grpc::StatusCode::CANCELLED:
-                case grpc::StatusCode::UNKNOWN:
-                case grpc::StatusCode::INTERNAL:
-                    // Сверка и повтор только сохранённого запроса.
-                    break;
-
-                default:
-                    entry->second.block(sent.error_message());
-                    break;
-            }
-        }
-
-        if (entry->second.state() ==
+    if (mission->state != "RUNNING" ||
+        entry->second.state() ==
             ExtensionCommand::State::Blocked) {
-            spdlog::warn(
-                "[runner] extension {} blocked: {}",
-                id, entry->second.reason());
+        co_return;
+    }
+
+    if (!traffic_ready()) {
+        if (replacing || !recovery_move(*mission)) co_return;
+        entry->second.require_scope();
+    }
+    auto timing = entry->second.begin_timing(traffic::GrantClock::now());
+    // During recovery observe_checkpoint() already verifies the robot's
+    // exact running step. A staged write must still be retried if its
+    // journal acknowledgement was lost, even while observation is stale.
+    if (!entry->second.requires_scope()) {
+        dpv1::GetMissionRequest get;
+        get.set_mission_id(id);
+        dpv1::GetMissionResponse got;
+        const auto checked = co_await services_.call<&Dispatch::PrepareAsyncGetMission>(
+            *services_.dispatch, get, got);
+        if (stopped_) co_return;
+        entry = extensions_.find(id);
+        mission = missions_.find(id);
+        if (!checked.ok() || !traffic_ready() || entry == extensions_.end() || !mission ||
+            mission->state != "RUNNING" || entry->second.state() == ExtensionCommand::State::Blocked ||
+            entry->second.state() == ExtensionCommand::State::Confirmed) co_return;
+        if (got.status().mission_id() != id || got.status().robot_id() != mission->robot_id ||
+            got.status().state() != fms1::MISSION_STATE_RUNNING ||
+            got.status().current_node_id() != entry->second.request().move_node_id()) {
+            entry->second.block("mission or current step changed; reconcile before extending");
+            co_return;
         }
+        observe_extension(got.status());
+    }
+
+    if (entry->second.state() !=
+        ExtensionCommand::State::DispatchPending) {
+        co_return;
+    }
+
+    // Копия переживает await; сохранённую команду не изменяем.
+    const auto request = entry->second.request();
+    ControlCommandJournal::Handle saved_command;
+    try {
+        if (replacing) {
+            const auto& plan = plans_.at(id);
+            if (epoch != mission_stream_epoch_ || !detour_ready(*mission, plan, request)) {
+                if (!plan.tail_write) discard_unstaged_detour(*mission, request);
+                co_return;
+            }
+        }
+        saved_command = stage_command(id,
+            fms::database::v1::CONTROL_COMMAND_KIND_EXTEND_MISSION,
+            request.SerializeAsString(), request.move_node_id(), request.revision());
+        if (replacing) plans_.at(id).tail_write = saved_command;
+    } catch (const std::exception& error) {
+        entry->second.block(error.what());
+        spdlog::error("[journal] cannot stage extension {}: {}", id, error.what());
+        co_return;
+    }
+    const bool scoped_before_write = entry->second.requires_scope();
+    if (timing) timing->journal_started = traffic::GrantClock::now();
+    const auto saved = co_await command_journal_.persist(saved_command);
+    if (stopped_) co_return;
+    if (timing) timing->journal_finished = traffic::GrantClock::now();
+    if (!saved.ok()) {
+        if (timing) log_grant(*timing, saved_command->record, scoped_before_write, "journal",
+                              static_cast<int>(saved.error_code()), timing->journal_finished);
+        co_return;
+    }
+    entry = extensions_.find(id);
+    mission = missions_.find(id);
+    if (entry == extensions_.end() || !mission ||
+        mission->state != "RUNNING" ||
+        entry->second.state() != ExtensionCommand::State::DispatchPending ||
+        entry->second.request().move_node_id() != request.move_node_id() ||
+        entry->second.request().revision() != request.revision()) co_return;
+    dpv1::ExtendMissionResponse response;
+
+    grpc::Status sent;
+    if (!traffic_ready() || epoch != mission_stream_epoch_) {
+        if (replacing || !recovery_move(*mission)) co_return;
+        entry->second.require_scope();
+    }
+    if (replacing) {
+        const auto plan = plans_.find(id);
+        if (plan == plans_.end() ||
+            plan->second.tail_write != saved_command || !detour_ready(*mission, plan->second, request)) {
+            // Журнал уже записан. Оставляем защиту и позже сверяем тот же запрос.
+            co_return;
+        }
+    }
+    const bool scoped = entry->second.requires_scope();
+    if (scoped) {
+        const auto permit = assess_motion(id, mission->robot_id, false, &request);
+        if (!permit.route.granted || !traffic_availability_->robot_epoch()) co_return;
+        dpv1::RecoveryExtendRequest envelope;
+        fill_scope(*envelope.mutable_scope(), permit, mission->robot_id,
+                   journal_attempt(id), traffic_availability_->robot_epoch());
+        *envelope.mutable_command() = request;
+        if (timing) timing->rpc_started = traffic::GrantClock::now();
+        sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMissionDuringRecovery>(
+            *services_.dispatch, envelope, response);
+    } else {
+        if (!traffic_ready()) co_return;
+        if (!replacing) {
+            if (!mission->current_step || *mission->current_step < 0 ||
+                request.move_node_id() != std::format("s{}", *mission->current_step)) co_return;
+            const auto step = static_cast<std::size_t>(*mission->current_step);
+            const auto& plan = plans_.at(id);
+            const auto* graph = maps_.find(mission->map_id);
+            const auto held = traffic_routes_.find(mission->robot_id);
+            // Пока БД записывала команду, робот мог проехать часть старого base,
+            // а другой робот мог занять новый участок. Используем свежий резерв.
+            if (step >= plan.progress.size() || !graph || graph->version != plan.traffic_version ||
+                held == traffic_routes_.end() ||
+                held->second.key != id + "/" + std::to_string(journal_attempt(id)) + "/" +
+                                        request.move_node_id() ||
+                held->second.nodes.size() != request.released_nodes() ||
+                !reserved_route_clear(*graph, held->second)) co_return;
+        }
+        if (timing) timing->rpc_started = traffic::GrantClock::now();
+        sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMission>(*services_.dispatch, request, response);
+    }
+
+    if (stopped_) co_return;
+    if (timing) log_grant(*timing, saved_command->record, scoped, "dispatch",
+                          static_cast<int>(sent.error_code()), traffic::GrantClock::now());
+
+    entry = extensions_.find(id);
+    mission = missions_.find(id);
+
+    if (entry == extensions_.end() ||
+        !mission ||
+        mission->state != "RUNNING") {
+        co_return;
+    }
+
+    if (sent.ok()) {
+        entry->second.observe(response.progress());
+        if (entry->second.state() == ExtensionCommand::State::Confirmed)
+            schedule_extension(id, ExtensionSchedule::Clock::now());
+    } else {
+        switch (sent.error_code()) {
+            case grpc::StatusCode::ABORTED:
+                if (!replacing && sent.error_message() == "scoped extension retry required")
+                    entry->second.require_scope();
+                break;
+            case grpc::StatusCode::FAILED_PRECONDITION:
+                if (replacing && sent.error_message() ==
+                    "robot must confirm the current order and stop at the end of base") break;
+                entry->second.block(sent.error_message());
+                break;
+            case grpc::StatusCode::UNAVAILABLE:
+            case grpc::StatusCode::DEADLINE_EXCEEDED:
+            case grpc::StatusCode::CANCELLED:
+            case grpc::StatusCode::UNKNOWN:
+            case grpc::StatusCode::INTERNAL:
+                // Сверка и повтор только сохранённого запроса.
+                break;
+
+            default:
+                entry->second.block(sent.error_message());
+                break;
+        }
+    }
+
+    if (entry->second.state() ==
+        ExtensionCommand::State::Blocked) {
+        spdlog::warn(
+            "[runner] extension {} blocked: {}",
+            id, entry->second.reason());
     }
 }
 

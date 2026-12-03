@@ -3,6 +3,7 @@
 #include <limits>
 
 #include "missions/ExtensionCommand.hpp"
+#include "missions/ExtensionSchedule.hpp"
 
 namespace {
 
@@ -32,6 +33,46 @@ dp::ExtendMissionRequest request() {
 }
 
 } // namespace
+
+TEST_CASE("A retry does not hold up the next ready extension", "[extension-schedule]") {
+    using namespace std::chrono_literals;
+    const ExtensionSchedule::Time now{};
+    ExtensionSchedule schedule;
+
+    REQUIRE(schedule.schedule("first", now));
+    REQUIRE(schedule.schedule("second", now));
+    REQUIRE(schedule.take_ready(now) == "first");
+
+    // У первой команды потерялось подтверждение. Готовая вторая
+    // выбирается в тот же момент, отложенная — по своему сроку.
+    REQUIRE(schedule.schedule("first", now + 500ms));
+    CHECK(schedule.take_ready(now) == "second");
+    CHECK_FALSE(schedule.take_ready(now));
+    CHECK(schedule.next_due() == now + 500ms);
+    CHECK_FALSE(schedule.take_ready(now + 499ms));
+    CHECK(schedule.take_ready(now + 500ms) == "first");
+    CHECK(schedule.next_due() == ExtensionSchedule::Time::max());
+}
+
+TEST_CASE("Extension wakeups coalesce and cancelled work stays out of the queue", "[extension-schedule]") {
+    using namespace std::chrono_literals;
+    const ExtensionSchedule::Time now{};
+    ExtensionSchedule schedule;
+
+    REQUIRE(schedule.schedule("pending", now + 500ms));
+    CHECK_FALSE(schedule.schedule("pending", now + 1s));
+    REQUIRE(schedule.schedule("pending", now));
+    CHECK_FALSE(schedule.schedule("pending", now));
+    CHECK(schedule.take_ready(now) == "pending");
+    CHECK_FALSE(schedule.take_ready(now + 1s));
+
+    REQUIRE(schedule.schedule("removed", now));
+    REQUIRE(schedule.schedule("next", now + 2ms));
+    schedule.cancel("removed");
+    CHECK(schedule.next_due() == now + 2ms);
+    CHECK(schedule.take_ready(now + 2ms) == "next");
+    CHECK_FALSE(schedule.take_ready(now + 1s));
+}
 
 TEST_CASE("Grant timing separates route checks, queue, journal and dispatch", "[grant-timing]") {
     using namespace traffic;

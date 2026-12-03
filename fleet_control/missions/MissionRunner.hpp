@@ -23,6 +23,7 @@
 #include "missions/ExecutionRecovery.hpp"
 #include "missions/RecoveryInventoryCache.hpp"
 #include "missions/ExtensionCommand.hpp"
+#include "missions/ExtensionSchedule.hpp"
 #include "missions/ControlCommandJournal.hpp"
 #include "services/Services.hpp"
 #include "fleet/AvailabilityTracker.hpp"
@@ -185,6 +186,8 @@ private:
     asio::awaitable<void> restore_loop();
     asio::awaitable<void> uncertain_loop();
     asio::awaitable<void> extension_loop();
+    asio::awaitable<void> send_extension(const std::string& id);
+    void schedule_extension(const std::string& id, ExtensionSchedule::Time due);
     // Команда и проверенный резерв устанавливаются вместе до первого await.
     bool queue_extension(const fms::dispatch::v1::ExtendMissionRequest& request,
                          traffic::ProtectedRoute reserved, traffic::GrantDecision decision);
@@ -246,6 +249,7 @@ private:
     std::set<std::string> uncertain_;
     asio::steady_timer uncertain_timer_;
     std::map<std::string, ExtensionCommand> extensions_;
+    ExtensionSchedule extension_schedule_;
     asio::steady_timer extension_timer_;
 
     void track_traffic(
