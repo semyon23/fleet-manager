@@ -135,6 +135,7 @@ private:
         std::string last_node;                           // где робот сейчас (из стрима)
         std::vector<fms::v1::MoveProgress> progress;
         traffic::GrantWait grant_wait;
+        traffic::GrantBlockWindow grant_block;
     };
     // Следующая миссия робота
     struct Next {
@@ -186,9 +187,10 @@ private:
     asio::awaitable<void> extension_loop();
     // Команда и проверенный резерв устанавливаются вместе до первого await.
     bool queue_extension(const fms::dispatch::v1::ExtendMissionRequest& request,
-                         traffic::ProtectedRoute reserved);
+                         traffic::ProtectedRoute reserved, traffic::GrantDecision decision);
     bool queue_detour(const Mission& mission, const Plan& plan, std::size_t step, const Graph& graph,
-                      traffic::ProtectedRoute base, const routing::Route& route, std::size_t grant_edges);
+                      traffic::ProtectedRoute base, const routing::Route& route, std::size_t grant_edges,
+                      traffic::GrantDecision decision);
     bool at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
                           const Graph& graph) const;
     traffic::DetourObservation detour_observation(

@@ -6,6 +6,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -119,7 +120,8 @@ private:
     bool stopped_after_cancel_ = false;
 
     asio::awaitable<bool> send_step_order(MotionGuard guard = {});
-    asio::awaitable<bool> save_and_send(vda5050::Order order, const ActiveMission& proposed, MotionGuard guard);
+    asio::awaitable<std::optional<std::chrono::system_clock::time_point>>
+    save_and_send(vda5050::Order order, const ActiveMission& proposed, MotionGuard guard);
     using Inbox = asio::experimental::channel<void(boost::system::error_code, VdaMessage)>;
 
     asio::io_context& io_context_;

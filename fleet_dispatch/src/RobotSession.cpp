@@ -741,7 +741,8 @@ bool RobotSession::can_replace_tail() const {
            status_.last_node_id() == boundary.node_id() && status_.pose().map_id() == boundary.map_id();
 }
 
-asio::awaitable<bool> RobotSession::save_and_send(vda5050::Order order, const ActiveMission& proposed, MotionGuard guard) {
+asio::awaitable<std::optional<std::chrono::system_clock::time_point>>
+RobotSession::save_and_send(vda5050::Order order, const ActiveMission& proposed, MotionGuard guard) {
     fms::database::v1::SaveMissionExecutionRequest request;
     if (unpublished_update_) {
         const auto& saved = unpublished_update_->execution();
@@ -751,8 +752,8 @@ asio::awaitable<bool> RobotSession::save_and_send(vda5050::Order order, const Ac
             if (!Equal::Equals(saved.mission(), proposed.mission()) ||
                 saved.has_tail_revision() != (tail != nullptr) ||
                 (tail && !Equal::Equals(saved.tail_revision(), *tail)))
-                co_return false;
-            if (!guard) co_return false;
+                co_return std::nullopt;
+            if (!guard) co_return std::nullopt;
             request = *unpublished_update_;
         } else {
             unpublished_update_.reset();
@@ -786,25 +787,27 @@ asio::awaitable<bool> RobotSession::save_and_send(vda5050::Order order, const Ac
         asio::steady_timer retry(io_context_);
         while (valid()) {
             auto result = co_await database_.save_execution(request);
-            if (!valid()) co_return false;
+            if (!valid()) co_return std::nullopt;
 
             if (result.ok()) {
                 while (valid()) {
                     if (send("order", payload)) {
+                        // send() принимает сообщение в исходящую очередь MQTT.
+                        const auto queued = std::chrono::system_clock::now();
                         status_hub_.publish(status_, true);
                         unpublished_update_.reset();
-                        co_return true;
+                        co_return queued;
                     }
                     retry.expires_after(std::chrono::seconds(1));
                     co_await retry.async_wait(asio::use_awaitable);
                 }
-                co_return false;
+                co_return std::nullopt;
             }
 
             if (result.error_code() != grpc::StatusCode::UNAVAILABLE &&
                 result.error_code() != grpc::StatusCode::DEADLINE_EXCEEDED) {
                 spdlog::error("[{}] execution snapshot rejected: {}", robot_id_, result.error_message());
-                co_return false;
+                co_return std::nullopt;
             }
 
             retry.expires_after(std::chrono::seconds(1));
@@ -813,7 +816,7 @@ asio::awaitable<bool> RobotSession::save_and_send(vda5050::Order order, const Ac
     } catch (const std::exception& error) {
         spdlog::error("[{}] execution write for {} failed: {}", robot_id_, order.order_id, error.what());
     }
-    co_return false;
+    co_return std::nullopt;
 }
 
 // Подготовить новую ревизию, сохранить её до MQTT и применить после постановки update в очередь.
@@ -841,18 +844,22 @@ asio::awaitable<bool> RobotSession::extend_mission(std::uint32_t revision, fms::
                                         move, static_cast<int>(old_released));
 
         saving_order_ = true;
-        const bool sent = co_await save_and_send(update, proposed, std::move(guard));
+        const auto queued = co_await save_and_send(update, proposed, std::move(guard));
         saving_order_ = false;
-        if (!sent) {
+        if (!queued) {
             if (mission_ && mission_->order_needed()) on_mission_changed();
             co_return false;
         }
 
         mission_->extend(revision, move, tail_request);
         mission_->update_sent(update);
-        spdlog::info("[{}] mission {}: step {} order {} update {} sent, released {}/{} nodes",
+        const auto queued_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            queued->time_since_epoch()).count();
+        spdlog::info("[{}] mission {}: step {} order {} update {} sent, released {}/{} nodes "
+                     "step_attempt={} move_revision={} mqtt_queued_unix_us={}",
                      robot_id_, mission_->mission_id(), mission_->current_step().id(),
-                     update.order_id, update.order_update_id, move.released_nodes(), move.nodes_size());
+                     update.order_id, update.order_update_id, move.released_nodes(), move.nodes_size(),
+                     mission_->status().steps(mission_->current_index()).attempts(), revision, queued_us);
     } else {
         checkpoint_pending_ = true;
         const bool ok = co_await persist(checkpoint(proposed));

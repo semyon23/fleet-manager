@@ -37,6 +37,27 @@ def released(order):
     return [n["nodeId"] for n in order["nodes"] if n["released"]]
 
 
+def check_grant_timing(stand, order):
+    # Revision 1 of this first MoveStep corresponds to its first MQTT update.
+    control = (stand.tmp / "control.log").read_text()
+    line = next((line for line in control.splitlines() if "[grant-timing]" in line
+                 and f"mission={LEAD} " in line and "step=s0 " in line
+                 and "revision=1 " in line and "phase=dispatch status=0" in line), None)
+    assert line, "control did not record timing for the first successful extension"
+    payload = line.split("[grant-timing]", 1)[1]
+    fields = dict(field.split("=", 1) for field in payload.split())
+    phases = ("enqueue_us", "command_age_us", "precheck_us", "journal_us", "recheck_us", "rpc_us")
+    assert all(int(fields[phase]) >= 0 for phase in ("planning_us", *phases))
+    assert abs(sum(int(fields[phase]) for phase in phases) - int(fields["ready_to_end_us"])) <= len(phases)
+
+    dispatch = (stand.tmp / "dispatch-1.log").read_text()
+    prefix = f"order {order['orderId']} update {order['orderUpdateId']} sent"
+    line = next((line for line in dispatch.splitlines() if prefix in line and "move_revision=1 " in line), None)
+    assert line, "dispatch did not record when the first update entered the MQTT queue"
+    mqtt_queued = int(line.rsplit("mqtt_queued_unix_us=", 1)[1])
+    assert mqtt_queued >= int(fields["ready_unix_us"])
+
+
 @pytest.mark.parametrize("crossing", [False, True], ids=["on-the-move", "crossing"])
 def test_rolling_grant(crossing, tmp_path):
     with ExitStack() as stack:
@@ -75,3 +96,4 @@ def test_rolling_grant(crossing, tmp_path):
             assert any(kind == "state" and msg["orderId"] == LEAD + "-s0"
                        and msg["orderUpdateId"] == 1 and msg["driving"]
                        for kind, msg in events[:take_x])
+        check_grant_timing(s, initial)

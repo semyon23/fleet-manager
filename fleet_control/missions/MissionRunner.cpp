@@ -39,6 +39,42 @@ namespace {
     constexpr auto kRestorePeriod = std::chrono::seconds(2);
     constexpr std::size_t kMaxGrantsPerTick = 16;
 
+    traffic::GrantDecision grant_decision(traffic::GrantKind kind, traffic::GrantTime started,
+                                          std::uint64_t wait_ms, std::uint32_t step_attempt,
+                                          std::optional<traffic::GrantBlockSample> blocked = {}) {
+        return {kind, started, traffic::GrantClock::now(),
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count(),
+                wait_ms, blocked, step_attempt};
+    }
+
+    std::string_view grant_kind(traffic::GrantKind kind) {
+        switch (kind) {
+            case traffic::GrantKind::Extension: return "extension";
+            case traffic::GrantKind::Detour: return "detour";
+            case traffic::GrantKind::Deadlock: return "deadlock";
+            case traffic::GrantKind::Recovery: return "recovery";
+        }
+        return "unknown";
+    }
+
+    void log_grant(const traffic::GrantAttempt& attempt, const ControlCommandJournal::Record& record,
+                   bool scoped, std::string_view phase, int status, traffic::GrantTime finished) {
+        const auto times = attempt.durations(finished);
+        const auto& d = attempt.command.decision;
+        spdlog::info("[grant-timing] mission={} robot={} map={} version={} add_attempt={} step={} "
+                     "step_attempt={} revision={} kind={} scoped={} attempt={} tracked_extensions={} phase={} status={} "
+                     "ready_unix_us={} boundary_wait_ms={} observed_block_us={} last_denial_to_ready_us={} "
+                     "planning_us={} enqueue_us={} command_age_us={} precheck_us={} journal_us={} "
+                     "recheck_us={} rpc_us={} ready_to_end_us={}",
+                     record.mission_id(), record.robot_id(), record.map_id(), record.map_version(), record.attempt(),
+                     record.move_node_id(), d.step_attempt, record.revision(), grant_kind(d.kind), scoped,
+                     attempt.command.attempts, attempt.command.tracked_extensions, phase, status,
+                     d.ready_unix_us, d.boundary_wait_ms, times.observed_block_us, times.last_denial_to_ready_us,
+                     times.planning_us, times.enqueue_us, times.command_age_us, times.precheck_us, times.journal_us,
+                     times.recheck_us, times.rpc_us, times.ready_to_end_us);
+    }
+
 
 void log_failure(std::exception_ptr error) {
     if (!error) return;
@@ -1343,7 +1379,8 @@ asio::awaitable<void> MissionRunner::uncertain_loop() {
 }
 
 bool MissionRunner::queue_extension(
-    const dpv1::ExtendMissionRequest& request, traffic::ProtectedRoute reserved) {
+    const dpv1::ExtendMissionRequest& request, traffic::ProtectedRoute reserved,
+    traffic::GrantDecision decision) {
 
     Mission* mission = missions_.find(request.mission_id());
 
@@ -1370,19 +1407,21 @@ bool MissionRunner::queue_extension(
         return false;
     }
 
-    ExtensionCommand command(
-        request, plan->second.progress[step]);
+    ExtensionCommand command(request, plan->second.progress[step],
+        traffic::GrantTiming{decision, traffic::GrantClock::now(), extensions_.size() + 1});
 
     extensions_.emplace(mission->id, std::move(command));
     // От постановки команды до установки резерва нет await.
     static_assert(std::is_nothrow_move_assignable_v<traffic::ProtectedRoute>);
     held->second = std::move(reserved);
+    plan->second.grant_block.reset();
     return true;
 }
 
 bool MissionRunner::queue_detour(const Mission& mission, const Plan& plan, std::size_t step,
                                  const Graph& graph, traffic::ProtectedRoute base,
-                                 const routing::Route& route, std::size_t grant_edges) {
+                                 const routing::Route& route, std::size_t grant_edges,
+                                 traffic::GrantDecision decision) {
     const auto old_size = base.nodes.size();
     dpv1::ExtendMissionRequest request;
     request.set_mission_id(mission.id);
@@ -1402,7 +1441,7 @@ bool MissionRunner::queue_detour(const Mission& mission, const Plan& plan, std::
             base.edges.push_back(edge);
         }
     }
-    return queue_extension(request, std::move(base));
+    return queue_extension(request, std::move(base), decision);
 }
 
 std::optional<ExtensionCommand::State>
@@ -1664,6 +1703,7 @@ asio::awaitable<void> MissionRunner::extension_loop() {
             if (replacing || !recovery_move(*mission)) continue;
             entry->second.require_scope();
         }
+        auto timing = entry->second.begin_timing(traffic::GrantClock::now());
         // During recovery observe_checkpoint() already verifies the robot's
         // exact running step. A staged write must still be retried if its
         // journal acknowledgement was lost, even while observation is stale.
@@ -1713,9 +1753,16 @@ asio::awaitable<void> MissionRunner::extension_loop() {
             spdlog::error("[journal] cannot stage extension {}: {}", id, error.what());
             continue;
         }
+        const bool scoped_before_write = entry->second.requires_scope();
+        if (timing) timing->journal_started = traffic::GrantClock::now();
         const auto saved = co_await command_journal_.persist(saved_command);
         if (stopped_) co_return;
-        if (!saved.ok()) continue;
+        if (timing) timing->journal_finished = traffic::GrantClock::now();
+        if (!saved.ok()) {
+            if (timing) log_grant(*timing, saved_command->record, scoped_before_write, "journal",
+                                  static_cast<int>(saved.error_code()), timing->journal_finished);
+            continue;
+        }
         entry = extensions_.find(id);
         mission = missions_.find(id);
         if (entry == extensions_.end() || !mission ||
@@ -1738,13 +1785,15 @@ asio::awaitable<void> MissionRunner::extension_loop() {
                 continue;
             }
         }
-        if (entry->second.requires_scope()) {
+        const bool scoped = entry->second.requires_scope();
+        if (scoped) {
             const auto permit = assess_motion(id, mission->robot_id, false, &request);
             if (!permit.route.granted || !traffic_availability_->robot_epoch()) continue;
             dpv1::RecoveryExtendRequest envelope;
             fill_scope(*envelope.mutable_scope(), permit, mission->robot_id,
                        journal_attempt(id), traffic_availability_->robot_epoch());
             *envelope.mutable_command() = request;
+            if (timing) timing->rpc_started = traffic::GrantClock::now();
             sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMissionDuringRecovery>(
                 *services_.dispatch, envelope, response);
         } else {
@@ -1765,10 +1814,13 @@ asio::awaitable<void> MissionRunner::extension_loop() {
                     held->second.nodes.size() != request.released_nodes() ||
                     !reserved_route_clear(*graph, held->second)) continue;
             }
+            if (timing) timing->rpc_started = traffic::GrantClock::now();
             sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMission>(*services_.dispatch, request, response);
         }
 
         if (stopped_) co_return;
+        if (timing) log_grant(*timing, saved_command->record, scoped, "dispatch",
+                              static_cast<int>(sent.error_code()), traffic::GrantClock::now());
 
         entry = extensions_.find(id);
         mission = missions_.find(id);
@@ -1835,6 +1887,7 @@ bool MissionRunner::queue_recovery_extension(const Mission& mission) {
     if (!traffic_availability_ || !traffic_availability_->robot_epoch() ||
         !recovery_move(mission) || mission.state != "RUNNING" || extensions_.contains(mission.id) ||
         !mission.current_step || *mission.current_step != 0) return false;
+    const auto started = traffic::GrantClock::now();
     auto permit = assess_route(mission.id, mission.robot_id);
     if (!permit.route.granted) return false;
     auto planned = plans_.find(mission.id);
@@ -1845,7 +1898,10 @@ bool MissionRunner::queue_recovery_extension(const Mission& mission) {
     command.set_move_node_id("s0");
     command.set_revision(previous.revision() + 1);
     command.set_released_nodes(previous.total_nodes());
-    if (!queue_extension(command, std::move(permit.proposed))) return false;
+    const auto& attempts = planned->second.step_attempts;
+    if (!queue_extension(command, std::move(permit.proposed),
+                         grant_decision(traffic::GrantKind::Recovery, started, 0,
+                                        attempts.empty() ? 0 : attempts.front()))) return false;
     extensions_.at(mission.id).require_scope();
     return true;
 }
@@ -2058,6 +2114,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             std::erase_if(traffic_wait_reason_, no_longer_running);
             std::erase_if(detour_waits_, no_longer_running);
             if (!traffic_ready()) {
+                for (auto& [mission_id, plan] : plans_) plan.grant_block.reset();
                 for (const auto* mission : active)
                     if (queue_recovery_extension(*mission)) break;
                 continue;
@@ -2126,6 +2183,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 Mission* mission;
                 Plan* plan;
                 std::size_t step;
+                std::uint32_t step_attempt;
                 traffic::GrantRank rank;
                 std::int64_t assigned_at;
             };
@@ -2149,11 +2207,13 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
                 // Смена причины блокировки у того же узла сохраняет начало ожидания.
                 // Наблюдаем даже в ожидании ACK, пока робот ещё не проехал дальше.
-                plan.grant_wait.observe({step, attempt, progress.last_node_index()}, waiting, tick);
+                const traffic::GrantWait::Position position{step, attempt, progress.last_node_index()};
+                plan.grant_wait.observe(position, waiting, tick);
+                plan.grant_block.observe(position, waiting);
                 if (!confirmed || !has_tail ||
                     progress.revision() == std::numeric_limits<std::uint32_t>::max() ||
                     extensions_.contains(mission->id)) continue;
-                ordered.push_back({mission, &plan, step, plan.grant_wait.rank(mission->priority, tick),
+                ordered.push_back({mission, &plan, step, attempt, plan.grant_wait.rank(mission->priority, tick),
                                    mission->assigned_at_ms.value_or(mission->created_at_ms)});
             }
             std::ranges::sort(ordered, [](const auto& a, const auto& b) {
@@ -2176,10 +2236,11 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             for (const auto& occupant : occupants) inventory.emplace(occupant.robot, &occupant);
             for (const auto& candidate : ordered) {
                 auto* mission = candidate.mission;
-                const auto& plan = *candidate.plan;
+                auto& plan = *candidate.plan;
                 const auto step = candidate.step;
                 const auto& progress = plan.progress[step];
 
+                const auto planning_started = traffic::GrantClock::now();
                 const auto* graph = maps_.find(mission->map_id);
                 const auto* timed = maps_.timed_detour(mission->map_id);
                 if (!graph || !timed) continue;
@@ -2265,6 +2326,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         plan.status_instance == mission_stream_instance_) {
                         const auto owner = inventory.find(allowed.blocking_robot);
                         if (owner != inventory.end()) {
+                            plan.grant_block.denied(traffic::GrantClock::now());
                             blocked.push_back({candidate, wanted.nodes.back(), allowed.reason, at_boundary});
                             dependencies.push_back({mission->robot_id, owner->first});
                         }
@@ -2284,9 +2346,12 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const auto clear = allowed.released_nodes - old_size;
                 const auto released = old_size + timed->grant_window.limit(
                     next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait);
+                const auto decision = grant_decision(
+                    detour ? traffic::GrantKind::Detour : traffic::GrantKind::Extension,
+                    planning_started, candidate.rank.wait_ms, candidate.step_attempt, plan.grant_block.sample());
                 bool queued;
                 if (detour) {
-                    queued = queue_detour(*mission, plan, step, *graph, current, *detour, released - old_size);
+                    queued = queue_detour(*mission, plan, step, *graph, current, *detour, released - old_size, decision);
                 } else {
                     dpv1::ExtendMissionRequest request;
                     request.set_mission_id(mission->id);
@@ -2295,7 +2360,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     request.set_released_nodes(static_cast<std::uint32_t>(released));
                     wanted.nodes.resize(released);
                     wanted.edges.resize(released - 1);
-                    queued = queue_extension(request, std::move(wanted));
+                    queued = queue_extension(request, std::move(wanted), decision);
                 }
 
                 if (queued) {
@@ -2342,13 +2407,17 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     continue;
 
                 searched = true;
+                const auto planning_started = traffic::GrantClock::now();
                 const std::array pair{request(a), request(b)};
                 const auto move = traffic::plan_deadlock_move(*graph, maps_.default_speed(), traffic_gate_,
                                                             occupants, held, pair);
                 if (!move) continue;
                 const auto& selected = blocked[cycle[move->participant]].candidate;
+                const auto decision = grant_decision(
+                    traffic::GrantKind::Deadlock, planning_started, selected.rank.wait_ms,
+                    selected.step_attempt, selected.plan->grant_block.sample());
                 if (queue_detour(*selected.mission, *selected.plan, selected.step, *graph,
-                                 pair[move->participant].base, move->route, move->grant_edges)) {
+                                 pair[move->participant].base, move->route, move->grant_edges, decision)) {
                     detour_waits_.erase(selected.mission->id);
                     spdlog::info("[traffic] mission {}: reserved deadlock maneuver to {}", selected.mission->id,
                                  graph->nodes[move->route.nodes[move->grant_edges]].id);

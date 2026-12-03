@@ -1,8 +1,10 @@
 #include "ExtensionCommand.hpp"
 
 
-ExtensionCommand::ExtensionCommand(fms::dispatch::v1::ExtendMissionRequest request, const fms::v1::MoveProgress &previous)
-    : request_(std::move(request)) {
+ExtensionCommand::ExtensionCommand(fms::dispatch::v1::ExtendMissionRequest request,
+                                   const fms::v1::MoveProgress& previous,
+                                   std::optional<traffic::GrantTiming> timing)
+    : request_(std::move(request)), timing_(timing) {
 
     if (request_.mission_id().empty() ||
         request_.move_node_id().empty() ||

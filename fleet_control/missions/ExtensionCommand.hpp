@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fleet_dispatch.pb.h"
+#include "traffic/GrantTiming.hpp"
 
 // Управление одной неизменяемой командой. Один поток.
 // Состояние живёт в памяти control; восстановление после рестарта отдельно.
@@ -23,13 +24,18 @@ public:
         Blocked
     };
 
-    ExtensionCommand(fms::dispatch::v1::ExtendMissionRequest request, const fms::v1::MoveProgress& previous);
+    ExtensionCommand(fms::dispatch::v1::ExtendMissionRequest request, const fms::v1::MoveProgress& previous,
+                     std::optional<traffic::GrantTiming> timing = std::nullopt);
 
 
     const fms::dispatch::v1::ExtendMissionRequest& request() const;
     State state() const;
     bool requires_scope() const { return scoped_; }
     void require_scope() { scoped_ = true; }
+    std::optional<traffic::GrantAttempt> begin_timing(traffic::GrantTime picked) noexcept {
+        if (!timing_) return std::nullopt;
+        return traffic::begin_grant_attempt(*timing_, picked);
+    }
     const std::string& reason() const;
     void block(std::string reason);
     void observe(const fms::v1::MoveProgress& progress);
@@ -44,6 +50,7 @@ private:
     State state_ = State::DispatchPending;
     std::string reason_;
     bool scoped_ = false;
+    std::optional<traffic::GrantTiming> timing_;
 };
 
 #endif //FLEETMANAGERSYSTEM_EXTENSIONCOMMAND_HPP

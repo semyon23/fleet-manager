@@ -33,6 +33,72 @@ dp::ExtendMissionRequest request() {
 
 } // namespace
 
+TEST_CASE("Grant timing separates route checks, queue, journal and dispatch", "[grant-timing]") {
+    using namespace traffic;
+    const auto at = [](auto us) { return GrantTime{std::chrono::microseconds{us}}; };
+    const auto command_request = request();
+    ExtensionCommand command(command_request, progress(),
+        GrantTiming{{GrantKind::Extension, at(600), at(700), 123456, 25,
+                     GrantBlockSample{at(100), at(500)}, 1}, at(710), 4});
+
+    auto first = command.begin_timing(at(1000));
+    REQUIRE(first);
+    first->journal_started = at(1100);
+    first->journal_finished = at(1400);
+    const auto failure = first->durations(at(1400));
+    CHECK(failure.journal_us == 300);
+    CHECK(failure.recheck_us == -1);
+    CHECK(failure.rpc_us == -1);
+
+    // Потеря ACK журнала. Команда и исходная отметка решения сохраняются.
+    auto retry = command.begin_timing(at(2000));
+    REQUIRE(retry);
+    retry->journal_started = at(2060);
+    retry->journal_finished = at(2080);
+    retry->rpc_started = at(2100);
+    const auto times = retry->durations(at(2190));
+
+    CHECK(retry->command.attempts == 2);
+    CHECK(retry->command.tracked_extensions == 4);
+    CHECK(retry->command.decision.ready_unix_us == 123456);
+    CHECK(command.request().SerializeAsString() == command_request.SerializeAsString());
+    CHECK(times.planning_us == 100);
+    CHECK(times.enqueue_us == 10);
+    CHECK(times.command_age_us == 1290);
+    CHECK(times.precheck_us == 60);
+    CHECK(times.journal_us == 20);
+    CHECK(times.recheck_us == 20);
+    CHECK(times.rpc_us == 90);
+    CHECK(times.ready_to_end_us == 1490);
+    CHECK(times.observed_block_us == 400);
+    CHECK(times.last_denial_to_ready_us == 200);
+}
+
+TEST_CASE("Grant timing drops denial observations on changes of position or attempt", "[grant-timing]") {
+    using namespace traffic;
+    const auto at = [](auto us) { return GrantTime{std::chrono::microseconds{us}}; };
+    GrantBlockWindow window;
+    GrantWait::Position position{0, 1, 1};
+    window.observe(position, true);
+    CHECK_FALSE(window.sample());
+    window.denied(at(10));
+    window.observe(position, true);
+    window.denied(at(25));
+    REQUIRE(window.sample());
+    CHECK(window.sample()->first_denial == at(10));
+    CHECK(window.sample()->last_denial == at(25));
+
+    SECTION("arrival at another node") { ++position.node_index; }
+    SECTION("new move attempt") { ++position.attempt; }
+    SECTION("next step") { ++position.step; }
+    window.observe(position, true);
+    CHECK_FALSE(window.sample());
+
+    window.denied(at(50));
+    window.observe(position, false);
+    CHECK_FALSE(window.sample());
+}
+
 TEST_CASE(
     "extension: dispatch acceptance is not robot confirmation",
     "[extension-command]") {
