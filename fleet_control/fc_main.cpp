@@ -66,7 +66,7 @@ int main() {
         availability.on_dispatch = [&](bool connected) { alarm_engine.set_dispatch_connected(connected); };
 
         MissionRunner runner{io_context, services, missions, maps};
-        runner.configure_traffic(availability);
+        runner.configure_traffic(availability, alarm_engine);
 
 
         MissionAssigner assigner{io_context, missions, availability, maps, runner};

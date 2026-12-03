@@ -123,6 +123,33 @@ std::optional<dbv1::AlarmRecord> AlarmEngine::ack(const std::string& alarm_id, c
 
 // ==================================================================== правила → тревоги
 
+void AlarmEngine::set_traffic_warnings(std::span<const TrafficWarning> warnings) {
+    if (!loaded_ || !dispatch_connected_) return;
+    std::set<std::string> present;
+    for (const auto& warning : warnings) {
+        auto key = "TRAFFIC_BLOCKED/" + warning.mission;
+        present.insert(key);
+        const auto active = active_by_key_.find(key);
+        if (active == active_by_key_.end()) {
+            if (!warning.raise) continue;
+            want({std::move(key), "TRAFFIC_BLOCKED", "WARNING", "Route blocked",
+                  warning.detail, 0, warning.mission}, warning.robot);
+        } else {
+            auto& record = open_.at(active->second);
+            if (record.detail() != warning.detail) {
+                record.set_detail(warning.detail);
+                save(record, "");
+            }
+        }
+    }
+
+    std::vector<std::string> cleared;
+    for (const auto& [key, id] : active_by_key_) {
+        if (key.starts_with("TRAFFIC_BLOCKED/") && !present.contains(key)) cleared.push_back(id);
+    }
+    for (const auto& id : cleared) clear(id, "route is no longer blocked");
+}
+
 void AlarmEngine::evaluate(const std::string& robot_id) {
     if (!loaded_ || !dispatch_connected_) {
         return;   // до загрузки — не создать дубль; без dispatch статусы устарели (подавление)
@@ -141,7 +168,8 @@ void AlarmEngine::evaluate(const std::string& robot_id) {
     });
     std::vector<std::string> gone;
     for (const auto& [key, id] : active_by_key_) {
-        if (open_.at(id).robot_id() == robot_id && !keys.contains(key)) gone.push_back(id);
+        if (!key.starts_with("TRAFFIC_BLOCKED/") &&
+            open_.at(id).robot_id() == robot_id && !keys.contains(key)) gone.push_back(id);
     }
     for (const auto& id : gone) clear(id, "");
 }
@@ -163,8 +191,9 @@ void AlarmEngine::raise(const AlarmCondition& condition, const std::string& robo
     alarm.set_alarm_id(new_alarm_id());
     alarm.set_code(condition.code);
     alarm.set_severity(condition.severity);
-    alarm.set_source(robot_id.empty() ? "SYSTEM" : "ROBOT");
+    alarm.set_source(!condition.mission_id.empty() ? "TRAFFIC" : (robot_id.empty() ? "SYSTEM" : "ROBOT"));
     alarm.set_robot_id(robot_id);
+    alarm.set_mission_id(condition.mission_id);
     alarm.set_title(condition.title);
     alarm.set_detail(condition.detail);
     alarm.set_key(condition.key);
@@ -198,17 +227,23 @@ void AlarmEngine::acknowledge(dbv1::AlarmRecord& alarm, const std::string& by) {
 }
 
 void AlarmEngine::save(const dbv1::AlarmRecord& alarm, const std::string& event_type, const std::string& why) {
+    Pending& pending = pending_[alarm.alarm_id()];
+    pending.record = alarm;
+    if (event_type.empty()) {
+        wakeup_.try_send(boost::system::error_code{});
+        return; // Обновление причины без новых событий.
+    }
+
     nlohmann::json details{{"code", alarm.code()}, {"severity", alarm.severity()}, {"title", alarm.title()}};
     if (!why.empty()) details["reason"] = why;
     if (event_type == "ACKED" && !alarm.acknowledged_by().empty()) details["by"] = alarm.acknowledged_by();
 
-    Pending& pending = pending_[alarm.alarm_id()];
-    pending.record = alarm;   // последняя версия
     dbv1::Event& event = pending.events.emplace_back();   // а события копятся все
     *event.mutable_at() = TimeUtil::MillisecondsToTimestamp(now_ms());
     event.set_source("ALARM");
     event.set_type(event_type);
     event.set_robot_id(alarm.robot_id());
+    event.set_mission_id(alarm.mission_id());
     event.set_alarm_id(alarm.alarm_id());
     event.set_details_json(details.dump());
     wakeup_.try_send(boost::system::error_code{});

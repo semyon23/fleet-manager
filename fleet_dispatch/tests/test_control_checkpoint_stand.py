@@ -197,6 +197,7 @@ class Stand:
         mqtt_port, dbport, dbhttp, fdport, ctlport = ports
         self.mqtt_port = mqtt_port
         self.dbaddr = f"127.0.0.1:{dbport}"
+        self.dbhttpaddr = f"127.0.0.1:{dbhttp}"
         self.fdaddr = f"127.0.0.1:{fdport}"
         self.ctladdr = f"127.0.0.1:{ctlport}"
         conf = tmp / "mosquitto.conf"
@@ -229,7 +230,7 @@ class Stand:
         self.sim = self.launch("simulator", ["proot", "-b", f"{config}:{target}",
                                self.build / "robot_simulation/robot_simulation"], PROOT_NO_SECCOMP="1")
         self.launch("database", [self.build / "fleet_database/fleet_database"],
-                    DATABASE_URL=self.url, GRPC_ADDRESS=self.dbaddr, HTTP_ADDRESS=f"127.0.0.1:{dbhttp}",
+                    DATABASE_URL=self.url, GRPC_ADDRESS=self.dbaddr, HTTP_ADDRESS=self.dbhttpaddr,
                     MIGRATIONS_DIR=str(ROOT / "fleet_database/migrations"))
         chan = stack.enter_context(grpc.insecure_channel(self.dbaddr))
         self.storage = db_rpc.ControlStorageStub(chan)

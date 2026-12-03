@@ -364,7 +364,7 @@ GateResult FixedRouteGate::check_impl(
                 const auto goal = wanted.nodes.back();
                 const auto start = old.nodes.back();
                 const auto wait_here = [&](const DetourWait& wait) {
-                    return GateResult{false, wait.reason, old_size, std::nullopt, wait};
+                    return GateResult{false, wait.reason, old_size, std::nullopt, wait, wait.blocker};
                 };
                 const auto* wait = timing ? timing->waiting : nullptr;
                 const auto peer = wait ? by_robot.find(wait->blocker) : by_robot.end();
@@ -432,7 +432,7 @@ GateResult FixedRouteGate::check_impl(
                     }
                 }
             }
-            return {i > old_size, std::move(reason), i};
+            return {i > old_size, std::move(reason), i, {}, {}, blocker->first};
         }
         return {true, {}, wanted.nodes.size()};
     }

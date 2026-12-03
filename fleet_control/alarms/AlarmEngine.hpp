@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,15 @@ public:
     void remove_robot(const std::string& robot_id);   // удалён: его тревоги снять и подтвердить
     void keep_only(const std::set<std::string>& robot_ids);   // остальных роботов в fms уже нет
     void set_dispatch_connected(bool connected);
+
+    struct TrafficWarning {
+        std::string mission;
+        std::string robot;
+        std::string detail;
+        bool raise;
+    };
+    // Снимок только из завершённого прохода штатного планирования.
+    void set_traffic_warnings(std::span<const TrafficWarning> warnings);
 
     // Подтвердить. nullopt — открытой тревоги с таким id нет (неизвестна или уже закрыта)
     std::optional<fms::database::v1::AlarmRecord> ack(const std::string& alarm_id, const std::string& by);

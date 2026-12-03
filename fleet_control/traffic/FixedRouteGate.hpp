@@ -59,6 +59,8 @@ namespace traffic {
         // Выбранный путь от выданной границы до прежней цели.
         std::optional<routing::Route> detour;
         std::optional<DetourWait> wait;
+        // Владелец первого занятого ресурса исходного пути.
+        std::string blocking_robot;
     };
 
     // All possibly issued step bases from one verified mission/attempt.

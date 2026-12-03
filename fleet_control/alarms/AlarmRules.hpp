@@ -16,6 +16,7 @@ struct AlarmCondition {
     std::string title;
     std::string detail;
     int delay_ms = 0;       // поднять, только если держится столько (обрыв связи на секунду — не тревога)
+    std::string mission_id;
 };
 
 // Какие тревоги робота должны гореть сейчас. status == nullptr — от робота ещё ничего не было.

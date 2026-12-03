@@ -1,5 +1,7 @@
 #include "MissionRunner.hpp"
 #include "fleet/Availability.hpp"
+#include "alarms/AlarmEngine.hpp"
+#include "traffic/Deadlock.hpp"
 
 #include <limits>
 
@@ -1378,6 +1380,31 @@ bool MissionRunner::queue_extension(
     return true;
 }
 
+bool MissionRunner::queue_detour(const Mission& mission, const Plan& plan, std::size_t step,
+                                 const Graph& graph, traffic::ProtectedRoute base,
+                                 const routing::Route& route, std::size_t grant_edges) {
+    const auto old_size = base.nodes.size();
+    dpv1::ExtendMissionRequest request;
+    request.set_mission_id(mission.id);
+    request.set_move_node_id("s" + std::to_string(step));
+    request.set_revision(plan.progress[step].revision() + 1);
+    request.set_released_nodes(static_cast<std::uint32_t>(old_size + grant_edges));
+
+    auto* tail = request.mutable_replace_tail();
+    tail->set_from_index(static_cast<std::uint32_t>(old_size - 1));
+    for (std::size_t i = 0; i < route.edges.size(); ++i) {
+        const auto node = route.nodes[i + 1];
+        const auto edge = route.edges[i];
+        *tail->add_nodes() = route_node(graph, node, i + 1 == route.edges.size());
+        *tail->add_edges() = route_edge(graph.edges[edge]);
+        if (i < grant_edges) {
+            base.nodes.push_back(node);
+            base.edges.push_back(edge);
+        }
+    }
+    return queue_extension(request, std::move(base));
+}
+
 std::optional<ExtensionCommand::State>
 MissionRunner::extension_state(
     const std::string& mission_id) const {
@@ -1440,6 +1467,8 @@ bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, s
 
     const auto* robot = traffic_availability_->live_status(mission.robot_id, mission_stream_instance_);
     return robot && stopped_on_node(*robot, graph, progress.last_node_id()) &&
+           !robot->paused() && robot->safety().emergency_stop() == fms1::EMERGENCY_STOP_NONE &&
+           !robot->safety().field_violation() &&
            recovery_assessment::matches_move(*robot, mission.id, step, progress);
 }
 
@@ -1786,9 +1815,10 @@ asio::awaitable<void> MissionRunner::extension_loop() {
     }
 }
 
-void MissionRunner::configure_traffic(AvailabilityTracker& availability) {
+void MissionRunner::configure_traffic(AvailabilityTracker& availability, AlarmEngine& alarms) {
 
     traffic_availability_ = &availability;
+    traffic_alarms_ = &alarms;
     availability.on_traffic_epoch = [this] { invalidate_inventory(); };
 }
 
@@ -2133,6 +2163,17 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             });
 
             std::size_t grants = 0;
+            struct BlockedGrant {
+                const GrantCandidate& candidate;
+                std::uint32_t goal;
+                std::string reason;
+                bool can_replace_tail;
+            };
+            std::vector<BlockedGrant> blocked;
+            std::vector<traffic::TrafficDependency> dependencies;
+            // Ссылки на идентификаторы сохраняются только до конца этого прохода.
+            std::map<std::string_view, const traffic::TrafficOccupant*> inventory;
+            for (const auto& occupant : occupants) inventory.emplace(occupant.robot, &occupant);
             for (const auto& candidate : ordered) {
                 auto* mission = candidate.mission;
                 const auto& plan = *candidate.plan;
@@ -2219,7 +2260,17 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     }
                 }
 
-                if (!allowed.granted || allowed.released_nodes <= old_size) continue;
+                if (!allowed.granted || allowed.released_nodes <= old_size) {
+                    if (progress.waiting_for_release() && current.reached + 1 == old_size &&
+                        plan.status_instance == mission_stream_instance_) {
+                        const auto owner = inventory.find(allowed.blocking_robot);
+                        if (owner != inventory.end()) {
+                            blocked.push_back({candidate, wanted.nodes.back(), allowed.reason, at_boundary});
+                            dependencies.push_back({mission->robot_id, owner->first});
+                        }
+                    }
+                    continue;
+                }
 
                 // Сохраняем результат выбора пути из 3б и 3в, но оформляем
                 // разрешение только на ближайшую часть найденного свободного пути.
@@ -2233,47 +2284,94 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const auto clear = allowed.released_nodes - old_size;
                 const auto released = old_size + timed->grant_window.limit(
                     next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait);
-                dpv1::ExtendMissionRequest request;
-                request.set_mission_id(mission->id);
-                request.set_move_node_id("s" + std::to_string(step));
-                request.set_revision(progress.revision() + 1);
-                request.set_released_nodes(static_cast<std::uint32_t>(released));
-
+                bool queued;
                 if (detour) {
-                    // Команда включает весь путь. Резерв заканчивается у границы выдачи.
-                    wanted.nodes.resize(old_size);
-                    wanted.edges.resize(old_size - 1);
-                    auto* tail = request.mutable_replace_tail();
-                    tail->set_from_index(static_cast<std::uint32_t>(old_size - 1));
-                    for (std::size_t i = 0; i < detour->edges.size(); ++i) {
-                        const auto node = detour->nodes[i + 1];
-                        const auto edge = detour->edges[i];
-                        *tail->add_nodes() = route_node(*graph, node, i + 1 == detour->edges.size());
-                        *tail->add_edges() = route_edge(graph->edges[edge]);
-                        if (old_size + i < released) {
-                            wanted.nodes.push_back(node);
-                            wanted.edges.push_back(edge);
-                        }
-                    }
+                    queued = queue_detour(*mission, plan, step, *graph, current, *detour, released - old_size);
                 } else {
+                    dpv1::ExtendMissionRequest request;
+                    request.set_mission_id(mission->id);
+                    request.set_move_node_id("s" + std::to_string(step));
+                    request.set_revision(progress.revision() + 1);
+                    request.set_released_nodes(static_cast<std::uint32_t>(released));
                     wanted.nodes.resize(released);
                     wanted.edges.resize(released - 1);
+                    queued = queue_extension(request, std::move(wanted));
                 }
 
-                if (queue_extension(request, std::move(wanted))) {
+                if (queued) {
                     detour_waits_.erase(mission->id);
                     // Снимок отсортирован по robot, как и traffic_routes_.
                     // Следующий кандидат уже увидит новый резерв в своей проверке.
                     const auto held_route = std::ranges::lower_bound(
                         held, mission->robot_id, {}, &traffic::ProtectedRoute::robot);
                     *held_route = traffic_routes_.at(mission->robot_id);
-                    if (request.has_replace_tail()) passages.reset();
+                    if (detour) passages.reset();
                     spdlog::info("[traffic] mission {}: reserved {} nodes for {} (score {}, wait {} ms)",
-                                 mission->id, request.released_nodes(), detour ? "detour" : "extension",
+                                 mission->id, released, detour ? "detour" : "extension",
                                  candidate.rank.score, candidate.rank.wait_ms);
                     if (++grants == kMaxGrantsPerTick) break;
                 }
             }
+            // При исчерпанном лимите проход рассмотрел не все заявки.
+            if (grants == kMaxGrantsPerTick) continue;
+
+            const auto cycles = traffic::waiting_cycles(dependencies);
+            std::vector<bool> cyclic(blocked.size());
+            std::erase_if(deadlock_retry_, [&](const auto& entry) { return entry.second <= tick; });
+            bool searched = false;
+            for (const auto& cycle : cycles) {
+                for (auto index : cycle) cyclic[index] = true;
+                if (searched || cycle.size() != 2) continue;
+                const auto& a = blocked[cycle[0]];
+                const auto& b = blocked[cycle[1]];
+                if (!a.can_replace_tail || !b.can_replace_tail ||
+                    a.candidate.mission->map_id != b.candidate.mission->map_id) continue;
+                const auto* graph = maps_.find(a.candidate.mission->map_id);
+                const auto* timed = maps_.timed_detour(graph->map_id);
+                if (!passages) passages.emplace(traffic_passages(active));
+                const auto request = [&](const BlockedGrant& wait) {
+                    const auto* mission = wait.candidate.mission;
+                    return traffic::DeadlockRequest{traffic_routes_.at(mission->robot_id), wait.goal,
+                        mission->priority, wait.candidate.rank.wait_ms, [&, mission](auto node) {
+                            return !timed->grant_window.inside_corridor(node) &&
+                                waiting_node_allowed(*passages, *mission, graph->nodes[node].id);
+                        }};
+                };
+                const auto ids = std::minmax(a.candidate.mission->robot_id, b.candidate.mission->robot_id);
+                if (!deadlock_retry_.try_emplace({ids.first, ids.second}, tick + std::chrono::seconds(2)).second)
+                    continue;
+
+                searched = true;
+                const std::array pair{request(a), request(b)};
+                const auto move = traffic::plan_deadlock_move(*graph, maps_.default_speed(), traffic_gate_,
+                                                            occupants, held, pair);
+                if (!move) continue;
+                const auto& selected = blocked[cycle[move->participant]].candidate;
+                if (queue_detour(*selected.mission, *selected.plan, selected.step, *graph,
+                                 pair[move->participant].base, move->route, move->grant_edges)) {
+                    detour_waits_.erase(selected.mission->id);
+                    spdlog::info("[traffic] mission {}: reserved deadlock maneuver to {}", selected.mission->id,
+                                 graph->nodes[move->route.nodes[move->grant_edges]].id);
+                }
+            }
+
+            constexpr std::uint64_t warning_after = 10'000;
+            std::vector<AlarmEngine::TrafficWarning> warnings;
+            for (std::size_t i = 0; i < blocked.size(); ++i) {
+                const auto& item = blocked[i];
+                const auto& candidate = item.candidate;
+                const auto& mission = *candidate.mission;
+                if (extensions_.contains(mission.id)) continue;
+                const auto& owner = *inventory.at(dependencies[i].blocker);
+                const bool prolonged = candidate.rank.wait_ms >= warning_after;
+                const bool parked = owner.stationary && !owner.has_mission;
+                warnings.push_back({mission.id, mission.robot_id,
+                    std::format("{} at {}: {}{}", mission.robot_id,
+                                candidate.plan->progress[candidate.step].last_node_id(),
+                                cyclic[i] ? "mutual wait; " : "", item.reason),
+                    prolonged && (parked || cyclic[i])});
+            }
+            traffic_alarms_->set_traffic_warnings(warnings);
         } catch (const std::exception& error) {
             traffic_fault_ = true;
 

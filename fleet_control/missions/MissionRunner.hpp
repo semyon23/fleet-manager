@@ -30,6 +30,8 @@
 #include "traffic/AssignmentTraffic.hpp"
 #include "traffic/GrantWait.hpp"
 
+class AlarmEngine;
+
 // Исполнение миссий (M-3c): назначенную миссию — в dispatch, статусы из dispatch — в документ миссии.
 //
 // Каждый шаг миссии — MoveStep "sN": маршрут по графу от того, где робот будет, до узла шага,
@@ -44,7 +46,7 @@ public:
     void start();   // стрим статусов миссий из dispatch и проверка затянувшихся
     void stop();
 
-    void configure_traffic(AvailabilityTracker& availability);
+    void configure_traffic(AvailabilityTracker& availability, AlarmEngine& alarms);
     std::function<void()> on_checkpoint_jobs_drained;
     bool traffic_ready() const;
     bool recovery_assignment_ready() const;
@@ -185,6 +187,8 @@ private:
     // Команда и проверенный резерв устанавливаются вместе до первого await.
     bool queue_extension(const fms::dispatch::v1::ExtendMissionRequest& request,
                          traffic::ProtectedRoute reserved);
+    bool queue_detour(const Mission& mission, const Plan& plan, std::size_t step, const Graph& graph,
+                      traffic::ProtectedRoute base, const routing::Route& route, std::size_t grant_edges);
     bool at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
                           const Graph& graph) const;
     traffic::DetourObservation detour_observation(
@@ -250,6 +254,8 @@ private:
     asio::awaitable<void> traffic_loop();
 
     AvailabilityTracker* traffic_availability_ = nullptr;
+    AlarmEngine* traffic_alarms_ = nullptr;
+    std::map<std::pair<std::string, std::string>, std::chrono::steady_clock::time_point> deadlock_retry_;
     bool traffic_snapshot_ = false;
     std::string mission_stream_instance_;
     std::uint64_t mission_stream_epoch_ = 0;
