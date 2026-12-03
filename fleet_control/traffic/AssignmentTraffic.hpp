@@ -23,12 +23,22 @@ namespace traffic {
     class AssignmentTraffic {
     public:
         AssignmentTraffic(const Graph& graph, std::span<const TrafficOccupant> occupants,
-                          const std::map<std::string, ProtectedRoute>& held);
+                          const std::map<std::string, ProtectedRoute>& held,
+                          const DetourTiming* timing = nullptr);
 
         // Проверяет путь за выданной границей, пока робот ещё может ехать к ней.
         void note_intent(std::string_view robot, const routing::Route& path, std::size_t released);
 
         std::optional<routing::Route> route(
+            routing::Router& router, std::string_view robot, std::uint32_t from,
+            std::span<const std::uint32_t> targets) const;
+
+        struct Assessment {
+            routing::Route route;
+            std::optional<double> seconds; // Пусто, пока время освобождения неизвестно.
+        };
+
+        std::optional<Assessment> assess(
             routing::Router& router, std::string_view robot, std::uint32_t from,
             std::span<const std::uint32_t> targets) const;
 
@@ -39,6 +49,8 @@ namespace traffic {
         bool valid_ = true;
         std::map<std::string, RobotId, std::less<>> robots_;
         std::map<RobotId, std::vector<RobotId>> waiters_;
+        const TrafficForecast* forecast_ = nullptr;
+        std::optional<ReservationTable> table_;
     };
 
 }  // namespace traffic

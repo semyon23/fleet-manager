@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <numbers>
 #include <stdexcept>
 
@@ -328,6 +329,68 @@ TEST_CASE("Assignment routes avoid closing a cycle of waits", "[assignment-deadl
         REQUIRE(nominal);
         CHECK(nominal->nodes == ordinary);
     }
+}
+
+TEST_CASE("Automatic assignment compares a free route with a short route and its wait",
+          "[assignment-forecast]") {
+    auto g = graph();
+    g.nodes.resize(7);
+    g.node_index.emplace("5", 5);
+    g.node_index.emplace("6", 6);
+    g.edges = {{"01", 0, 1, 1}, {"13", 1, 3, 1}, {"23", 2, 3, 5},
+               {"41", 4, 1, 2}, {"15", 1, 5, 2}, {"06", 0, 6, 5}, {"63", 6, 3, 5}};
+    auto peer = route("D", 4);
+    peer.nodes = {4, 1, 5};
+    peer.edges = {3, 4};
+    std::optional<ForecastProgress> progress = ForecastProgress{DetourTiming::now, 0.5, 0, 2};
+    const routing::Route direct{{0, 1, 3}, {0, 1}, 2};
+    const routing::Route bypass{{0, 6, 3}, {5, 6}, 10};
+    const routing::Route* expected = &direct;
+    double expected_seconds = 6;
+    bool near_wins = false;
+    bool peer_waits_for_a = false;
+    SECTION("six seconds with the queue is slower than five seconds free") {}
+    SECTION("a longer free ride loses to the short route and its wait") {
+        g.edges[2].length = 7;
+        near_wins = true;
+    }
+    SECTION("a staged second edge alone supplies no ETA") {
+        progress->confirmed_edges = 1;
+        expected = &bypass;
+        expected_seconds = 10;
+    }
+    SECTION("a stopped peer supplies no ETA") {
+        progress.reset();
+        expected = &bypass;
+        expected_seconds = 10;
+    }
+    SECTION("a waiting dependency still excludes the direct route") {
+        // D будет ждать выезда A из узла 0. A не должен выбрать путь через D.
+        g.edges.push_back({"50", 5, 0, 1});
+        peer_waits_for_a = true;
+        expected = &bypass;
+        expected_seconds = 10;
+    }
+    const std::array robots{TrafficOccupant{"A", "test", "0", true, false},
+                            TrafficOccupant{"B", "test", "2", true, false},
+                            TrafficOccupant{"D", "test", "4", false, true}};
+    const TimedDetourPlanner planner(g, 1.0);
+    const DetourTiming timing{planner, [&](const ProtectedRoute&) {
+        return DetourObservation{true, progress};
+    }, {}};
+    AssignmentTraffic snapshot(g, robots, {{"D", peer}}, &timing);
+    if (peer_waits_for_a) snapshot.note_intent("D", {{5, 0}, {7}, 1}, 1);
+    routing::Router router(g, 1);
+    constexpr std::array target{3U};
+    const auto near = snapshot.assess(router, "A", 0, target);
+    const auto far = snapshot.assess(router, "B", 2, target);
+    REQUIRE(near);
+    REQUIRE(far);
+    REQUIRE(near->seconds);
+    REQUIRE(far->seconds);
+    CHECK(near->route.nodes == expected->nodes);
+    CHECK(*near->seconds == expected_seconds);
+    CHECK((*near->seconds < *far->seconds) == near_wins);
 }
 
 TEST_CASE("A stopped robot can bypass a blocked continuation", "[solo-detour]") {
@@ -677,5 +740,52 @@ TEST_CASE("traffic: a near transit sample keeps the faster short route", "[traff
         REQUIRE(detour.granted);
         REQUIRE(detour.detour);
         CHECK(detour.detour->nodes == std::vector<std::uint32_t>{0, 3, 2});
+    }
+}
+
+TEST_CASE("traffic: release a safe prefix of a blocked alternative", "[alternative-approach]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"X"}, {"C"}, {"P"}, {"Q"}, {"Y"}, {"U"}, {"Z"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i)
+        g.node_index.emplace(g.nodes[i].id, i);
+
+    // Исходный ход A-X-C закрыт в X. На A-P-Q-Y-C проехать можно до Q.
+    // Z — тупиковая ветка. Выход из неё проходит через исходную точку A.
+    g.edges = {{"UA", 6, 0, 1}, {"AX", 0, 1, 1}, {"XC", 1, 2, 5},
+               {"AP", 0, 3, 2}, {"PQ", 3, 4, 1}, {"QY", 4, 5, 2}, {"YC", 5, 2, 2},
+               {"AZ", 0, 7, .5}, {"ZA", 7, 0, .5}};
+    const ProtectedRoute base{"lead", "lead/s0", "test", 1, {6, 0}, {0}, 1};
+    const ProtectedRoute wanted{"lead", "lead/s0", "test", 1, {6, 0, 1, 2}, {0, 1, 2}, 1};
+    const std::vector<TrafficOccupant> robots{{"lead", "test", "A", true, true},
+                                             {"peer-x", "test", "X", true, false},
+                                             {"peer-y", "test", "Y", true, false}};
+    routing::Router router(g, 1.0);
+    const FixedRouteGate gate;
+    const auto plan = [&](const FixedRouteGate::CanWait& can_wait) {
+        return gate.plan_extension(g, robots, std::span(&base, 1), wanted, can_wait, &router);
+    };
+
+    SECTION("the command contains the complete path and releases it only through Q") {
+        const auto result = plan([](std::uint32_t) { return true; });
+        REQUIRE(result.granted);
+        REQUIRE(result.detour);
+        CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 3, 4, 5, 2});
+        CHECK(result.detour->edges == std::vector<std::uint32_t>{3, 4, 5, 6});
+        CHECK(result.released_nodes == 4); // Выдано U-A-P-Q. Узлы Y и C остаются в плане.
+    }
+    SECTION("a free node needed by a neighbor is skipped") {
+        const auto result = plan([](std::uint32_t node) { return node != 4; });
+        REQUIRE(result.granted);
+        REQUIRE(result.detour);
+        CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 3, 4, 5, 2});
+        CHECK(result.released_nodes == 3); // Остановка в P, проезд через Q остаётся доступен соседу.
+    }
+    SECTION("if both stops are needed, stay at A instead of driving into the spur") {
+        const auto result = plan([](std::uint32_t node) { return node != 3 && node != 4; });
+        CHECK_FALSE(result.granted);
+        CHECK_FALSE(result.detour);
+        CHECK(result.released_nodes == 2);
     }
 }

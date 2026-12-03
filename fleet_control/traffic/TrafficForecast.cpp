@@ -110,32 +110,57 @@ std::optional<ReservationTable> TrafficForecast::build(
             return std::nullopt;
         }
 
+        const auto count = base.progress
+            ? std::min({base.edges.size(), base.progress->confirmed_edges, limits.max_edges})
+            : std::size_t{0};
         Time release = kForever;
-        if (base.progress && !base.edges.empty()) {
-            release = estimated_release(now, edges_.at(base.edges.front()).duration,
-                                        *base.progress, limits);
-        }
         plan.clear();
-        // Прогнозируем освобождение только текущего узла и текущего проезда.
-        // Повтор того же ресурса далее объединится с интервалом до kForever.
-        for (std::size_t i = 0; i < base.nodes.size(); ++i) {
-            plan.push_back({resources_.node_resource(base.nodes[i]),
-                            {now, i == 0 ? release : kForever}});
-        }
         for (std::size_t i = 0; i < base.edges.size(); ++i) {
             const auto edge_id = base.edges[i];
             const auto& edge = edges_.at(edge_id);
             if (edge.from != base.nodes[i] || edge.to != base.nodes[i + 1]) {
                 throw std::invalid_argument("forecast edge topology mismatch");
             }
-            plan.push_back({resources_.lane_resource(edge_id),
-                            {now, i == 0 ? release : kForever}});
+            if (i >= count) {
+                release = kForever;
+            } else if (i == 0) {
+                release = estimated_release(now, edge.duration, *base.progress, limits);
+            } else if (edge.duration < kForever - release - limits.release_margin) {
+                // Запас на каждом проезде учитывает погрешность скорости и повороты.
+                release += edge.duration + limits.release_margin;
+            } else {
+                release = kForever;
+            }
+            // Повтор ресурса дальше по маршруту продлит занятость до поздней даты.
+            plan.push_back({resources_.node_resource(base.nodes[i]), {now, release}});
+            plan.push_back({resources_.lane_resource(edge_id), {now, release}});
         }
+        plan.push_back({resources_.node_resource(base.nodes.back()), {now, kForever}});
         if (table.try_replace(base.robot, plan)) {
             return std::nullopt;
         }
     }
     return table;
+}
+
+std::optional<Time> TrafficForecast::waiting_time(
+    const ReservationTable& table, Time now, RobotId robot,
+    std::span<const std::uint32_t> edges) const {
+    Time arrival = now;
+    Time waiting = 0;
+    for (const auto edge_id : edges) {
+        const auto& edge = edges_.at(edge_id);
+        const auto lane = table.safe_intervals(resources_.lane_resource(edge_id), {now, kForever}, robot);
+        const auto node = table.safe_intervals(resources_.node_resource(edge.to), {now, kForever}, robot);
+        if (lane.empty() || node.empty()) return std::nullopt;
+
+        // Штатная выдача ждёт, пока освободятся и проезд, и следующий узел.
+        const auto departure = std::max({arrival, lane.front().begin, node.front().begin});
+        if (edge.duration >= kForever - departure) return std::nullopt;
+        waiting += departure - arrival;
+        arrival = departure + edge.duration;
+    }
+    return waiting;
 }
 
 }  // namespace traffic

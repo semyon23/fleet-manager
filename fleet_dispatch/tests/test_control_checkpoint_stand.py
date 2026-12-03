@@ -81,11 +81,13 @@ class Proxy(grpc.GenericRpcHandler):
 
         def unary(raw, ctx):
             self.hit(name)
-            if name == "GetExecutionCheckpoint":
-                assert fms.GetExecutionCheckpointRequest.FromString(raw).mission_id == MID
-                if self.lookup_error is not None:
-                    self.hit(self.lookup_error.name)
-                    ctx.abort(self.lookup_error, "injected lookup failure")
+            # Сбой адресной сверки задаётся только для основной миссии теста.
+            # Запросы других роботов передаём штатно, включая закрытие их миссий.
+            own_checkpoint = (name == "GetExecutionCheckpoint"
+                              and fms.GetExecutionCheckpointRequest.FromString(raw).mission_id == MID)
+            if own_checkpoint and self.lookup_error is not None:
+                self.hit(self.lookup_error.name)
+                ctx.abort(self.lookup_error, "injected lookup failure")
             final_save = name == "SaveMission" and db.SaveMissionRequest.FromString(raw).mission.dispatch_final_version
             if final_save:
                 self.last_save = bytes(raw)
@@ -101,7 +103,7 @@ class Proxy(grpc.GenericRpcHandler):
                 reply = self.channel.unary_unary(method)(raw, timeout=3)
             except grpc.RpcError as error:
                 ctx.abort(error.code(), error.details())
-            if name == "GetExecutionCheckpoint":
+            if own_checkpoint:
                 kind = fms.GetExecutionCheckpointResponse.FromString(reply).kind
                 self.hit(f"lookup {kind}")
             if name == "CloseMissionCommands" and self.hold_close_ack:

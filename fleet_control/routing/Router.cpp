@@ -9,11 +9,14 @@
 #include <boost/property_map/property_map.hpp>
 #include <functional>
 #include <limits>
+#include <tuple>
+#include <unordered_map>
 
 namespace routing {
     namespace {
         constexpr double kInf = std::numeric_limits<double>::infinity();
         constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
+        constexpr std::size_t kApproachExpansions = 4'000;
 
         struct EdgeData {
             double seconds = 0; // время проезда
@@ -57,6 +60,7 @@ namespace routing {
         struct RouteVisitor : boost::default_dijkstra_visitor {
             Impl *s;
             uint32_t *reached;
+            std::size_t *budget = nullptr;
 
             template<class G>
             void discover_vertex(uint32_t v, const G &) const { s->touched.push_back(v); }
@@ -68,10 +72,12 @@ namespace routing {
 
             template<class G>
             void examine_vertex(uint32_t v, const G &) const {
+                if (budget) s->settled[v] = 1;
                 if (s->mark[v]) {
                     *reached = v;
                     throw Stop{};
                 }
+                if (budget && --*budget == 0) throw Stop{};
             }
         };
 
@@ -80,6 +86,7 @@ namespace routing {
             Impl *s;
             size_t *left;
             double max_seconds;
+            std::size_t *budget = nullptr;
 
             template<class G>
             void discover_vertex(uint32_t v, const G &) const { s->touched.push_back(v); }
@@ -93,6 +100,7 @@ namespace routing {
                 if (s->mark[v] && --*left == 0) {
                     throw Stop{};
                 }
+                if (budget && --*budget == 0) throw Stop{};
             }
         };
 
@@ -111,6 +119,19 @@ namespace routing {
                     boost::make_iterator_property_map(color.begin(), index));
             } catch (const Stop &) {
             }
+        }
+
+        Route path(uint32_t from, uint32_t to) const {
+            Route route;
+            route.seconds = dist[to];
+            for (auto v = to; v != from; v = edge_from[pred_edge[v]]) {
+                route.nodes.push_back(v);
+                route.edges.push_back(pred_edge[v]);
+            }
+            route.nodes.push_back(from);
+            std::ranges::reverse(route.nodes);
+            std::ranges::reverse(route.edges);
+            return route;
         }
 
         void reset() {
@@ -182,22 +203,74 @@ namespace routing {
 
         std::optional<Route> result;
         if (reached != kNone) {
-            // По отметкам «откуда пришли» — от цели назад к старту
-            Route route;
-            route.seconds = s.dist[reached];
-            for (uint32_t v = reached; v != from; v = s.edge_from[s.pred_edge[v]]) {
-                route.nodes.push_back(v);
-                route.edges.push_back(s.pred_edge[v]);
-            }
-            route.nodes.push_back(from);
-            std::ranges::reverse(route.nodes);
-            std::ranges::reverse(route.edges);
-            result = std::move(route);
+            result = s.path(from, reached);
         }
         for (uint32_t target: targets) {
             s.mark[target] = 0;
         }
         s.reset();
+        return result;
+    }
+
+    std::optional<Approach> Router::approach(
+        uint32_t from, uint32_t goal, const AllowEdge& free_edge,
+        const std::function<bool(uint32_t)>& can_wait) {
+        if (from == goal) return std::nullopt;
+        auto& s = *impl_;
+        std::size_t left = 1;
+        auto budget = kApproachExpansions;
+
+        // Обратная волна до старта даёт времена до цели для точек ближе старта.
+        // Времена для промежуточных вершин нужны только в этом расчёте.
+        s.mark[from] = 1;
+        s.run(boost::make_reverse_graph(s.graph), std::span(&goal, 1),
+              Impl::TimesVisitor{{}, &s, &left, kInf, &budget});
+        s.mark[from] = 0;
+        std::unordered_map<uint32_t, double> remaining;
+        if (s.settled[from]) {
+            remaining.reserve(s.touched.size());
+            for (auto node : s.touched)
+                if (s.settled[node]) remaining.emplace(node, s.dist[node]);
+        }
+        s.reset();
+        if (remaining.empty()) return std::nullopt;
+
+        // Едем только к узлам, из которых ближе до цели по графу.
+        // При таком подъезде кратчайший хвост не возвращается в выданный префикс.
+        const AllowEdge advance = [&](uint32_t edge, uint32_t to) {
+            const auto current = remaining.find(s.edge_from[edge]);
+            const auto next = remaining.find(to);
+            return current != remaining.end() && next != remaining.end() &&
+                   next->second < current->second && free_edge(edge, to);
+        };
+        const auto free = boost::make_filtered_graph(s.graph, FilterEdges{&s.graph, &advance});
+        auto reached = kNone;
+        budget = kApproachExpansions;
+        s.run(free, std::span(&from, 1), Impl::RouteVisitor{{}, &s, &reached, &budget});
+
+        // Выбираем минимальный остаток пути, затем более короткий подъезд.
+        auto stop = from;
+        const auto score = [&](uint32_t node) {
+            return std::tuple{remaining.at(node), s.dist[node], node};
+        };
+        for (auto node : s.touched)
+            if (s.settled[node] && score(node) < score(stop) && can_wait(node)) stop = node;
+        std::optional<Approach> result;
+        if (stop != from) {
+            auto prefix = s.path(from, stop);
+            const auto released = prefix.edges.size();
+            result = Approach{std::move(prefix), released};
+        }
+        s.reset();
+        if (!result) return std::nullopt;
+
+        // Дальняя часть нужна роботу для планирования. Она остаётся невыданной.
+        const auto suffix = route(stop, std::span(&goal, 1));
+        if (!suffix) return std::nullopt;
+        auto& path = result->route;
+        path.nodes.insert(path.nodes.end(), suffix->nodes.begin() + 1, suffix->nodes.end());
+        path.edges.insert(path.edges.end(), suffix->edges.begin(), suffix->edges.end());
+        path.seconds += suffix->seconds;
         return result;
     }
 

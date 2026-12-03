@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +21,11 @@ struct Route {
     std::vector<uint32_t> nodes;   // nodes[0] — старт, nodes.back() — выбранная цель
     std::vector<uint32_t> edges;   // edges[i] ведёт из nodes[i] в nodes[i+1]
     double seconds = 0;
+};
+
+struct Approach {
+    Route route;
+    std::size_t released_edges = 0;  // Рёбра от старта до безопасной остановки.
 };
 
 // Поиск пути по графу карты: «навигатор на пустом складе», без других роботов.
@@ -37,6 +44,11 @@ public:
     // Фильтр получает индекс ребра и его конечный узел. Вызывается синхронно.
     using AllowEdge = std::function<bool(uint32_t, uint32_t)>;
     std::optional<Route> route(uint32_t from, std::span<const uint32_t> targets, const AllowEdge& allow_edge = {});
+
+    // Путь до той же цели с выдачей только свободного подъезда. В каждой точке
+    // подъезда оставшееся время по карте должно уменьшаться, включая первый поворот.
+    std::optional<Approach> approach(uint32_t from, uint32_t goal,
+        const AllowEdge& free_edge, const std::function<bool(uint32_t)>& can_wait);
 
     // Время от каждого sources[i] до ближайшей из targets, с. Одна обратная волна от targets.
     // Останавливается, когда найдены max_found ближайших или волна ушла дальше max_seconds;

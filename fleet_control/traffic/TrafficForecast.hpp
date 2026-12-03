@@ -22,6 +22,7 @@ struct ForecastProgress {
     Time observed_at;
     double remaining_fraction;  // Доля первого ребра, которую осталось проехать, от 0 до 1.
     Time incoming_remaining = 0;  // Время до центра транзитного узла, мс.
+    std::size_t confirmed_edges = 1; // От текущего узла, без ещё не подтверждённой выдачи.
 };
 
 struct ForecastBase {
@@ -37,6 +38,7 @@ struct ForecastBase {
 struct ForecastLimits {
     Time max_sample_age;  // Максимальная давность подтверждённого состояния, мс.
     Time release_margin;  // Добавка к расчётной длительности, мс.
+    std::size_t max_edges = 4;
 };
 
 // Один экземпляр на версию карты и расчётную скорость.
@@ -56,6 +58,12 @@ public:
 
     std::optional<ReservationTable> build(
         Time now, std::span<const ForecastBase> bases, const ForecastLimits& limits) const;
+
+    // Задержка на выбранном пути. Таблица из build: все резервы начинаются в now.
+    // nullopt — на пути есть ресурс без срока освобождения.
+    std::optional<Time> waiting_time(
+        const ReservationTable& table, Time now, RobotId robot,
+        std::span<const std::uint32_t> edges) const;
 
 private:
     struct Edge {

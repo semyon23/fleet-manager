@@ -11,7 +11,9 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "maps/MapStore.hpp"
@@ -188,6 +190,10 @@ private:
         const traffic::TrafficForecast& forecast, std::int64_t wall_now) const;
     bool detour_ready(const Mission& mission, const Plan& plan,
                       const fms::dispatch::v1::ExtendMissionRequest& request) const;
+    using TrafficPassages = std::map<std::string_view, std::map<std::string_view, std::string_view>>;
+    TrafficPassages traffic_passages(std::span<Mission* const> active) const;
+    static bool waiting_node_allowed(const TrafficPassages& passages, const Mission& mission,
+                                     std::string_view node);
     bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
     void discard_unstaged_detour(const Mission& mission,
                                 const fms::dispatch::v1::ExtendMissionRequest& request);

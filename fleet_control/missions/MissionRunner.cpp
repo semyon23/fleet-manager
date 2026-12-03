@@ -154,7 +154,16 @@ void MissionRunner::stop() {
 
 traffic::AssignmentTraffic MissionRunner::assignment_traffic(const Graph& graph) const {
     const auto occupants = traffic_availability_->traffic_occupants();
-    traffic::AssignmentTraffic snapshot(graph, occupants, traffic_routes_);
+    std::optional<traffic::DetourTiming> timing;
+    if (const auto* planner = maps_.timed_detour(graph.map_id)) {
+        timing.emplace(traffic::DetourTiming{
+            *planner,
+            [this, &graph, planner, now = now_ms()](const traffic::ProtectedRoute& peer) {
+                return detour_observation(graph, peer, planner->forecast, now);
+            },
+            std::chrono::steady_clock::now()});
+    }
+    traffic::AssignmentTraffic snapshot(graph, occupants, traffic_routes_, timing ? &*timing : nullptr);
 
     for (const auto* mission : missions_.active()) {
         if (mission->map_id != graph.map_id || mission->state == "QUEUED" ||
@@ -1436,7 +1445,8 @@ bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, s
 traffic::DetourObservation MissionRunner::detour_observation(
     const Graph& graph, const traffic::ProtectedRoute& base,
     const traffic::TrafficForecast& forecast, std::int64_t wall_now) const {
-    if (base.reached >= base.edges.size()) return {};
+    if (base.map != graph.map_id || base.version != graph.version ||
+        base.reached >= base.edges.size()) return {};
     const auto* robot = traffic_availability_->live_status(base.robot, mission_stream_instance_);
     if (!robot || !robot->localized() || !robot->has_pose() ||
         robot->pose().map_id() != graph.map_id || robot->paused() ||
@@ -1470,9 +1480,14 @@ traffic::DetourObservation MissionRunner::detour_observation(
     // Новый прогноз требует подтверждённого движения по текущему заказу.
     const auto& pose = robot->pose();
     const auto observed_at = traffic::DetourTiming::now - (wall_now - *sample);
-    return {true, forecast.progress_at(
+    auto estimate = forecast.progress_at(
         graph, std::span(base.edges).first(base.reached + 1), base.reached,
-        {observed_at, pose.x(), pose.y(), pose.theta()}, kOnNodeTolerance)};
+        {observed_at, pose.x(), pose.y(), pose.theta()}, kOnNodeTolerance);
+    if (estimate) {
+        // Локально зарезервированный хвост может быть длиннее подтверждённого base.
+        estimate->confirmed_edges = progress.released_nodes() - base.reached - 1;
+    }
+    return {true, estimate};
 }
 
 bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,
@@ -1494,19 +1509,62 @@ bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,
         base.key != mission.id + "/" + std::to_string(journal_attempt(mission.id)) + "/" + request.move_node_id() ||
         base.version != graph->version || base.map != graph->map_id || base.reached != anchor ||
         base.nodes.size() != request.released_nodes() || base.edges.size() + 1 != base.nodes.size() ||
-        tail.nodes_size() != tail.edges_size() ||
-        base.edges.size() != static_cast<std::size_t>(anchor) + tail.edges_size()) return false;
+        tail.nodes_size() != tail.edges_size() || base.edges.size() <= anchor) return false;
+
+    const auto tail_size = static_cast<std::size_t>(tail.edges_size());
+    const auto released = base.edges.size() - anchor;
+    if (released > tail_size) return false;
 
     try {
-        for (int i = 0; i < tail.edges_size(); ++i) {
-            const auto at = static_cast<std::size_t>(anchor) + i;
-            if (graph->nodes.at(base.nodes[at + 1]).id != tail.nodes(i).node_id() ||
-                graph->edges.at(base.edges[at]).id != tail.edges(i).edge_id()) return false;
+        // С командой сверяется именно защищённый префикс полной геометрии.
+        for (std::size_t i = 0; i < released; ++i) {
+            const auto at = anchor + i;
+            if (graph->nodes.at(base.nodes[at + 1]).id != tail.nodes(static_cast<int>(i)).node_id() ||
+                graph->edges.at(base.edges[at]).id != tail.edges(static_cast<int>(i)).edge_id()) return false;
         }
+        if (!reserved_route_clear(*graph, base)) return false;
+        if (released == tail_size) return true;
+
+        // За время записи журнала путь соседа мог измениться.
+        const auto active = missions_.active();
+        return waiting_node_allowed(traffic_passages(active), mission, graph->nodes.at(base.nodes.back()).id);
     } catch (const std::logic_error&) {
         return false;
     }
-    return reserved_route_clear(*graph, base);
+}
+
+MissionRunner::TrafficPassages MissionRunner::traffic_passages(std::span<Mission* const> active) const {
+    TrafficPassages passages;
+    for (const auto* peer : active) {
+        if (peer->state == "QUEUED" || is_next(peer->id)) continue;
+        const auto& plan = plans_.at(peer->id);
+        const auto step = static_cast<std::size_t>(peer->current_step.value_or(0));
+        auto& nodes = passages[peer->map_id];
+        const auto add = [&](std::string_view node) {
+            auto [it, inserted] = nodes.try_emplace(node, peer->robot_id);
+            if (!inserted && it->second != peer->robot_id) it->second = {};
+        };
+        for (auto i = step; i < plan.routes.size(); ++i) {
+            const auto from = i == step ? plan.progress[i].last_node_index() : 0;
+            for (const auto& node : std::span(plan.routes[i]).subspan(from)) add(node);
+        }
+        // До подтверждения учитываем и возможный остаток уже выбранной замены.
+        const auto extension = extensions_.find(peer->id);
+        if (extension != extensions_.end()) {
+            const auto& request = extension->second.request();
+            if (request.has_replace_tail() && request.move_node_id() == std::format("s{}", step))
+                for (const auto& node : request.replace_tail().nodes()) add(node.node_id());
+        }
+    }
+    return passages;
+}
+
+bool MissionRunner::waiting_node_allowed(
+    const TrafficPassages& passages, const Mission& mission, std::string_view node) {
+    const auto map = passages.find(mission.map_id);
+    if (map == passages.end()) return true;
+    const auto use = map->second.find(node);
+    return use == map->second.end() || use->second == mission.robot_id;
 }
 
 bool MissionRunner::reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const {
@@ -2032,26 +2090,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             // По карте и узлу храним робота, которому ещё нужно через него
             // проехать. Пустой владелец означает несколько роботов.
             // Строим индекс один раз за проход, когда впервые ищем место ожидания.
-            using OwnersByNode = std::map<std::string_view, std::string_view>;
-            std::optional<std::map<std::string_view, OwnersByNode>> passages;
-            const auto planned_passages = [&]() -> const auto& {
-                if (passages) return *passages;
-                passages.emplace();
-                for (const auto* peer : active) {
-                    if (peer->state == "QUEUED" || is_next(peer->id)) continue;
-                    const auto& plan = plans_.at(peer->id);
-                    const auto step = static_cast<std::size_t>(peer->current_step.value_or(0));
-                    auto& nodes = (*passages)[peer->map_id];
-                    for (auto i = step; i < plan.routes.size(); ++i) {
-                        const auto from = i == step ? plan.progress[step].last_node_index() : 0;
-                        for (const auto& node : std::span(plan.routes[i]).subspan(from)) {
-                            auto [it, inserted] = nodes.try_emplace(node, peer->robot_id);
-                            if (!inserted && it->second != peer->robot_id) it->second = {};
-                        }
-                    }
-                }
-                return *passages;
-            };
+            std::optional<TrafficPassages> passages;
 
             auto ordered = active;
             const auto now = now_ms();
@@ -2144,11 +2183,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 }
 
                 const auto can_wait = [&](std::uint32_t node) {
-                    const auto& by_map = planned_passages();
-                    const auto map = by_map.find(graph->map_id);
-                    if (map == by_map.end()) return true;
-                    const auto use = map->second.find(graph->nodes[node].id);
-                    return use == map->second.end() || use->second == mission->robot_id;
+                    if (!passages) passages.emplace(traffic_passages(active));
+                    return waiting_node_allowed(*passages, *mission, graph->nodes[node].id);
                 };
                 const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
                 // Пока подтверждается новый заказ, частичный подъезд может увести за развилку.
@@ -2195,7 +2231,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 request.set_released_nodes(static_cast<std::uint32_t>(allowed.released_nodes));
 
                 if (const auto& detour = allowed.detour) {
-                    // Из одного пути получаются и байты команды, и защищённые индексы.
+                    // Команда включает весь путь. Резерв заканчивается у границы выдачи.
                     wanted.nodes.resize(old_size);
                     wanted.edges.resize(old_size - 1);
                     auto* tail = request.mutable_replace_tail();
@@ -2205,8 +2241,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         const auto edge = detour->edges[i];
                         *tail->add_nodes() = route_node(*graph, node, i + 1 == detour->edges.size());
                         *tail->add_edges() = route_edge(graph->edges[edge]);
-                        wanted.nodes.push_back(node);
-                        wanted.edges.push_back(edge);
+                        if (old_size + i < allowed.released_nodes) {
+                            wanted.nodes.push_back(node);
+                            wanted.edges.push_back(edge);
+                        }
                     }
                 } else {
                     wanted.nodes.resize(allowed.released_nodes);

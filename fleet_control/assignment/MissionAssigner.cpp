@@ -135,6 +135,9 @@ void MissionAssigner::assign() {
         double best_free_time = kInf;
         size_t best_free = 0;
         std::optional<routing::Route> best_route;
+        std::optional<routing::Route> wait_route;
+        size_t wait_robot = 0;
+        bool unknown_wait = false;
         traffic::AssignmentTraffic* traffic = nullptr;
 
         if (!free_nodes.empty()) {
@@ -165,12 +168,31 @@ void MissionAssigner::assign() {
                 // Время на пустой карте — нижняя граница. Прекращаем поиск,
                 // когда оставшиеся кандидаты уже не могут улучшить найденный путь.
                 if (lower_bound >= best_free_time) break;
-                auto path = traffic->route(*router, robot, free_nodes[i], targets);
-                if (!path || path->seconds >= best_free_time) continue;
+                if (!mission->requested_robot_id.empty()) {
+                    // При ручном выборе сохраняем обычное построение маршрута.
+                    auto path = traffic->route(*router, robot, free_nodes[i], targets);
+                    if (!path) continue;
+                    best_free = i;
+                    best_free_time = path->seconds;
+                    best_route = std::move(path);
+                    break;
+                }
 
+                auto choice = traffic->assess(*router, robot, free_nodes[i], targets);
+                if (!choice) continue;
+                if (!choice->seconds) {
+                    // Ставим задание даже при неизвестном ожидании, если нет
+                    // кандидата с проездом или подтверждённым прогнозом.
+                    if (!wait_route || choice->route.seconds < wait_route->seconds) {
+                        wait_route = std::move(choice->route);
+                        wait_robot = i;
+                    }
+                    continue;
+                }
+                if (*choice->seconds >= best_free_time) continue;
                 best_free = i;
-                best_free_time = path->seconds;
-                best_route = std::move(path);
+                best_free_time = *choice->seconds;
+                best_route = std::move(choice->route);
             }
         }
 
@@ -200,6 +222,12 @@ void MissionAssigner::assign() {
             }
         }
 
+        if (best_free_time == kInf && wait_route && best_soon_time == kInf) {
+            best_free = wait_robot;
+            best_free_time = wait_route->seconds;
+            best_route = std::move(wait_route);
+            unknown_wait = true;
+        }
         if (best_free_time == kInf && best_soon_time == kInf) {
             continue;   // никто до первого шага не доедет
         }
@@ -219,11 +247,12 @@ void MissionAssigner::assign() {
         } else {
             const size_t chosen = free_candidates[best_free];
             mission->robot_id = free[chosen].robot_id;
-            spdlog::info("[assigner] mission {} → robot {} ({:.1f} s to the first step)", mission->id,
-                         mission->robot_id, best_free_time);
+            const auto reason = unknown_wait ? std::string("traffic wait is unknown")
+                : std::format("{:.1f} s to the first step", best_free_time);
+            spdlog::info("[assigner] mission {} → robot {} ({})", mission->id, mission->robot_id, reason);
             const std::string start_node = free[chosen].last_node_id;   // до erase: потом free[chosen] — другой робот
             free.erase(free.begin() + static_cast<std::ptrdiff_t>(chosen));
-            missions_.changed(*mission, std::format("{:.1f} s to the first step", best_free_time));   // строка 187
+            missions_.changed(*mission, reason);
             std::optional<MissionRunner::InitialRoute> initial;
             if (best_route) {
                 // Следующие назначения этого прохода уже увидят нашу зависимость.

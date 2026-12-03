@@ -122,3 +122,57 @@ TEST_CASE("traffic forecast: conflicting snapshot is rejected", "[traffic-foreca
                            ForecastBase{2, start, {}, std::nullopt}};
     CHECK_FALSE(TrafficForecast(graph, 1.0).build(now, bases, limits));
 }
+
+TEST_CASE("traffic forecast: a future junction opens after the peer leaves it",
+          "[traffic-multi-release]") {
+    Graph graph;
+    graph.nodes.resize(9);
+    graph.edges = {
+        {"01", 0, 1, 1}, {"12", 1, 2, 1},
+        {"41", 4, 1, 2}, {"15", 1, 5, 3}, {"56", 5, 6, 4},
+        {"67", 6, 7, 5}, {"78", 7, 8, 6}
+    };
+    constexpr std::array peer_nodes{4U, 1U, 5U, 6U, 7U, 8U};
+    constexpr std::array peer_edges{2U, 3U, 4U, 5U, 6U};
+    ForecastProgress progress{now, 0.5, 0, 5};
+    Time junction_opens = 6'000;
+    bool second_edge_confirmed = true;
+    SECTION("fresh movement predicts at most four confirmed edges") {}
+    SECTION("the next edge was reserved locally but is unconfirmed") {
+        progress.confirmed_edges = 1;
+        second_edge_confirmed = false;
+    }
+    SECTION("the peer's sample expired") {
+        progress.observed_at = now - limits.max_sample_age - 1;
+        second_edge_confirmed = false;
+    }
+    SECTION("still approaching the centre of its reported node") {
+        progress.incoming_remaining = 700;
+        junction_opens += 700;
+    }
+
+    const TrafficForecast forecast(graph, 1.0);
+    const std::array bases{ForecastBase{2, peer_nodes, peer_edges, progress}};
+    const auto table = forecast.build(now, bases, limits);
+    REQUIRE(table);
+    const auto& resources = table->resources();
+    const auto opens = [&](auto resource) {
+        const auto free = table->safe_intervals(resource, {now, kForever});
+        return free.empty() ? kForever : free.front().begin;
+    };
+    // Въезд D в узел 1 ещё не освобождает его. D должен проехать ребро 1–5.
+    CHECK(opens(resources.node_resource(1)) == (second_edge_confirmed ? junction_opens : kForever));
+    CHECK(opens(resources.lane_resource(3)) == (second_edge_confirmed ? junction_opens : kForever));
+    CHECK(opens(resources.node_resource(6)) == (second_edge_confirmed ? junction_opens + 10'000 : kForever));
+    CHECK(opens(resources.node_resource(7)) == kForever);
+    CHECK(opens(resources.node_resource(8)) == kForever);
+
+    constexpr std::array candidate_edges{0U, 1U};
+    const auto wait = forecast.waiting_time(*table, now, 1, candidate_edges);
+    if (second_edge_confirmed) {
+        REQUIRE(wait);
+        CHECK(*wait == junction_opens - now);
+    } else {
+        CHECK_FALSE(wait);
+    }
+}

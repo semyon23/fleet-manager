@@ -356,24 +356,27 @@ GateResult FixedRouteGate::check_impl(
                 };
                 // Ищем свободный путь до той же физической точки прибытия.
                 const auto goal = wanted.nodes.back();
-                auto detour = detour_router->route(old.nodes.back(), std::span(&goal, 1), free);
+                const auto start = old.nodes.back();
+                const auto wait_here = [&](const DetourWait& wait) {
+                    return GateResult{false, wait.reason, old_size, std::nullopt, wait};
+                };
+                const auto* wait = timing ? timing->waiting : nullptr;
+                const auto peer = wait ? by_robot.find(wait->blocker) : by_robot.end();
+                const bool same_wait = peer != by_robot.end() && wait->route_key == old.key &&
+                    peer->second->key == wait->blocker_key && peer->second->reached == wait->blocker_reached;
+                const auto keep_waiting = [&] {
+                    return same_wait && timing->tick < wait->until && timing->observe(*peer->second).fresh;
+                };
+
+                auto detour = detour_router->route(start, std::span(&goal, 1), free);
                 if (detour && !detour->edges.empty()) {
-                    const auto wait_here = [&](const DetourWait& wait) {
-                        return GateResult{false, wait.reason, old_size, std::nullopt, wait};
-                    };
                     if (timing) {
-                        const auto* wait = timing->waiting;
-                        const auto peer = wait ? by_robot.find(wait->blocker) : by_robot.end();
-                        const bool same_wait = peer != by_robot.end() && wait->route_key == old.key &&
-                            peer->second->key == wait->blocker_key &&
-                            peer->second->reached == wait->blocker_reached;
                         if (same_wait) {
                             // Сохраняем выбор между кадрами. Дедлайн одного
                             // и того же ожидания повторно не запускаем.
-                            const bool expired = timing->tick >= wait->until;
-                            if (!expired && timing->observe(*peer->second).fresh)
-                                return wait_here(*wait);
-                            reason += expired ? " (wait deadline expired)" : " (peer motion unconfirmed)";
+                            if (keep_waiting()) return wait_here(*wait);
+                            reason += timing->tick >= wait->until
+                                ? " (wait deadline expired)" : " (peer motion unconfirmed)";
                         } else if (auto preferred = timed_detour(
                                        graph, occupants, by_robot, ids, robot, *detour, *timing)) {
                             auto& route = preferred->route;
@@ -405,6 +408,21 @@ GateResult FixedRouteGate::check_impl(
                     if (!guard.extend(robot, 1, detour->nodes, detour->edges)) {
                         return {true, std::format("{} (free detour {:.2f}s)", reason, detour->seconds),
                                 old_size + detour->edges.size(), std::move(detour)};
+                    }
+                }
+                if (i == old_size) {
+                    if (keep_waiting()) return wait_here(*wait);
+                    // Обычное продление оставило бы робота на месте. Для нового
+                    // пути защищаем только свободный подъезд к месту ожидания.
+                    if (auto approach = detour_router->approach(start, goal, free, *can_wait)) {
+                        const auto count = approach->released_edges;
+                        auto& route = approach->route;
+                        if (!guard.extend(robot, 1, std::span(route.nodes).first(count + 1),
+                                          std::span(route.edges).first(count))) {
+                            return {true, std::format("{} (alternative approach to {})",
+                                                     reason, graph.nodes[route.nodes[count]].id),
+                                    old_size + count, std::move(route)};
+                        }
                     }
                 }
             }
