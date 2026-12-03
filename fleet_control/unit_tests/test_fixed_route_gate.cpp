@@ -6,6 +6,7 @@
 
 #include "traffic/FixedRouteGate.hpp"
 #include "traffic/AssignmentTraffic.hpp"
+#include "traffic/GrantWindow.hpp"
 namespace {
 
 using namespace traffic;
@@ -53,6 +54,52 @@ std::vector<TrafficOccupant> occupants() {
 }
 
 } // namespace
+
+TEST_CASE("A grant ends at a usable stop and protects the exit of a corridor", "[rolling-base]") {
+    Graph g;
+    g.nodes.resize(7);
+    g.edges = {{"AB", 0, 1, 4}, {"BC", 1, 2, 4}, {"CD", 2, 3, 10},
+               {"DE", 3, 4, 10}, {"CF", 2, 5, 2}, {"DG", 3, 6, 2},
+               {"BA", 1, 0, 4}, {"GE", 6, 4, 6}};
+    const GrantWindow window(g, 1.0);
+    constexpr std::array nodes{0U, 1U, 2U, 3U, 4U};
+    constexpr std::array edges{0U, 1U, 2U, 3U};
+
+    SECTION("budget ends between junctions, so do not claim the far junction D yet") {
+        CHECK(window.limit(nodes, edges, 0, [](auto) { return true; }) == 2);
+    }
+    SECTION("C is needed by a neighbor, so the protected grant reaches the exit at D") {
+        CHECK(window.limit(nodes, edges, 0, [](auto node) { return node != 2; }) == 3);
+    }
+    SECTION("the confirmed safe end remains when no intermediate stop is usable") {
+        CHECK(window.limit(nodes, edges, 0, [](auto) { return false; }) == 4);
+    }
+    SECTION("keep a short grant intact including its destination") {
+        CHECK(window.limit(std::span(nodes).first(3), std::span(edges).first(2), 0,
+                           [](auto) { return true; }) == 2);
+    }
+    SECTION("include the remaining time on the issued base in the next grant budget") {
+        CHECK(window.limit(std::span(nodes).subspan(2), std::span(edges).subspan(2), 5'000,
+                           [](auto) { return true; }) == 1);
+    }
+}
+
+TEST_CASE("Grant renewal includes position on the issued edge", "[rolling-base]") {
+    Graph g;
+    g.edges = {{"AB", 0, 1, 12}, {"BC", 1, 2, 2}};
+    g.nodes.resize(3);
+    const GrantWindow window(g, 1.0);
+    constexpr std::array issued{0U, 1U};
+    const ForecastProgress approaching{0, 0.25, 0, 2};
+    const ForecastProgress before_center{0, 1, 700, 2};
+
+    // На середине выданного пути продление пока не нужно.
+    CHECK(window.remaining_time(issued, ForecastProgress{0, 0.5, 0, 2}) > GrantWindow::renew_before);
+    // Осталось 3 секунды на текущем ребре и 2 на следующем.
+    CHECK(window.remaining_time(issued, approaching) == GrantWindow::renew_before);
+    // При раннем lastNodeId ещё надо доехать до центра входящего узла.
+    CHECK(window.remaining_time(std::span(issued).last(1), before_center) == 2'700);
+}
 
 TEST_CASE(
     "fixed traffic: crossing waits then clears on indexed progress",

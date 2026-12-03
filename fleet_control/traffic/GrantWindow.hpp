@@ -1,0 +1,33 @@
+#pragma once
+
+#include "traffic/TrafficForecast.hpp"
+
+#include <functional>
+
+namespace traffic {
+
+// Одна версия карты. Подбирает размер уже проверенной выдачи.
+// Прогноз помогает выбрать момент продления и не снимает занятость ресурсов.
+class GrantWindow {
+public:
+    static constexpr Time renew_before = 5'000;
+
+    GrantWindow(const Graph& graph, double default_speed);
+
+    Time remaining_time(std::span<const std::uint32_t> edges,
+                        const ForecastProgress& progress) const;
+
+    // nodes начинается в последней выданной точке, далее идёт свободный участок.
+    // Возвращает число новых рёбер, включая проезд до выбранной точки ожидания.
+    std::size_t limit(std::span<const std::uint32_t> nodes,
+                      std::span<const std::uint32_t> edges,
+                      Time already_issued,
+                      const std::function<bool(std::uint32_t)>& can_wait) const;
+
+private:
+    static constexpr Time target = 15'000;
+    std::vector<Time> durations_;
+    std::vector<std::vector<std::uint32_t>> outgoing_;
+};
+
+} // namespace traffic

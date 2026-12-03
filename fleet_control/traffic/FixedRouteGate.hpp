@@ -16,6 +16,7 @@
 #include "traffic/BaseGuard.hpp"
 #include "traffic/SippPlanner.hpp"
 #include "traffic/TrafficForecast.hpp"
+#include "traffic/GrantWindow.hpp"
 #include "routing/Router.hpp"
 
 namespace traffic {
@@ -79,9 +80,10 @@ namespace traffic {
     struct TimedDetourPlanner {
         TrafficForecast forecast;
         SippPlanner sipp;
+        GrantWindow grant_window;
 
         TimedDetourPlanner(const Graph& graph, double speed)
-            : forecast(graph, speed), sipp(graph, speed) {}
+            : forecast(graph, speed), sipp(graph, speed), grant_window(graph, speed) {}
     };
 
     struct DetourObservation {

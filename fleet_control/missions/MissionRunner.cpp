@@ -1719,23 +1719,21 @@ asio::awaitable<void> MissionRunner::extension_loop() {
                 *services_.dispatch, envelope, response);
         } else {
             if (!traffic_ready()) continue;
-            if (!replacing && request.move_node_id() != "s0") {
-                if (!mission->current_step || *mission->current_step < 1 ||
+            if (!replacing) {
+                if (!mission->current_step || *mission->current_step < 0 ||
                     request.move_node_id() != std::format("s{}", *mission->current_step)) continue;
                 const auto step = static_cast<std::size_t>(*mission->current_step);
                 const auto& plan = plans_.at(id);
-                if (step >= plan.progress.size()) continue;
-                if (plan.progress[step].released_nodes() == 1) {
-                    // После ACK проверяем тот же первый участок. Байты журнала и резерв сохраняются.
-                    const auto* graph = maps_.find(mission->map_id);
-                    const auto held = traffic_routes_.find(mission->robot_id);
-                    if (!graph || graph->version != plan.traffic_version ||
-                        held == traffic_routes_.end() ||
-                        held->second.key != id + "/" + std::to_string(journal_attempt(id)) + "/" +
-                                                request.move_node_id() ||
-                        held->second.nodes.size() != request.released_nodes() ||
-                        !reserved_route_clear(*graph, held->second)) continue;
-                }
+                const auto* graph = maps_.find(mission->map_id);
+                const auto held = traffic_routes_.find(mission->robot_id);
+                // Пока БД записывала команду, робот мог проехать часть старого base,
+                // а другой робот мог занять новый участок. Используем свежий резерв.
+                if (step >= plan.progress.size() || !graph || graph->version != plan.traffic_version ||
+                    held == traffic_routes_.end() ||
+                    held->second.key != id + "/" + std::to_string(journal_attempt(id)) + "/" +
+                                            request.move_node_id() ||
+                    held->second.nodes.size() != request.released_nodes() ||
+                    !reserved_route_clear(*graph, held->second)) continue;
             }
             sent = co_await services_.call<&Dispatch::PrepareAsyncExtendMission>(*services_.dispatch, request, response);
         }
@@ -2153,11 +2151,23 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     continue;
                 }
 
-                const auto* graph =
-                    maps_.find(mission->map_id);
+                const auto* graph = maps_.find(mission->map_id);
+                const auto* timed = maps_.timed_detour(mission->map_id);
+                if (!graph || !timed) continue;
 
-                auto wanted =
-                    traffic_routes_.at(mission->robot_id);
+                const auto& current = traffic_routes_.at(mission->robot_id);
+                traffic::Time remaining = 0;
+                if (current.reached < current.edges.size()) {
+                    // Досрочно продлеваем только при свежей позе на подтверждённом
+                    // участке. Стоящий на границе робот проходит обычную проверку.
+                    const auto motion = detour_observation(*graph, current, timed->forecast, now).progress;
+                    if (!motion) continue;
+                    remaining = timed->grant_window.remaining_time(
+                        std::span(current.edges).subspan(current.reached), *motion);
+                    if (remaining > traffic::GrantWindow::renew_before) continue;
+                }
+
+                auto wanted = current;
 
                 const auto old_size = wanted.nodes.size();
 
@@ -2196,16 +2206,14 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 auto* detour_router = at_boundary ? maps_.router(mission->map_id) : nullptr;
                 std::optional<traffic::DetourTiming> timing;
                 if (detour_router) {
-                    if (const auto* timed = maps_.timed_detour(mission->map_id)) {
-                        const auto waiting = detour_waits_.find(mission->id);
-                        timing.emplace(traffic::DetourTiming{
-                            *timed,
-                            [&, timed](const traffic::ProtectedRoute& peer) {
-                                return detour_observation(*graph, peer, timed->forecast, now);
-                            },
-                            std::chrono::steady_clock::now(),
-                            waiting == detour_waits_.end() ? nullptr : &waiting->second});
-                    }
+                    const auto waiting = detour_waits_.find(mission->id);
+                    timing.emplace(traffic::DetourTiming{
+                        *timed,
+                        [&, timed](const traffic::ProtectedRoute& peer) {
+                            return detour_observation(*graph, peer, timed->forecast, now);
+                        },
+                        std::chrono::steady_clock::now(),
+                        waiting == detour_waits_.end() ? nullptr : &waiting->second});
                 }
                 const auto allowed = traffic_gate_.plan_extension(
                     *graph, occupants, held, wanted, can_wait, detour_router,
@@ -2223,14 +2231,27 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     }
                 }
 
-                if (!allowed.granted) continue;
+                if (!allowed.granted || allowed.released_nodes <= old_size) continue;
+
+                // Сохраняем результат выбора пути из 3б и 3в, но оформляем
+                // разрешение только на ближайшую часть найденного свободного пути.
+                const auto& detour = allowed.detour;
+                const auto next_nodes = detour
+                    ? std::span<const std::uint32_t>(detour->nodes)
+                    : std::span<const std::uint32_t>(wanted.nodes).subspan(old_size - 1);
+                const auto next_edges = detour
+                    ? std::span<const std::uint32_t>(detour->edges)
+                    : std::span<const std::uint32_t>(wanted.edges).subspan(old_size - 1);
+                const auto clear = allowed.released_nodes - old_size;
+                const auto released = old_size + timed->grant_window.limit(
+                    next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait);
                 dpv1::ExtendMissionRequest request;
                 request.set_mission_id(mission->id);
                 request.set_move_node_id("s" + std::to_string(step));
                 request.set_revision(progress.revision() + 1);
-                request.set_released_nodes(static_cast<std::uint32_t>(allowed.released_nodes));
+                request.set_released_nodes(static_cast<std::uint32_t>(released));
 
-                if (const auto& detour = allowed.detour) {
+                if (detour) {
                     // Команда включает весь путь. Резерв заканчивается у границы выдачи.
                     wanted.nodes.resize(old_size);
                     wanted.edges.resize(old_size - 1);
@@ -2241,14 +2262,14 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         const auto edge = detour->edges[i];
                         *tail->add_nodes() = route_node(*graph, node, i + 1 == detour->edges.size());
                         *tail->add_edges() = route_edge(graph->edges[edge]);
-                        if (old_size + i < allowed.released_nodes) {
+                        if (old_size + i < released) {
                             wanted.nodes.push_back(node);
                             wanted.edges.push_back(edge);
                         }
                     }
                 } else {
-                    wanted.nodes.resize(allowed.released_nodes);
-                    wanted.edges.resize(allowed.released_nodes - 1);
+                    wanted.nodes.resize(released);
+                    wanted.edges.resize(released - 1);
                 }
 
                 if (queue_extension(request, std::move(wanted))) {
