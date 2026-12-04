@@ -139,6 +139,14 @@ private:
         traffic::GrantBlockWindow grant_block;
         std::string stop_wait_reason;
     };
+    struct GrantCandidate {
+        Mission* mission;
+        Plan* plan;
+        std::size_t step;
+        std::uint32_t step_attempt;
+        traffic::GrantRank rank;
+        std::int64_t assigned_at;
+    };
     // Следующая миссия робота
     struct Next {
         std::string mission_id;
@@ -206,6 +214,12 @@ private:
     TrafficPassages traffic_passages(std::span<Mission* const> active) const;
     static bool waiting_node_allowed(const TrafficPassages& passages, const Mission& mission,
                                      std::string_view node);
+    std::optional<traffic::IntersectionOrder> queue_intersection_first(
+        const Graph& graph, const traffic::TimedDetourPlanner& planner,
+        const GrantCandidate& first, const GrantCandidate& peer,
+        const traffic::IntersectionApproach& proposed, std::span<const std::uint32_t> selected_route,
+        const TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
+        std::span<const traffic::ProtectedRoute> held, std::int64_t now);
     bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
     static std::size_t next_moving_step(const Plan& plan, std::size_t step);
     static bool reaches_step_end(const Plan& plan, std::size_t step, const traffic::ProtectedRoute& base,

@@ -160,6 +160,40 @@ TEST_CASE("Grant renewal includes position on the issued edge", "[rolling-base]"
     CHECK(window.remaining_time(std::span(issued).last(1), before_center) == 2'700);
 }
 
+TEST_CASE("A robot gets to clear the crossing before the other robot arrives", "[intersection-order]") {
+    Graph graph;
+    graph.nodes.resize(5);
+    // A–X–B and C–X–D have just one junction in common: X.
+    graph.edges = {{"AX", 0, 1, 25}, {"XB", 1, 2, 4}, {"CX", 3, 1, 4},
+                   {"XD", 1, 4, 5}, {"XA", 1, 0, 25}, {"XC", 1, 3, 4}};
+    const GrantWindow window(graph, 1.0);
+    constexpr std::array far_nodes{0U, 1U, 2U};
+    constexpr std::array far_edges{0U, 1U};
+    constexpr std::array near_nodes{3U, 1U, 4U};
+    constexpr std::array near_edges{2U, 3U};
+    const IntersectionApproach far{far_nodes, far_edges, 0};
+    const IntersectionApproach near{near_nodes, near_edges, 4'000};
+
+    SECTION("allow time for the approaching robot to reach the waiting point after X") {
+        const auto order = window.intersection_order(far, near, [](auto index) { return index == 2; });
+        REQUIRE(order);
+        CHECK(order->junction_index == 1);
+        CHECK(order->stop_index == 2);
+        CHECK(order->arrival == 25'000);
+        CHECK(order->clearance == 13'000);
+    }
+    SECTION("preserve order if the robot can only stop on the crossing") {
+        CHECK_FALSE(window.intersection_order(far, near, [](auto index) { return index == 1; }));
+    }
+    SECTION("preserve order when there is too little time to clear the junction") {
+        const IntersectionApproach delayed{near_nodes, near_edges, 14'000};
+        CHECK_FALSE(window.intersection_order(far, delayed, [](auto) { return true; }));
+    }
+    SECTION("leave two shared nodes to the ordinary traffic gate") {
+        CHECK_FALSE(window.intersection_order(far, far, [](auto) { return true; }));
+    }
+}
+
 TEST_CASE("A bidirectional corridor is granted through its exit", "[corridor-exit]") {
     Graph g;
     g.map_id = "test";

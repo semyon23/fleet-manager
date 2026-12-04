@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ranges>
 #include <stdexcept>
 
 namespace traffic {
@@ -47,6 +48,43 @@ Time GrantWindow::remaining_time(std::span<const std::uint32_t> edges,
         static_cast<long double>(durations_.at(edges.front())) * progress.remaining_fraction);
     for (const auto edge : edges.subspan(1)) remaining += durations_.at(edge);
     return remaining < static_cast<long double>(kForever) ? static_cast<Time>(remaining) : kForever;
+}
+
+std::optional<IntersectionOrder> GrantWindow::intersection_order(
+    const IntersectionApproach& first, const IntersectionApproach& other,
+    const std::function<bool(std::size_t)>& can_clear) const {
+    const auto valid = [](const IntersectionApproach& route) {
+        return route.nodes.size() == route.edges.size() + 1 &&
+            !route.edges.empty() && route.edges.size() <= intersection_lookahead && route.to_boundary >= 0;
+    };
+    if (!valid(first) || !valid(other)) return std::nullopt;
+
+    const auto shared = std::ranges::find_first_of(first.nodes, other.nodes);
+    if (shared == first.nodes.end() || shared == first.nodes.begin() || outgoing_.at(*shared).size() < 3 ||
+        std::ranges::find_first_of(std::ranges::subrange(shared + 1, first.nodes.end()), other.nodes) !=
+            first.nodes.end()) return std::nullopt;
+    const auto junction = std::ranges::find(other.nodes, *shared);
+    if (junction == other.nodes.begin() || std::find(junction + 1, other.nodes.end(), *junction) != other.nodes.end())
+        return std::nullopt;
+
+    constexpr Time horizon = 45'000;
+    constexpr Time margin = 3'000;
+    constexpr ForecastProgress full_edge{0, 1.0};
+    const auto junction_index = static_cast<std::size_t>(shared - first.nodes.begin());
+    const auto entry = remaining_time(first.edges.first(junction_index), full_edge);
+    if (first.to_boundary > horizon || entry > horizon - first.to_boundary) return std::nullopt;
+    const auto arrival = first.to_boundary + entry;
+    if (arrival < margin || other.to_boundary > arrival - margin) return std::nullopt;
+    const auto budget = arrival - margin - other.to_boundary;
+
+    // Дойти до перекрёстка мало. Робот должен успеть добраться до точки за ним.
+    for (auto index = static_cast<std::size_t>(junction - other.nodes.begin()) + 1;
+         index < other.nodes.size(); ++index) {
+        const auto drive = remaining_time(other.edges.first(index), full_edge);
+        if (drive > budget) break;
+        if (can_clear(index)) return IntersectionOrder{junction_index, index, arrival, other.to_boundary + drive};
+    }
+    return std::nullopt;
 }
 
 std::size_t GrantWindow::limit(std::span<const std::uint32_t> nodes,

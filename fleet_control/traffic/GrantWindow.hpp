@@ -6,11 +6,25 @@
 
 namespace traffic {
 
+struct IntersectionApproach {
+    std::span<const std::uint32_t> nodes; // От конца уже выданного base.
+    std::span<const std::uint32_t> edges;
+    Time to_boundary;                   // Оставшееся время по выданному base.
+};
+
+struct IntersectionOrder {
+    std::size_t junction_index;  // В маршруте, который уступает.
+    std::size_t stop_index;      // В маршруте, который может проехать первым.
+    Time arrival;
+    Time clearance;
+};
+
 // Одна версия карты. Подбирает размер уже проверенной выдачи.
 // Прогноз помогает выбрать момент продления и не снимает занятость ресурсов.
 class GrantWindow {
 public:
     static constexpr Time renew_before = 5'000;
+    static constexpr std::size_t intersection_lookahead = 12;
 
     GrantWindow(const Graph& graph, double default_speed);
 
@@ -20,6 +34,12 @@ public:
 
     Time remaining_time(std::span<const std::uint32_t> edges,
                         const ForecastProgress& progress) const;
+
+    // Уступаем при единственном общем перекрёстке и достаточном запасе времени.
+    // can_clear проверяет реальный допуск подхода вплоть до остановки за ним.
+    std::optional<IntersectionOrder> intersection_order(
+        const IntersectionApproach& first, const IntersectionApproach& other,
+        const std::function<bool(std::size_t)>& can_clear) const;
 
     // nodes начинается в последней выданной точке, далее идёт свободный участок.
     // Возвращает число новых рёбер, включая проезд до выбранной точки ожидания.

@@ -50,6 +50,12 @@ struct GrantDecision {
     std::uint32_t step_attempt;
 };
 
+inline GrantDecision grant_decision(GrantKind kind, GrantTime started, std::uint64_t wait_ms,
+                                    std::uint32_t step_attempt, std::optional<GrantBlockSample> blocked = {}) {
+    return {kind, started, GrantClock::now(), std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count(), wait_ms, blocked, step_attempt};
+}
+
 struct GrantTiming {
     GrantDecision decision;
     GrantTime queued;

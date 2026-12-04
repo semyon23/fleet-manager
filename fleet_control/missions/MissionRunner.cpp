@@ -43,15 +43,6 @@ namespace {
     constexpr auto kExtensionRetry = std::chrono::milliseconds(500);
     constexpr auto kBlockedExtensionReview = std::chrono::seconds(2);
 
-    traffic::GrantDecision grant_decision(traffic::GrantKind kind, traffic::GrantTime started,
-                                          std::uint64_t wait_ms, std::uint32_t step_attempt,
-                                          std::optional<traffic::GrantBlockSample> blocked = {}) {
-        return {kind, started, traffic::GrantClock::now(),
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count(),
-                wait_ms, blocked, step_attempt};
-    }
-
     std::string_view grant_kind(traffic::GrantKind kind) {
         switch (kind) {
             case traffic::GrantKind::Extension: return "extension";
@@ -1952,7 +1943,7 @@ bool MissionRunner::queue_recovery_extension(const Mission& mission) {
     command.set_released_nodes(previous.total_nodes());
     const auto& attempts = planned->second.step_attempts;
     if (!queue_extension(command, std::move(permit.proposed),
-                         grant_decision(traffic::GrantKind::Recovery, started, 0,
+                         traffic::grant_decision(traffic::GrantKind::Recovery, started, 0,
                                         attempts.empty() ? 0 : attempts.front()))) return false;
     extensions_.at(mission.id).require_scope();
     return true;
@@ -2233,14 +2224,6 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             // Строим индекс по запросу и обновляем его после постановки замены хвоста.
             std::optional<TrafficPassages> passages;
 
-            struct GrantCandidate {
-                Mission* mission;
-                Plan* plan;
-                std::size_t step;
-                std::uint32_t step_attempt;
-                traffic::GrantRank rank;
-                std::int64_t assigned_at;
-            };
             std::vector<GrantCandidate> ordered;
             ordered.reserve(active.size());
             const auto tick = traffic::GrantWait::Clock::now();
@@ -2276,6 +2259,24 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 return a.mission->id < b.mission->id;
             });
 
+            // Индексируем ближайший невыданный участок. Для одного решения
+            // рассматриваем только одного претендента на общий перекрёсток.
+            using IntersectionKey = std::pair<std::string_view, std::string_view>;
+            std::multimap<IntersectionKey, const GrantCandidate*> intersections;
+            for (const auto& entry : ordered) {
+                const auto& path = entry.plan->routes[entry.step];
+                const auto released = entry.plan->progress[entry.step].released_nodes();
+                for (std::size_t index = released;
+                     index + 1 < path.size() && index - released < traffic::GrantWindow::intersection_lookahead;
+                     ++index) {
+                    intersections.emplace(IntersectionKey{entry.mission->map_id, path[index]}, &entry);
+                }
+            }
+            const auto update_held = [&](const std::string& robot) {
+                const auto route = std::ranges::lower_bound(held, robot, {}, &traffic::ProtectedRoute::robot);
+                *route = traffic_routes_.at(robot);
+            };
+
             std::size_t grants = 0;
             struct BlockedGrant {
                 const GrantCandidate& candidate;
@@ -2292,6 +2293,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 auto* mission = candidate.mission;
                 auto& plan = *candidate.plan;
                 const auto step = candidate.step;
+                if (extensions_.contains(mission->id)) continue;
                 const auto& progress = plan.progress[step];
 
                 const auto planning_started = traffic::GrantClock::now();
@@ -2406,7 +2408,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     return admitted;
                 };
                 // Ищем границу только внутри участка, уже проверенного по жёстким резервам.
-                const auto grant_edges = timed->grant_window.limit(
+                auto grant_edges = timed->grant_window.limit(
                     next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait, can_stop);
                 if (!grant_edges) {
                     if (first_denied_stop) {
@@ -2415,8 +2417,53 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     }
                     continue;
                 }
+
+                const bool can_check_intersection = current.reached + 1 == old_size &&
+                    candidate.rank.wait_ms < 30'000 && grant_edges <= traffic::GrantWindow::intersection_lookahead;
+                const auto* waiting_robot = can_check_intersection
+                    ? traffic_availability_->live_status(mission->robot_id, mission_stream_instance_) : nullptr;
+                if (can_check_intersection && (at_boundary || (waiting_robot && !waiting_robot->paused() &&
+                    waiting_robot->safety().emergency_stop() == fms1::EMERGENCY_STOP_NONE &&
+                    !waiting_robot->safety().field_violation() &&
+                    stopped_on_node(*waiting_robot, *graph, graph->nodes[current.nodes.back()].id)))) {
+                    const GrantCandidate* peer = nullptr;
+                    bool multiple = false;
+                    for (std::size_t index = 1; index <= grant_edges && !multiple; ++index) {
+                        const auto neighbors = intersections.equal_range(
+                            IntersectionKey{graph->map_id, graph->nodes[next_nodes[index]].id});
+                        for (auto it = neighbors.first; it != neighbors.second; ++it) {
+                            const auto* contender = it->second;
+                            if (contender == &candidate || extensions_.contains(contender->mission->id)) continue;
+                            if (peer && peer != contender) {
+                                multiple = true;
+                                break;
+                            }
+                            peer = contender;
+                        }
+                    }
+                    if (peer && !multiple && peer->rank.score >= candidate.rank.score) {
+                        if (!passages) passages.emplace(traffic_passages(active));
+                        const auto first = queue_intersection_first(*graph, *timed, candidate, *peer,
+                            {next_nodes.first(grant_edges + 1), next_edges.first(grant_edges), remaining},
+                            next_nodes, *passages, occupants, held, now_ms());
+                        if (first) {
+                            // Сначала установлен обычный резерв победителя. Дальнему
+                            // роботу можно выдать только свободный подъезд до перекрёстка.
+                            update_held(peer->mission->robot_id);
+                            detour_waits_.erase(peer->mission->id);
+                            spdlog::info("[traffic] intersection {}: {} before {} (clears {} ms, arrival {} ms)",
+                                graph->nodes[next_nodes[first->junction_index]].id, peer->mission->robot_id,
+                                mission->robot_id, first->clearance, first->arrival);
+                            if (++grants == kMaxGrantsPerTick) break;
+                            grant_edges = first->junction_index - 1;
+                            while (grant_edges && (timed->grant_window.inside_corridor(next_nodes[grant_edges]) ||
+                                !can_wait(next_nodes[grant_edges]) || !can_stop(grant_edges))) --grant_edges;
+                            if (!grant_edges) continue;
+                        }
+                    }
+                }
                 const auto released = old_size + grant_edges;
-                const auto decision = grant_decision(
+                const auto decision = traffic::grant_decision(
                     detour ? traffic::GrantKind::Detour : traffic::GrantKind::Extension,
                     planning_started, candidate.rank.wait_ms, candidate.step_attempt, plan.grant_block.sample());
                 bool queued;
@@ -2437,9 +2484,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     detour_waits_.erase(mission->id);
                     // Снимок отсортирован по robot, как и traffic_routes_.
                     // Следующий кандидат уже увидит новый резерв в своей проверке.
-                    const auto held_route = std::ranges::lower_bound(
-                        held, mission->robot_id, {}, &traffic::ProtectedRoute::robot);
-                    *held_route = traffic_routes_.at(mission->robot_id);
+                    update_held(mission->robot_id);
                     if (detour) passages.reset();
                     spdlog::info("[traffic] mission {}: reserved {} nodes for {} (score {}, wait {} ms)",
                                  mission->id, released, detour ? "detour" : "extension",
@@ -2483,7 +2528,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                                                             occupants, held, pair);
                 if (!move) continue;
                 const auto& selected = blocked[cycle[move->participant]].candidate;
-                const auto decision = grant_decision(
+                const auto decision = traffic::grant_decision(
                     traffic::GrantKind::Deadlock, planning_started, selected.rank.wait_ms,
                     selected.step_attempt, selected.plan->grant_block.sample());
                 if (queue_detour(*selected.mission, *selected.plan, selected.step, *graph,
