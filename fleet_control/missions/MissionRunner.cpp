@@ -2,6 +2,7 @@
 #include "fleet/Availability.hpp"
 #include "alarms/AlarmEngine.hpp"
 #include "traffic/Deadlock.hpp"
+#include "traffic/IntersectionRequests.hpp"
 
 #include <limits>
 
@@ -2259,17 +2260,16 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 return a.mission->id < b.mission->id;
             });
 
-            // Индексируем ближайший невыданный участок. Для одного решения
-            // рассматриваем только одного претендента на общий перекрёсток.
-            using IntersectionKey = std::pair<std::string_view, std::string_view>;
-            std::multimap<IntersectionKey, const GrantCandidate*> intersections;
-            for (const auto& entry : ordered) {
+            // Индексируем ближайшие невыданные узлы каждого кандидата.
+            traffic::IntersectionRequests intersections;
+            for (std::size_t i = 0; i < ordered.size(); ++i) {
+                const auto& entry = ordered[i];
                 const auto& path = entry.plan->routes[entry.step];
                 const auto released = entry.plan->progress[entry.step].released_nodes();
                 for (std::size_t index = released;
                      index + 1 < path.size() && index - released < traffic::GrantWindow::intersection_lookahead;
                      ++index) {
-                    intersections.emplace(IntersectionKey{entry.mission->map_id, path[index]}, &entry);
+                    intersections.add(entry.mission->map_id, path[index], i);
                 }
             }
             const auto update_held = [&](const std::string& robot) {
@@ -2289,7 +2289,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             // Ссылки на идентификаторы сохраняются только до конца этого прохода.
             std::map<std::string_view, const traffic::TrafficOccupant*> inventory;
             for (const auto& occupant : occupants) inventory.emplace(occupant.robot, &occupant);
-            for (const auto& candidate : ordered) {
+            for (std::size_t candidate_index = 0; candidate_index < ordered.size(); ++candidate_index) {
+                const auto& candidate = ordered[candidate_index];
                 auto* mission = candidate.mission;
                 auto& plan = *candidate.plan;
                 const auto step = candidate.step;
@@ -2426,41 +2427,38 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     waiting_robot->safety().emergency_stop() == fms1::EMERGENCY_STOP_NONE &&
                     !waiting_robot->safety().field_violation() &&
                     stopped_on_node(*waiting_robot, *graph, graph->nodes[current.nodes.back()].id)))) {
-                    const GrantCandidate* peer = nullptr;
-                    bool multiple = false;
-                    for (std::size_t index = 1; index <= grant_edges && !multiple; ++index) {
-                        const auto neighbors = intersections.equal_range(
-                            IntersectionKey{graph->map_id, graph->nodes[next_nodes[index]].id});
-                        for (auto it = neighbors.first; it != neighbors.second; ++it) {
-                            const auto* contender = it->second;
-                            if (contender == &candidate || extensions_.contains(contender->mission->id)) continue;
-                            if (peer && peer != contender) {
-                                multiple = true;
-                                break;
-                            }
-                            peer = contender;
-                        }
-                    }
-                    if (peer && !multiple && peer->rank.score >= candidate.rank.score) {
+                    const auto is_waiting = [&](std::size_t index) {
+                        return !extensions_.contains(ordered[index].mission->id);
+                    };
+                    for (std::size_t index = 1; index <= grant_edges; ++index) {
+                        const auto& node = graph->nodes[next_nodes[index]].id;
+                        const auto other = intersections.sole_peer(graph->map_id, node, candidate_index, is_waiting);
+                        if (!other || ordered[*other].rank.score < candidate.rank.score) continue;
+                        const auto& peer = ordered[*other];
+
+                        // Сначала убеждаемся, что уступающий сможет остановиться
+                        // перед перекрёстком или остаться на прежней границе.
+                        auto wait_at = index - 1;
+                        while (wait_at && (timed->grant_window.inside_corridor(next_nodes[wait_at]) ||
+                            !can_wait(next_nodes[wait_at]) || !can_stop(wait_at))) --wait_at;
+                        if (!wait_at && !can_stop(0)) continue;
+
                         if (!passages) passages.emplace(traffic_passages(active));
-                        const auto first = queue_intersection_first(*graph, *timed, candidate, *peer,
+                        const auto first = queue_intersection_first(*graph, *timed, candidate, peer,
                             {next_nodes.first(grant_edges + 1), next_edges.first(grant_edges), remaining},
-                            next_nodes, *passages, occupants, held, now_ms());
-                        if (first) {
-                            // Сначала установлен обычный резерв победителя. Дальнему
-                            // роботу можно выдать только свободный подъезд до перекрёстка.
-                            update_held(peer->mission->robot_id);
-                            detour_waits_.erase(peer->mission->id);
-                            spdlog::info("[traffic] intersection {}: {} before {} (clears {} ms, arrival {} ms)",
-                                graph->nodes[next_nodes[first->junction_index]].id, peer->mission->robot_id,
-                                mission->robot_id, first->clearance, first->arrival);
-                            if (++grants == kMaxGrantsPerTick) break;
-                            grant_edges = first->junction_index - 1;
-                            while (grant_edges && (timed->grant_window.inside_corridor(next_nodes[grant_edges]) ||
-                                !can_wait(next_nodes[grant_edges]) || !can_stop(grant_edges))) --grant_edges;
-                            if (!grant_edges) continue;
-                        }
+                            index, next_nodes, *passages, occupants, held, now_ms());
+                        if (!first) continue;
+
+                        update_held(peer.mission->robot_id);
+                        detour_waits_.erase(peer.mission->id);
+                        spdlog::info("[traffic] intersection {}: {} before {} (clears {} ms, arrival {} ms)",
+                            node, peer.mission->robot_id, mission->robot_id, first->clearance, first->arrival);
+                        ++grants;
+                        grant_edges = wait_at;
+                        break;
                     }
+                    if (grants == kMaxGrantsPerTick) break;
+                    if (!grant_edges) continue;
                 }
                 const auto released = old_size + grant_edges;
                 const auto decision = traffic::grant_decision(

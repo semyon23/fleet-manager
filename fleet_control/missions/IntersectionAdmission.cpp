@@ -7,7 +7,8 @@
 std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_first(
     const Graph& graph, const traffic::TimedDetourPlanner& planner,
     const GrantCandidate& first, const GrantCandidate& peer,
-    const traffic::IntersectionApproach& proposed, std::span<const std::uint32_t> selected_route,
+    const traffic::IntersectionApproach& proposed, std::size_t junction_index,
+    std::span<const std::uint32_t> selected_route,
     const TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
     std::span<const traffic::ProtectedRoute> held, std::int64_t now) {
     const auto started = traffic::GrantClock::now();
@@ -75,7 +76,8 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
         return true;
     };
     const auto order = planner.grant_window.intersection_order(proposed, {nodes, edges, to_boundary}, can_clear);
-    if (!order) return std::nullopt;
+    // Ставим проезд в очередь только для того узла, где сравнили заявки.
+    if (!order || order->junction_index != junction_index) return std::nullopt;
 
     const auto& progress = plan.progress[peer.step];
     fms::dispatch::v1::ExtendMissionRequest request;

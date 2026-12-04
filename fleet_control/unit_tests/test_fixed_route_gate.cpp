@@ -8,6 +8,7 @@
 #include "traffic/AssignmentTraffic.hpp"
 #include "traffic/GrantWait.hpp"
 #include "traffic/GrantWindow.hpp"
+#include "traffic/IntersectionRequests.hpp"
 namespace {
 
 using namespace traffic;
@@ -192,6 +193,29 @@ TEST_CASE("A robot gets to clear the crossing before the other robot arrives", "
     SECTION("leave two shared nodes to the ordinary traffic gate") {
         CHECK_FALSE(window.intersection_order(far, far, [](auto) { return true; }));
     }
+}
+
+TEST_CASE("Crossing requests are counted by map and junction", "[intersection-order]") {
+    constexpr std::size_t amr01 = 0, amr02 = 1, amr04 = 2, other_map = 3;
+    IntersectionRequests requests;
+    requests.add("warehouse", "n019", amr01);
+    requests.add("warehouse", "n006", amr01);
+    requests.add("warehouse", "n019", amr02);
+    requests.add("warehouse", "n006", amr04);
+    requests.add("warehouse", "n006", amr04); // Маршрут может повторить узел.
+    requests.add("other", "n006", other_map);
+    const auto waiting = [](auto) { return true; };
+
+    CHECK(requests.sole_peer("warehouse", "n019", amr01, waiting) == amr02);
+    CHECK(requests.sole_peer("warehouse", "n006", amr01, waiting) == amr04);
+
+    // Три реальных претендента на один узел возвращают штатную очередь.
+    requests.add("warehouse", "n006", amr02);
+    CHECK_FALSE(requests.sole_peer("warehouse", "n006", amr01, waiting));
+
+    // После выдачи в этом же проходе заявка уже учтена жёстким резервом.
+    const auto without_grant = [&](auto candidate) { return candidate != amr02; };
+    CHECK(requests.sole_peer("warehouse", "n006", amr01, without_grant) == amr04);
 }
 
 TEST_CASE("A bidirectional corridor is granted through its exit", "[corridor-exit]") {

@@ -217,7 +217,8 @@ private:
     std::optional<traffic::IntersectionOrder> queue_intersection_first(
         const Graph& graph, const traffic::TimedDetourPlanner& planner,
         const GrantCandidate& first, const GrantCandidate& peer,
-        const traffic::IntersectionApproach& proposed, std::span<const std::uint32_t> selected_route,
+        const traffic::IntersectionApproach& proposed, std::size_t junction_index,
+        std::span<const std::uint32_t> selected_route,
         const TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
         std::span<const traffic::ProtectedRoute> held, std::int64_t now);
     bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
