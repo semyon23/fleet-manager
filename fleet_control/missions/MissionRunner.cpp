@@ -2257,14 +2257,24 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
             // Индексируем ближайшие невыданные узлы каждого кандидата.
             traffic::IntersectionRequests intersections;
+            WaitingGoals waiting_goals;
             for (std::size_t i = 0; i < ordered.size(); ++i) {
                 const auto& entry = ordered[i];
                 const auto& path = entry.plan->routes[entry.step];
-                const auto released = entry.plan->progress[entry.step].released_nodes();
+                const auto& progress = entry.plan->progress[entry.step];
+                const auto released = progress.released_nodes();
                 for (std::size_t index = released;
                      index + 1 < path.size() && index - released < traffic::GrantWindow::intersection_lookahead;
                      ++index) {
                     intersections.add(entry.mission->map_id, path[index], i);
+                }
+                // Для сравнения важны роботы, которые уже ждут выдачу до
+                // близкой цели. Индекс полный до начала выдачи в этом проходе.
+                if (released < path.size() && path.size() - released <= traffic::GrantWindow::intersection_lookahead &&
+                    progress.waiting_for_release() && progress.last_node_index() + 1 == released &&
+                    entry.plan->status_instance == mission_stream_instance_) {
+                    waiting_goals.emplace(std::pair{std::string_view(entry.mission->map_id),
+                                                   std::string_view(path.back())}, &entry);
                 }
             }
             const auto update_held = [&](const std::string& robot) {
@@ -2441,8 +2451,9 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
                         if (!passages) passages.emplace(traffic_passages(active));
                         const auto first = queue_intersection_first(*graph, *timed, candidate, peer,
-                            {next_nodes.first(grant_edges + 1), next_edges.first(grant_edges), remaining},
-                            index, selected_detour, *passages, occupants, held, now_ms());
+                            {{next_nodes.first(grant_edges + 1), next_edges.first(grant_edges), remaining},
+                             index, wait_at, selected_detour},
+                            *passages, waiting_goals, occupants, held, now_ms());
                         if (!first) continue;
 
                         update_held(peer.mission->robot_id);

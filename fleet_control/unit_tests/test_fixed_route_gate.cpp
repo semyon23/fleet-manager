@@ -219,6 +219,42 @@ TEST_CASE("Crossing requests are counted by map and junction", "[intersection-or
     CHECK(requests.sole_peer("warehouse", "n006", amr01, without_grant) == amr04);
 }
 
+TEST_CASE("Crossing order compares the waits of connected robots", "[intersection-order]") {
+    Graph graph;
+    graph.nodes.resize(4);
+    // У A 35 секунд до X и ещё 4 до первого узла за ним.
+    graph.edges = {{"AW", 0, 1, 16}, {"WX", 1, 2, 19}, {"XZ", 2, 3, 4}};
+    const GrantWindow window(graph, 1.0);
+    constexpr std::array nodes{0U, 1U, 2U, 3U};
+    constexpr std::array edges{0U, 1U, 2U};
+    const IntersectionApproach lead{nodes, edges, 0};
+    // D через 9 секунд придёт к границе base, через 21 — освободит X.
+    const IntersectionOrder order{2, 2, 35'000, 21'000};
+
+    SECTION("the nearer robot goes first when only A has to wait") {
+        const auto waits = window.intersection_wait(lead, order, 0, 9'000, {});
+        CHECK(waits.keep_order == 30'000);
+        CHECK(waits.give_way == 21'000);
+    }
+    SECTION("the third robot also has to wait for A to clear W") {
+        constexpr std::array dependents{IntersectionDependency{12'000, 35'000}};
+        const auto waits = window.intersection_wait(lead, order, 0, 9'000, dependents);
+        CHECK(waits.keep_order == 30'000);
+        CHECK(waits.give_way == 42'000);
+    }
+    SECTION("a late arrival pays only the part of the delay that it observes") {
+        constexpr std::array dependents{IntersectionDependency{52'000, 35'000}};
+        const auto waits = window.intersection_wait(lead, order, 0, 9'000, dependents);
+        CHECK(waits.give_way == 25'000);
+    }
+    SECTION("A uses the available approach instead of spending all 21 seconds stopped") {
+        constexpr std::array dependents{IntersectionDependency{12'000, 35'000}};
+        const auto waits = window.intersection_wait(lead, order, 1, 9'000, dependents);
+        CHECK(waits.keep_order == 30'000);
+        CHECK(waits.give_way == 10'000);
+    }
+}
+
 TEST_CASE("A detour removes only the abandoned claim on the crossing exit", "[intersection-order]") {
     using Part = TrafficPassages::Part;
     TrafficPassages passages;

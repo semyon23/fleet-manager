@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "maps/MapStore.hpp"
@@ -148,6 +149,13 @@ private:
         traffic::GrantRank rank;
         std::int64_t assigned_at;
     };
+    using WaitingGoals = std::multimap<std::pair<std::string_view, std::string_view>, const GrantCandidate*>;
+    struct IntersectionProposal {
+        traffic::IntersectionApproach route;
+        std::size_t junction;
+        std::size_t wait_at;
+        std::span<const std::uint32_t> detour;
+    };
     // Следующая миссия робота
     struct Next {
         std::string mission_id;
@@ -215,10 +223,14 @@ private:
     std::optional<traffic::IntersectionOrder> queue_intersection_first(
         const Graph& graph, const traffic::TimedDetourPlanner& planner,
         const GrantCandidate& first, const GrantCandidate& peer,
-        const traffic::IntersectionApproach& proposed, std::size_t junction_index,
-        std::span<const std::uint32_t> selected_detour,
-        const traffic::TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
+        const IntersectionProposal& proposal, const traffic::TrafficPassages& passages,
+        const WaitingGoals& waiting_goals, std::span<const traffic::TrafficOccupant> occupants,
         std::span<const traffic::ProtectedRoute> held, std::int64_t now);
+    std::optional<std::vector<traffic::IntersectionDependency>> intersection_dependencies(
+        const Graph& graph, const traffic::GrantWindow& window,
+        const GrantCandidate& first, const GrantCandidate& peer,
+        const IntersectionProposal& proposal, const WaitingGoals& waiting_goals,
+        std::span<const traffic::TrafficOccupant> occupants, std::span<const traffic::ProtectedRoute> held);
     bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
     static std::size_t next_moving_step(const Plan& plan, std::size_t step);
     static bool reaches_step_end(const Plan& plan, std::size_t step, const traffic::ProtectedRoute& base,

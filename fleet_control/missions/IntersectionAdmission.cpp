@@ -1,15 +1,98 @@
 #include "missions/MissionRunner.hpp"
 
+#include "fleet/Availability.hpp"
+#include "traffic/ParkingExit.hpp"
+
 #include <algorithm>
 #include <format>
 #include <utility>
+#include <spdlog/spdlog.h>
+
+std::optional<std::vector<traffic::IntersectionDependency>> MissionRunner::intersection_dependencies(
+    const Graph& graph, const traffic::GrantWindow& window,
+    const GrantCandidate& first, const GrantCandidate& peer,
+    const IntersectionProposal& proposal, const WaitingGoals& waiting_goals,
+    std::span<const traffic::TrafficOccupant> occupants, std::span<const traffic::ProtectedRoute> held) {
+    const auto& route = proposal.route;
+    // У многолюдного узла сохраняем штатную очередь. Число проверок
+    // выхода ограничено даже при большом числе ожидающих роботов.
+    constexpr std::size_t max_waiters = 4;
+    std::vector<std::pair<std::size_t, const GrantCandidate*>> candidates;
+    for (auto index = proposal.wait_at; index < route.nodes.size(); ++index) {
+        const auto node = route.nodes[index];
+        const auto later = route.nodes.subspan(index + 1);
+        if (std::ranges::find(later, node) != later.end()) continue;
+        const auto [begin, end] = waiting_goals.equal_range({graph.map_id, graph.nodes[node].id});
+        for (auto it = begin; it != end; ++it) {
+            const auto& entry = *it->second;
+            if (entry.mission == first.mission || entry.mission == peer.mission ||
+                extensions_.contains(entry.mission->id)) continue;
+            const auto& progress = entry.plan->progress[entry.step];
+            const auto* robot = traffic_availability_->live_status(entry.mission->robot_id, mission_stream_instance_);
+            if (!robot || robot->paused() || robot->safety().emergency_stop() != fms::v1::EMERGENCY_STOP_NONE ||
+                robot->safety().field_violation() || !stopped_on_node(*robot, graph, progress.last_node_id()) ||
+                !recovery_assessment::matches_move(*robot, entry.mission->id, entry.step, progress)) continue;
+            if (candidates.size() == max_waiters) return std::nullopt;
+            candidates.emplace_back(index, &entry);
+        }
+    }
+
+    std::vector<traffic::IntersectionDependency> dependents;
+    if (candidates.empty()) return dependents;
+    auto* router = maps_.router(graph.map_id);
+    const auto goal = graph.find_node(first.plan->routes[first.step].back());
+    if (!router || !goal) return std::nullopt;
+    const traffic::ParkingContinuation departure{route.nodes[proposal.wait_at], *goal};
+    std::vector<std::uint32_t> parked;
+    for (const auto& occupant : occupants) {
+        if (occupant.map != graph.map_id || !occupant.stationary || occupant.has_mission) continue;
+        if (const auto node = graph.find_node(occupant.node)) parked.push_back(*node);
+    }
+    for (const auto& base : held) {
+        if (base.map == graph.map_id && base.version == graph.version && base.terminal_parking && !base.nodes.empty())
+            parked.push_back(base.nodes.back());
+    }
+
+    for (const auto& [index, entry] : candidates) {
+        const auto stop = route.nodes[index];
+        // Совпадения узлов мало. Проверяем, закрывает ли остановка третьего
+        // робота последний путь из выбранной точки ожидания A.
+        if (!traffic::parking_blocks_exit(*router, stop, parked, std::span(&departure, 1))) continue;
+
+        auto wanted = traffic_routes_.at(entry->mission->robot_id);
+        const auto& progress = entry->plan->progress[entry->step];
+        if (wanted.reached + 1 != wanted.nodes.size() || wanted.nodes.size() != progress.released_nodes())
+            continue;
+        const auto issued = wanted.edges.size();
+        for (const auto& id : std::span(entry->plan->edges[entry->step]).subspan(issued)) {
+            const auto edge = graph.edge_index.find(id);
+            if (edge == graph.edge_index.end()) return std::nullopt;
+            wanted.edges.push_back(edge->second);
+            wanted.nodes.push_back(graph.edges[edge->second].to);
+        }
+        // Оцениваем задержку робота, которому доступен этот путь по фактическим резервам.
+        if (!traffic_gate_.check(graph, occupants, held, wanted).granted) continue;
+
+        auto last_shared = index;
+        const auto upcoming = std::span(wanted.nodes).subspan(issued + 1);
+        for (auto at = index + 1; at < route.nodes.size(); ++at) {
+            if (std::ranges::find(upcoming, route.nodes[at]) != upcoming.end()) last_shared = at;
+        }
+        // При выдаче, заканчивающейся на общем узле, время его освобождения неизвестно.
+        if (last_shared == route.edges.size()) return std::nullopt;
+        const auto arrival = window.remaining_time(std::span(wanted.edges).subspan(issued), {0, 1.0});
+        const auto drive = window.remaining_time(route.edges.first(last_shared + 1), {0, 1.0});
+        if (drive >= traffic::kForever - route.to_boundary) return std::nullopt;
+        dependents.push_back({arrival, route.to_boundary + drive});
+    }
+    return dependents;
+}
 
 std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_first(
     const Graph& graph, const traffic::TimedDetourPlanner& planner,
     const GrantCandidate& first, const GrantCandidate& peer,
-    const traffic::IntersectionApproach& proposed, std::size_t junction_index,
-    std::span<const std::uint32_t> selected_detour,
-    const traffic::TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
+    const IntersectionProposal& proposal, const traffic::TrafficPassages& passages,
+    const WaitingGoals& waiting_goals, std::span<const traffic::TrafficOccupant> occupants,
     std::span<const traffic::ProtectedRoute> held, std::int64_t now) {
     const auto started = traffic::GrantClock::now();
     const auto& mission = *peer.mission;
@@ -48,8 +131,8 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
         // Учитываем выбранный объезд до постановки команд. Исключаем старый
         // хвост уступающего только в точке, которую объезд обходит.
         std::string_view replaced_tail_of;
-        if (!selected_detour.empty()) {
-            if (std::ranges::find(selected_detour, node) != selected_detour.end()) return false;
+        if (!proposal.detour.empty()) {
+            if (std::ranges::find(proposal.detour, node) != proposal.detour.end()) return false;
             replaced_tail_of = first.mission->robot_id;
         }
         return passages.can_wait(graph.map_id, graph.nodes[node].id, mission.robot_id, replaced_tail_of);
@@ -71,9 +154,25 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
         granted = std::move(wanted);
         return true;
     };
-    const auto order = planner.grant_window.intersection_order(proposed, {nodes, edges, to_boundary}, can_clear);
+    const auto& window = planner.grant_window;
+    const auto order = window.intersection_order(proposal.route, {nodes, edges, to_boundary}, can_clear);
     // Ставим проезд в очередь только для того узла, где сравнили заявки.
-    if (!order || order->junction_index != junction_index) return std::nullopt;
+    if (!order || order->junction_index != proposal.junction) return std::nullopt;
+
+    if (first.rank.score == peer.rank.score) {
+        const auto dependents = intersection_dependencies(
+            graph, window, first, peer, proposal, waiting_goals, occupants, held);
+        if (!dependents) return std::nullopt;
+        const auto waits = window.intersection_wait(proposal.route, *order, proposal.wait_at, to_boundary, *dependents);
+        if (waits.keep_order <= waits.give_way) {
+            if (!dependents->empty()) {
+                spdlog::info("[traffic] crossing wait {}: {} before {} ({} ms first, {} ms giving way, {} dependent)",
+                    graph.nodes[proposal.route.nodes[proposal.junction]].id,
+                    first.mission->robot_id, mission.robot_id, waits.keep_order, waits.give_way, dependents->size());
+            }
+            return std::nullopt;
+        }
+    }
 
     const auto& progress = plan.progress[peer.step];
     fms::dispatch::v1::ExtendMissionRequest request;

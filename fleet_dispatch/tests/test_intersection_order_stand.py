@@ -54,6 +54,16 @@ def detour_layout():
     return map_layout(points, roads, 1240, 740)
 
 
+def connected_layout():
+    # A едет через W и X. Третий робот подходит к W по отдельной ветке.
+    points = {"I": (17, 36), "A": (22, 36), "W": (22, 22), "X": (22, 8),
+              "Z": (22, 3), "S": (1, 8), "C": (18, 8), "H": (18, 12),
+              "Y": (27, 8), "Q": (29, 22), "K": (29, 27), "E": (55, 22),
+              "V": (16, 22)}
+    roads = ("IA", "AW", "WX", "XZ", "SC", "CX", "CH", "XY", "WQ", "QK", "EQ", "WV")
+    return map_layout(points, roads, 1140, 760)
+
+
 def crossing_grant(events, mission, node="X", *, step="s0"):
     return next((index + 1 for index, (kind, msg) in enumerate(events)
                  if kind == "order" and msg["orderId"] == f"{mission}-{step}" and node in released(msg)), None)
@@ -204,3 +214,70 @@ def test_intersection_exit_after_detour(third_needs_exit, tmp_path):
         clear = next(i + 1 for i, (kind, msg) in enumerate(events)
                      if kind == "state" and msg["orderId"] == f"{NEAR}-s0" and msg["lastNodeId"] == "Y")
         assert first < clear < far_grant
+
+
+@pytest.mark.parametrize("dependent", [False, True], ids=["independent-approach", "waiting-for-exit"])
+def test_intersection_compares_connected_waits(dependent, tmp_path):
+    with ExitStack() as stack:
+        stand = SippStand(stack, tmp_path)
+        stand.prepare(lead_start="I", peer_start="S", layout=connected_layout())
+        add_free_robot(stand)
+        stand.wire.sub.clear()
+        rc, _ = stand.wire.client.subscribe("amr/v3/ktc/amr103/#", qos=1)
+        assert rc == 0 and stand.wire.sub.wait(5)
+        if dependent:
+            stand.place("E", "Q")
+        else:
+            stand.trip(THIRD, "E", "V")
+            approach = wait(lambda: crossing_grant(stand.events(), THIRD, "Q"), "E got its approach to Q")
+            assert released(stand.events()[approach - 1][1]) == ["E", "Q"]
+
+        stand.trip(NEAR, "D", "Y")
+        stand.state("D", NEAR, lambda state: state["orderUpdateId"] == 1 and state["driving"]
+                    and state["lastNodeId"] == "S" and 4.0 < state["mobileRobotPosition"]["x"] < 6.5,
+                    "D is on its way to C")
+        code, result = stand.http("POST", "/api/fms/missions",
+                                  dict(id=FAR, name=FAR, requestedRobotId="A", mapId="map_1",
+                                       steps=[{"nodeId": "A"}, {"nodeId": "Z"}]))
+        assert code == 201, result
+        if dependent:
+            # У A уже защищено прибытие к началу второго шага. Стоянка E на W
+            # закрыла бы его единственный выезд. E запрашивает W до выбора у X.
+            wait(lambda: crossing_grant(stand.events(), FAR, "A"), "A got its first step")
+            stand.trip(THIRD, "E", "W")
+
+        def first_through_x():
+            events = stand.events()
+            return min(((i, mid) for mid, step in ((FAR, "s1"), (NEAR, "s0"))
+                        if (i := crossing_grant(events, mid, step=step)) is not None), default=None)
+
+        first, winner = wait(first_through_x, "first released X on the connected layout", 30)
+        events = stand.events()
+        assert crossing_grant(events[:first], THIRD, "W") is None
+        if dependent:
+            assert any(kind == "state" and msg["orderId"] == f"{THIRD}-s0"
+                       and msg["lastNodeId"] == "Q" and msg.get("newBaseRequest")
+                       for kind, msg in events[:first])
+            assert winner == FAR
+        else:
+            assert winner == NEAR
+
+        wait(lambda: all(stand.sealed(mid) for mid in (FAR, NEAR, THIRD)), "all three missions completed", 115)
+        stand.broker_barrier()
+        events = stand.events()
+        winner_step = "s1" if dependent else "s0"
+        winner_exit = "Z" if dependent else "Y"
+        clear = next(i + 1 for i, (kind, msg) in enumerate(events)
+                     if kind == "state" and msg["orderId"] == f"{winner}-{winner_step}"
+                     and msg["lastNodeId"] == winner_exit)
+        loser_grant = crossing_grant(events, NEAR) if dependent else crossing_grant(events, FAR, step="s1")
+        assert loser_grant is not None and first < clear < loser_grant
+        if dependent:
+            # W освобождается, когда A дошёл до следующего узла X.
+            past_w = next(i + 1 for i, (kind, msg) in enumerate(events)
+                          if kind == "state" and msg["orderId"] == f"{FAR}-s1" and msg["lastNodeId"] == "X")
+            third_grant = crossing_grant(events, THIRD, "W")
+            assert third_grant is not None and past_w < third_grant
+            assert "[traffic] crossing wait X: A before D" in (tmp_path / "control.log").read_text()
+        else:
+            assert "[traffic] intersection X: D before A" in (tmp_path / "control.log").read_text()

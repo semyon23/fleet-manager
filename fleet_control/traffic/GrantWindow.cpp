@@ -87,6 +87,40 @@ std::optional<IntersectionOrder> GrantWindow::intersection_order(
     return std::nullopt;
 }
 
+IntersectionWait GrantWindow::intersection_wait(
+    const IntersectionApproach& first, const IntersectionOrder& order,
+    std::size_t wait_at, Time other_to_boundary,
+    std::span<const IntersectionDependency> dependents) const {
+    if (wait_at >= order.junction_index || order.junction_index > first.edges.size())
+        throw std::invalid_argument("invalid intersection wait position");
+
+    const auto add = [](Time a, Time b) {
+        return b >= kForever - a ? kForever : a + b;
+    };
+    const auto wait = [](Time release, Time arrival) {
+        return std::max<Time>(0, release - arrival);
+    };
+    const auto arrival_at = [&](std::size_t index) {
+        return add(first.to_boundary, remaining_time(first.edges.first(index), {0, 1.0}));
+    };
+
+    // Обычно перекрёсток освобождается на следующем узле. Если его нет
+    // в выдаче, прибытие к перекрёстку даёт нижнюю оценку ожидания.
+    const auto after_crossing = std::min(order.junction_index + 1, first.edges.size());
+    const auto keep_order = wait(arrival_at(after_crossing), other_to_boundary);
+    const auto delay = wait(order.clearance, arrival_at(wait_at));
+    auto give_way = delay;
+
+    // Учитываем только добавленное ожидание. Если робот подъедет уже
+    // после освобождения, он проедет одинаково в обоих вариантах.
+    for (const auto& dependent : dependents) {
+        const auto before = wait(dependent.release, dependent.arrival);
+        const auto after = wait(add(dependent.release, delay), dependent.arrival);
+        give_way = add(give_way, after - before);
+    }
+    return {keep_order, give_way};
+}
+
 std::size_t GrantWindow::limit(std::span<const std::uint32_t> nodes,
                               std::span<const std::uint32_t> edges,
                               Time already_issued,

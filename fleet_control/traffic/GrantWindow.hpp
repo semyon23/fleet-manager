@@ -19,6 +19,16 @@ struct IntersectionOrder {
     Time clearance;
 };
 
+struct IntersectionDependency {
+    Time arrival; // Когда ожидающий робот достиг бы своей точки при свободном пути.
+    Time release; // Когда первый робот освобождает эту точку в штатном порядке.
+};
+
+struct IntersectionWait {
+    Time keep_order;
+    Time give_way;
+};
+
 // Одна версия карты. Подбирает размер уже проверенной выдачи.
 // Прогноз помогает выбрать момент продления и не снимает занятость ресурсов.
 class GrantWindow {
@@ -40,6 +50,12 @@ public:
     std::optional<IntersectionOrder> intersection_order(
         const IntersectionApproach& first, const IntersectionApproach& other,
         const std::function<bool(std::size_t)>& can_clear) const;
+
+    // Сумма ожиданий, которые меняются при выборе порядка. Узлы wait_at
+    // и junction_index относятся к одному и тому же предлагаемому маршруту.
+    IntersectionWait intersection_wait(const IntersectionApproach& first, const IntersectionOrder& order,
+                                       std::size_t wait_at, Time other_to_boundary,
+                                       std::span<const IntersectionDependency> dependents) const;
 
     // nodes начинается в последней выданной точке, далее идёт свободный участок.
     // Возвращает число новых рёбер, включая проезд до выбранной точки ожидания.
