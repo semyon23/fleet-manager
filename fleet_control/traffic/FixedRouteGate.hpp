@@ -133,7 +133,8 @@ namespace traffic {
         // Подъезд заканчивается на свободном узле, где допустимо ждать.
         // Router передаётся после подтверждения остановки на границе base.
         // Пока робот подтверждает новый шаг, разрешается только целиком свободный путь.
-        // С окном выдачи подход и объезд используют точки ожидания вне двусторонних коридоров.
+        // Подъезд может закончиться внутри коридора перед занятым узлом,
+        // если timing подтверждает выезд владельца через другую ветку.
         GateResult plan_extension(
             const Graph& graph,
             std::span<const TrafficOccupant> occupants,
@@ -155,7 +156,8 @@ namespace traffic {
             const CanWait* can_wait,
             routing::Router* detour_router = nullptr,
             const DetourTiming* timing = nullptr,
-            bool wait_for_step_confirmation = false) const;
+            bool wait_for_step_confirmation = false,
+            const GrantWindow* grant_window = nullptr) const;
     };
 
 } // namespace traffic

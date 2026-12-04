@@ -78,6 +78,7 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
     // В конце любой выдачи робот может остаться ждать. Проверяем этот узел
     // так же, как конечную парковку, для уже разрешённых продолжений соседей.
     parked.insert(parked.end(), reserved_parking.begin(), reserved_parking.end());
+    const auto* planner = maps_.timed_detour(mission.map_id);
     std::vector<traffic::ParkingContinuation> continuations;
     std::vector<const Mission*> owners;
     for (const auto* peer : missions_.active()) {
@@ -95,13 +96,17 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
 
         const auto pending = extensions_.find(peer->id);
         const auto* command = pending == extensions_.end() ? nullptr : &pending->second.request();
-        const auto target_step = reaches_step_end(other_plan, other_step, other_base, command)
-            ? next_moving_step(other_plan, other_step) : other_step;
-        // При защищённом прибытии к границе проверяем следующий шаг заранее.
-        if (target_step == 0 || target_step >= other_plan.routes.size() ||
+        const bool finishes_other_step = reaches_step_end(other_plan, other_step, other_base, command);
+        const auto target_step = finishes_other_step ? next_moving_step(other_plan, other_step) : other_step;
+        // Уже выданный подъезд к остановке внутри коридора нуждается в выезде
+        // и на первом шаге, в том числе если оба робота хотят на одну точку.
+        const bool waits_in_corridor = planner && !finishes_other_step && other_base.nodes.size() > 1 &&
+            planner->grant_window.inside_corridor(other_base.nodes.back());
+        if ((target_step == 0 && !waits_in_corridor) || target_step >= other_plan.routes.size() ||
             other_plan.routes[target_step].empty()) continue;
         const auto goal = graph->find_node(other_plan.routes[target_step].back());
-        if (!goal || (parking && *goal == position) || *goal == other_base.nodes.back()) continue;
+        if (!goal || (parking && *goal == position && !waits_in_corridor) || *goal == other_base.nodes.back())
+            continue;
         continuations.push_back({other_base.nodes.back(), *goal});
         owners.push_back(peer);
     }

@@ -2357,20 +2357,18 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     mission->steps.at(step).actions.empty() &&
                     step < plan.step_attempts.size() && plan.step_attempts[step] == 1;
                 auto* detour_router = at_boundary ? maps_.router(mission->map_id) : nullptr;
-                std::optional<traffic::DetourTiming> timing;
-                if (detour_router) {
-                    const auto waiting = detour_waits_.find(mission->id);
-                    timing.emplace(traffic::DetourTiming{
-                        *timed,
-                        [&, timed](const traffic::ProtectedRoute& peer) {
-                            return detour_observation(*graph, peer, timed->forecast, now);
-                        },
-                        std::chrono::steady_clock::now(),
-                        waiting == detour_waits_.end() ? nullptr : &waiting->second});
-                }
+                const auto waiting = detour_waits_.find(mission->id);
+                // Для продления на ходу также можем подтвердить выезд соседа по его base.
+                const traffic::DetourTiming timing{
+                    *timed,
+                    [&, timed](const traffic::ProtectedRoute& peer) {
+                        return detour_observation(*graph, peer, timed->forecast, now);
+                    },
+                    std::chrono::steady_clock::now(),
+                    waiting == detour_waits_.end() ? nullptr : &waiting->second};
                 const auto allowed = traffic_gate_.plan_extension(
                     *graph, occupants, held, wanted, can_wait, detour_router,
-                    timing ? &*timing : nullptr, wait_for_step_confirmation, &timed->grant_window);
+                    &timing, wait_for_step_confirmation, &timed->grant_window);
 
                 if (allowed.wait) detour_waits_.insert_or_assign(mission->id, *allowed.wait);
 

@@ -66,6 +66,30 @@ std::optional<TimedChoice> timed_detour(
     return TimedChoice{std::move(route), std::chrono::milliseconds(horizon - driving)};
 }
 
+bool can_wait_before_crossing(std::span<const std::uint32_t> path, std::size_t blocked,
+                             const ProtectedRoute& owner, const FixedRouteGate::CanWait& can_wait,
+                             const GrantWindow& window, const DetourTiming& timing) {
+    const auto stop = path[blocked - 1];
+    const auto crossing = path[blocked];
+    if (!window.inside_corridor(stop) || window.inside_corridor(crossing)) return false;
+
+    const auto remaining = std::span(owner.nodes).subspan(owner.reached);
+    const auto at = std::ranges::find(remaining, crossing);
+    // У владельца должен быть выдан выезд с перекрёстка в другую ветку.
+    if (at == remaining.end() || at + 1 == remaining.end() || *(at + 1) == stop) return false;
+    const auto exit_edge = static_cast<std::size_t>(at - remaining.begin());
+    const auto observation = timing.observe(owner);
+    if (!observation.fresh || !observation.progress || observation.progress->confirmed_edges <= exit_edge)
+        return false;
+
+    // В свободной части однополосного подхода учитываем заявки соседей
+    // на все узлы до входа, включая ещё не разрешённые маршруты.
+    for (auto i = blocked; i > 0 && window.inside_corridor(path[i - 1]); --i) {
+        if (!can_wait(path[i - 1])) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 GateResult FixedRouteGate::check(
@@ -97,14 +121,9 @@ GateResult FixedRouteGate::plan_extension(
     const DetourTiming* timing,
     bool wait_for_step_confirmation,
     const GrantWindow* grant_window) const {
-    // Если свободный префикс заканчивается внутри цепочки, выбираем точку
-    // перед ней. Один и тот же предикат применяется к исходному пути и объезду.
-    const CanWait outside_corridor = [&](auto node) {
-        return (!grant_window || !grant_window->inside_corridor(node)) && can_wait(node);
-    };
     return check_impl(graph, occupants, routes, wanted,
                       RecoveryBounds{graph.map_id, graph.version, true, {}},
-                      &outside_corridor, detour_router, timing, wait_for_step_confirmation);
+                      &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window);
 }
 
 GateResult FixedRouteGate::check_impl(
@@ -116,7 +135,8 @@ GateResult FixedRouteGate::check_impl(
     const CanWait* can_wait,
     routing::Router* detour_router,
     const DetourTiming* timing,
-    bool wait_for_step_confirmation) const {
+    bool wait_for_step_confirmation,
+    const GrantWindow* grant_window) const {
 
     if (!recovery.complete || recovery.map != graph.map_id ||
         recovery.version != graph.version) {
@@ -327,6 +347,9 @@ GateResult FixedRouteGate::check_impl(
     if (can_wait) {
         const auto& resources = guard.resources();
         const auto old_size = old.nodes.size();
+        const auto outside_corridor = [&](std::uint32_t node) {
+            return (!grant_window || !grant_window->inside_corridor(node)) && (*can_wait)(node);
+        };
         // Сначала ищем первый занятый ресурс по ходу движения. Если путь
         // открыт до цели, промежуточная точка ожидания не требуется.
         for (auto i = old_size; i < wanted.nodes.size(); ++i) {
@@ -351,9 +374,18 @@ GateResult FixedRouteGate::check_impl(
                 return {false, reason + " (waiting for new step confirmation)", old_size};
             }
 
-            // Сначала найдём безопасный подъезд. До выдачи проверим,
-            // стоит ли проезжать поворот на свободный объезд.
-            while (i > old_size && !(*can_wait)(wanted.nodes[i - 1])) --i;
+            const auto held_by_blocker = by_robot.find(blocker->first);
+            const bool corridor_stop = i > old_size && !lane_blocked && grant_window && timing &&
+                held_by_blocker != by_robot.end() &&
+                can_wait_before_crossing(wanted.nodes, i, *held_by_blocker->second, *can_wait,
+                                         *grant_window, *timing);
+            if (corridor_stop) {
+                reason += std::format(" (corridor approach to {})", graph.nodes[wanted.nodes[i - 1]].id);
+            } else {
+                while (i > old_size && !outside_corridor(wanted.nodes[i - 1])) --i;
+            }
+
+            // Сравниваем найденный подъезд с доступным объездом.
             if (detour_router && old.reached + 1 == old_size) {
                 const auto free = [&](std::uint32_t edge, std::uint32_t to) {
                     const auto lane = guard.owner(resources.lane_resource(edge));
@@ -420,7 +452,7 @@ GateResult FixedRouteGate::check_impl(
                     if (keep_waiting()) return wait_here(*wait);
                     // Обычное продление оставило бы робота на месте. Для нового
                     // пути защищаем только свободный подъезд к месту ожидания.
-                    if (auto approach = detour_router->approach(start, goal, free, *can_wait)) {
+                    if (auto approach = detour_router->approach(start, goal, free, outside_corridor)) {
                         const auto count = approach->released_edges;
                         auto& route = approach->route;
                         if (!guard.extend(robot, 1, std::span(route.nodes).first(count + 1),

@@ -436,6 +436,94 @@ TEST_CASE("A bidirectional corridor is granted through its exit", "[corridor-exi
     }
 }
 
+TEST_CASE("A free corridor approach uses the crossing owner's confirmed exit", "[corridor-approach]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"S"}, {"A"}, {"B"}, {"C"}, {"X"}, {"G"}, {"P"}, {"Y"}, {"H"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i)
+        g.node_index.emplace(g.nodes[i].id, i);
+    // S–A–B–C–X–G. Между A и X нет боковых выездов.
+    // Второй робот может освободить X через Y или ехать обратно через C.
+    g.edges = {{"SA", 0, 1, 2}, {"AB", 1, 2, 4}, {"BC", 2, 3, 12}, {"CX", 3, 4, 4},
+               {"XG", 4, 5, 4}, {"PX", 6, 4, 7}, {"XY", 4, 7, 3}, {"AH", 1, 8, 2},
+               {"AS", 1, 0, 2}, {"BA", 2, 1, 4}, {"CB", 3, 2, 12}, {"XC", 4, 3, 4},
+               {"GX", 5, 4, 4}, {"XP", 4, 6, 7}, {"YX", 7, 4, 3}, {"HA", 8, 1, 2}};
+    const std::array robots{TrafficOccupant{"lead", "test", "S", true, true},
+                            TrafficOccupant{"owner", "test", "P", false, true}};
+    auto wanted = route("lead", 0);
+    wanted.nodes = {0, 1, 2, 3, 4, 5};
+    wanted.edges = {0, 1, 2, 3, 4};
+    const auto held_side = ProtectedRoute{"owner", "owner/s0", "test", 1, {6, 4, 7}, {5, 6}, 0};
+    std::array held{route("lead", 0), held_side};
+    const TimedDetourPlanner planner(g, 1.0);
+    const FixedRouteGate gate;
+    std::optional<ForecastProgress> motion = ForecastProgress{DetourTiming::now, 0.5, 0, 2};
+    bool fresh = true;
+    std::optional<std::uint32_t> required_by_peer;
+    const auto can_wait = [&](std::uint32_t node) { return required_by_peer != node; };
+    const DetourTiming timing{planner, [&](const ProtectedRoute&) { return DetourObservation{fresh, motion}; }, {}};
+    const auto plan = [&] {
+        return gate.plan_extension(g, robots, held, wanted, can_wait, nullptr, &timing, false,
+                                   &planner.grant_window);
+    };
+
+    SECTION("admit the free approach and keep the crossing protected until the owner clears it") {
+        const auto first = plan();
+        REQUIRE(first.granted);
+        CHECK(first.released_nodes == 4); // До C, X остаётся под резервом второго робота.
+        CHECK_FALSE(gate.check(g, robots, held, wanted).granted);
+
+        // Если окно сперва выдало A, на ходу можно продлить от A до C.
+        held[0].nodes = {0, 1};
+        held[0].edges = {0};
+        const auto rolling = plan();
+        REQUIRE(rolling.granted);
+        REQUIRE(rolling.released_nodes == 4);
+        CHECK(planner.grant_window.limit(std::span(wanted.nodes).subspan(1, 3),
+                                         std::span(wanted.edges).subspan(1, 2), 1'000, can_wait) == 2);
+
+        held[0].nodes = {0, 1, 2, 3};
+        held[0].edges = {0, 1, 2};
+        held[0].reached = wanted.reached = 3;
+        CHECK_FALSE(plan().granted);
+        held[1].reached = 2;  // Телеметрия подтверждает Y за перекрёстком.
+        CHECK(plan().released_nodes == wanted.nodes.size());
+    }
+
+    SECTION("keep the entrance if the only confirmed edge reaches the crossing") {
+        motion->confirmed_edges = 1;
+        CHECK(plan().released_nodes == 2);
+    }
+
+    SECTION("keep the entrance if there is no fresh evidence for the exit") {
+        fresh = false;
+        CHECK(plan().released_nodes == 2);
+    }
+
+    SECTION("keep the entrance while another request needs the corridor") {
+        required_by_peer = 2; // Заявка проходит через B, даже если C пока свободен.
+        CHECK(plan().released_nodes == 2);
+    }
+
+    SECTION("keep the entrance while the holder is parked on the crossing") {
+        held[1].nodes = {6, 4};
+        held[1].edges = {5};
+        held[1].reached = 1;
+        motion.reset();
+        CHECK(plan().released_nodes == 2);
+    }
+
+    SECTION("stay before the corridor when the owner exits through it") {
+        held[1].nodes = {6, 4, 3, 2, 1, 8};
+        held[1].edges = {5, 11, 10, 9, 7};
+        motion->confirmed_edges = 5;
+        const auto blocked = plan();
+        CHECK_FALSE(blocked.granted);
+        CHECK(blocked.released_nodes == 1);  // Разрешение соседа включает и A.
+    }
+}
+
 TEST_CASE(
     "fixed traffic: crossing waits then clears on indexed progress",
     "[traffic-live]") {
