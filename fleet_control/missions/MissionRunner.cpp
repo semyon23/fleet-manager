@@ -1605,44 +1605,40 @@ bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,
 
         // За время записи журнала путь соседа мог измениться.
         const auto active = missions_.active();
-        return waiting_node_allowed(traffic_passages(active), mission, graph->nodes.at(base.nodes.back()).id);
+        return traffic_passages(active).can_wait(mission.map_id, graph->nodes.at(base.nodes.back()).id,
+                                                mission.robot_id);
     } catch (const std::logic_error&) {
         return false;
     }
 }
 
-MissionRunner::TrafficPassages MissionRunner::traffic_passages(std::span<Mission* const> active) const {
-    TrafficPassages passages;
+traffic::TrafficPassages MissionRunner::traffic_passages(std::span<Mission* const> active) const {
+    using Part = traffic::TrafficPassages::Part;
+    traffic::TrafficPassages passages;
     for (const auto* peer : active) {
         if (peer->state == "QUEUED" || is_next(peer->id)) continue;
         const auto& plan = plans_.at(peer->id);
         const auto step = static_cast<std::size_t>(peer->current_step.value_or(0));
-        auto& nodes = passages[peer->map_id];
-        const auto add = [&](std::string_view node) {
-            auto [it, inserted] = nodes.try_emplace(node, peer->robot_id);
-            if (!inserted && it->second != peer->robot_id) it->second = {};
-        };
         for (auto i = step; i < plan.routes.size(); ++i) {
-            const auto from = i == step ? plan.progress[i].last_node_index() : 0;
-            for (const auto& node : std::span(plan.routes[i]).subspan(from)) add(node);
+            const auto& nodes = plan.routes[i];
+            const std::size_t from = i == step ? plan.progress[i].last_node_index() : 0;
+            // Заменить можно только невыданные узлы действующего шага.
+            const auto retained = i == step ? plan.progress[i].released_nodes() : nodes.size();
+            for (auto index = from; index < nodes.size(); ++index) {
+                const auto part = index < retained ? Part::Retained : Part::UnreleasedTail;
+                passages.add(peer->map_id, nodes[index], peer->robot_id, part);
+            }
         }
         // До подтверждения учитываем и возможный остаток уже выбранной замены.
         const auto extension = extensions_.find(peer->id);
         if (extension != extensions_.end()) {
             const auto& request = extension->second.request();
             if (request.has_replace_tail() && request.move_node_id() == std::format("s{}", step))
-                for (const auto& node : request.replace_tail().nodes()) add(node.node_id());
+                for (const auto& node : request.replace_tail().nodes())
+                    passages.add(peer->map_id, node.node_id(), peer->robot_id, Part::Retained);
         }
     }
     return passages;
-}
-
-bool MissionRunner::waiting_node_allowed(
-    const TrafficPassages& passages, const Mission& mission, std::string_view node) {
-    const auto map = passages.find(mission.map_id);
-    if (map == passages.end()) return true;
-    const auto use = map->second.find(node);
-    return use == map->second.end() || use->second == mission.robot_id;
 }
 
 bool MissionRunner::reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const {
@@ -2220,10 +2216,9 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             const auto occupants =
                 traffic_availability_->traffic_occupants();
 
-            // По карте и узлу храним робота, которому ещё нужно через него
-            // проехать. Пустой владелец означает несколько роботов.
-            // Строим индекс по запросу и обновляем его после постановки замены хвоста.
-            std::optional<TrafficPassages> passages;
+            // Строим заявки по карте и узлу по запросу и обновляем их после
+            // постановки замены хвоста.
+            std::optional<traffic::TrafficPassages> passages;
 
             std::vector<GrantCandidate> ordered;
             ordered.reserve(active.size());
@@ -2341,7 +2336,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
                 const auto can_wait = [&](std::uint32_t node) {
                     if (!passages) passages.emplace(traffic_passages(active));
-                    return waiting_node_allowed(*passages, *mission, graph->nodes[node].id);
+                    return passages->can_wait(mission->map_id, graph->nodes[node].id, mission->robot_id);
                 };
                 const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
                 // Пока подтверждается новый заказ, частичный подъезд может увести за развилку.
@@ -2427,6 +2422,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     waiting_robot->safety().emergency_stop() == fms1::EMERGENCY_STOP_NONE &&
                     !waiting_robot->safety().field_violation() &&
                     stopped_on_node(*waiting_robot, *graph, graph->nodes[current.nodes.back()].id)))) {
+                    const auto selected_detour = detour ? next_nodes : std::span<const std::uint32_t>{};
                     const auto is_waiting = [&](std::size_t index) {
                         return !extensions_.contains(ordered[index].mission->id);
                     };
@@ -2446,7 +2442,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         if (!passages) passages.emplace(traffic_passages(active));
                         const auto first = queue_intersection_first(*graph, *timed, candidate, peer,
                             {next_nodes.first(grant_edges + 1), next_edges.first(grant_edges), remaining},
-                            index, next_nodes, *passages, occupants, held, now_ms());
+                            index, selected_detour, *passages, occupants, held, now_ms());
                         if (!first) continue;
 
                         update_held(peer.mission->robot_id);
@@ -2512,7 +2508,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     return traffic::DeadlockRequest{traffic_routes_.at(mission->robot_id), wait.goal,
                         mission->priority, wait.candidate.rank.wait_ms, [&, mission](auto node) {
                             return !timed->grant_window.inside_corridor(node) &&
-                                waiting_node_allowed(*passages, *mission, graph->nodes[node].id);
+                                passages->can_wait(mission->map_id, graph->nodes[node].id, mission->robot_id);
                         }};
                 };
                 const auto ids = std::minmax(a.candidate.mission->robot_id, b.candidate.mission->robot_id);

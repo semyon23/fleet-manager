@@ -30,6 +30,7 @@
 #include "traffic/FixedRouteGate.hpp"
 #include "traffic/AssignmentTraffic.hpp"
 #include "traffic/GrantWait.hpp"
+#include "traffic/TrafficPassages.hpp"
 
 class AlarmEngine;
 
@@ -210,16 +211,13 @@ private:
         const traffic::TrafficForecast& forecast, std::int64_t wall_now) const;
     bool detour_ready(const Mission& mission, const Plan& plan,
                       const fms::dispatch::v1::ExtendMissionRequest& request) const;
-    using TrafficPassages = std::map<std::string_view, std::map<std::string_view, std::string_view>>;
-    TrafficPassages traffic_passages(std::span<Mission* const> active) const;
-    static bool waiting_node_allowed(const TrafficPassages& passages, const Mission& mission,
-                                     std::string_view node);
+    traffic::TrafficPassages traffic_passages(std::span<Mission* const> active) const;
     std::optional<traffic::IntersectionOrder> queue_intersection_first(
         const Graph& graph, const traffic::TimedDetourPlanner& planner,
         const GrantCandidate& first, const GrantCandidate& peer,
         const traffic::IntersectionApproach& proposed, std::size_t junction_index,
-        std::span<const std::uint32_t> selected_route,
-        const TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
+        std::span<const std::uint32_t> selected_detour,
+        const traffic::TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
         std::span<const traffic::ProtectedRoute> held, std::int64_t now);
     bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
     static std::size_t next_moving_step(const Plan& plan, std::size_t step);

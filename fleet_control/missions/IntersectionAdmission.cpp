@@ -8,8 +8,8 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
     const Graph& graph, const traffic::TimedDetourPlanner& planner,
     const GrantCandidate& first, const GrantCandidate& peer,
     const traffic::IntersectionApproach& proposed, std::size_t junction_index,
-    std::span<const std::uint32_t> selected_route,
-    const TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
+    std::span<const std::uint32_t> selected_detour,
+    const traffic::TrafficPassages& passages, std::span<const traffic::TrafficOccupant> occupants,
     std::span<const traffic::ProtectedRoute> held, std::int64_t now) {
     const auto started = traffic::GrantClock::now();
     const auto& mission = *peer.mission;
@@ -45,18 +45,14 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
     }
 
     const auto can_wait = [&](std::uint32_t node) {
-        const auto& id = graph.nodes[node].id;
-        if (waiting_node_allowed(passages, mission, id)) return true;
-        const auto use = passages.at(graph.map_id).find(id);
-        if (use->second != first.mission->robot_id || std::ranges::find(selected_route, node) != selected_route.end())
-            return false;
-        // Если текущий выбор увёл первого робота на объезд, его прежний
-        // маршрут не должен запрещать остановку. Будущие шаги учитываем.
-        for (auto step = first.step + 1; step < first.plan->routes.size(); ++step) {
-            const auto& future = first.plan->routes[step];
-            if (std::ranges::find(future, id) != future.end()) return false;
+        // Учитываем выбранный объезд до постановки команд. Исключаем старый
+        // хвост уступающего только в точке, которую объезд обходит.
+        std::string_view replaced_tail_of;
+        if (!selected_detour.empty()) {
+            if (std::ranges::find(selected_detour, node) != selected_detour.end()) return false;
+            replaced_tail_of = first.mission->robot_id;
         }
-        return true;
+        return passages.can_wait(graph.map_id, graph.nodes[node].id, mission.robot_id, replaced_tail_of);
     };
 
     traffic::ProtectedRoute granted;

@@ -9,6 +9,7 @@
 #include "traffic/GrantWait.hpp"
 #include "traffic/GrantWindow.hpp"
 #include "traffic/IntersectionRequests.hpp"
+#include "traffic/TrafficPassages.hpp"
 namespace {
 
 using namespace traffic;
@@ -216,6 +217,39 @@ TEST_CASE("Crossing requests are counted by map and junction", "[intersection-or
     // После выдачи в этом же проходе заявка уже учтена жёстким резервом.
     const auto without_grant = [&](auto candidate) { return candidate != amr02; };
     CHECK(requests.sole_peer("warehouse", "n006", amr01, without_grant) == amr04);
+}
+
+TEST_CASE("A detour removes only the abandoned claim on the crossing exit", "[intersection-order]") {
+    using Part = TrafficPassages::Part;
+    TrafficPassages passages;
+    passages.add("warehouse", "n005", "amr-04", Part::UnreleasedTail);
+    passages.add("warehouse", "n005", "amr-01", Part::UnreleasedTail);
+
+    // Пока действует старый путь AMR 01, ждать на его проезде нельзя.
+    CHECK_FALSE(passages.can_wait("warehouse", "n005", "amr-04"));
+    // Объезд AMR 01 проходит мимо n005. Заявка самого AMR 04 остановке не мешает.
+    CHECK(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
+
+    SECTION("a repeated node of the same robot still counts as one claim") {
+        passages.add("warehouse", "n005", "amr-01", Part::UnreleasedTail);
+        passages.add("warehouse", "n005", "amr-04", Part::Retained);
+        CHECK(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
+    }
+    SECTION("the same robot still needs an issued node or a later step") {
+        passages.add("warehouse", "n005", "amr-01", Part::Retained);
+        passages.add("warehouse", "n005", "amr-01", Part::UnreleasedTail);
+        CHECK_FALSE(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
+    }
+    SECTION("an exit still needed by a third robot cannot be used for waiting") {
+        passages.add("warehouse", "n005", "amr-02", Part::UnreleasedTail);
+        CHECK_FALSE(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
+        CHECK_FALSE(passages.can_wait("warehouse", "n005", "amr-02", "amr-01"));
+    }
+    SECTION("routes from another map do not affect the exit") {
+        passages.add("other", "n005", "amr-02", Part::Retained);
+        CHECK(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
+        CHECK_FALSE(passages.can_wait("other", "n005", "amr-04", "amr-01"));
+    }
 }
 
 TEST_CASE("A bidirectional corridor is granted through its exit", "[corridor-exit]") {
