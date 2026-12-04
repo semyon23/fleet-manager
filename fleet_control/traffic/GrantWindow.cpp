@@ -52,7 +52,8 @@ Time GrantWindow::remaining_time(std::span<const std::uint32_t> edges,
 std::size_t GrantWindow::limit(std::span<const std::uint32_t> nodes,
                               std::span<const std::uint32_t> edges,
                               Time already_issued,
-                              const std::function<bool(std::uint32_t)>& can_wait) const {
+                              const std::function<bool(std::uint32_t)>& can_wait,
+                              const std::function<bool(std::size_t)>& can_stop) const {
     if (nodes.empty() || nodes.size() - 1 != edges.size() || already_issued < 0)
         throw std::invalid_argument("invalid grant window route");
 
@@ -63,7 +64,9 @@ std::size_t GrantWindow::limit(std::span<const std::uint32_t> nodes,
         travel += std::min(durations_.at(edges[i]), target + 1 - travel);
         if (travel > target && before_target) return before_target;
         const auto count = i + 1;
-        if (count == edges.size()) return count;
+        if (count == edges.size()) {
+            return (!can_stop || can_stop(count)) ? count : before_target;
+        }
 
         const auto node = nodes[count];
         if (inside_corridor(node)) continue;
@@ -73,7 +76,7 @@ std::size_t GrantWindow::limit(std::span<const std::uint32_t> nodes,
         const bool has_exit = std::ranges::any_of(exits, [&](auto to) {
             return to != nodes[count - 1] && to != nodes[count + 1];
         });
-        if (!has_exit || !can_wait(node)) continue;
+        if (!has_exit || !can_wait(node) || (can_stop && !can_stop(count))) continue;
         if (travel > target) return count;
         before_target = count;
     }

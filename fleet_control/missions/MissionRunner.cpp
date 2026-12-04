@@ -1413,11 +1413,13 @@ bool MissionRunner::queue_extension(
     const auto step =
         static_cast<std::size_t>(*mission->current_step);
 
-    if (step >= plan->second.progress.size()) {
+    if (step >= plan->second.progress.size() || reserved.nodes.empty() ||
+        reserved.map != mission->map_id || reserved.version != plan->second.traffic_version) {
         return false;
     }
-    if (!parking_admitted(*mission, plan->second, step, request, reserved)) return false;
-    reserved.terminal_parking = reaches_step_end(plan->second, step, reserved, &request) &&
+    const bool finishes_step = reaches_step_end(plan->second, step, reserved, &request);
+    if (!stop_admitted(*mission, plan->second, step, reserved.nodes.back(), finishes_step)) return false;
+    reserved.terminal_parking = finishes_step &&
         next_moving_step(plan->second, step) == plan->second.routes.size();
 
     ExtensionCommand command(request, plan->second.progress[step],
@@ -1427,6 +1429,7 @@ bool MissionRunner::queue_extension(
     // От постановки команды до установки резерва нет await.
     static_assert(std::is_nothrow_move_assignable_v<traffic::ProtectedRoute>);
     held->second = std::move(reserved);
+    plan->second.stop_wait_reason.clear();
     plan->second.grant_block.reset();
     schedule_extension(mission->id, ExtensionSchedule::Clock::now());
     return true;
@@ -1819,14 +1822,19 @@ asio::awaitable<void> MissionRunner::send_extension(const std::string& id) {
             co_return;
         }
     }
-    const auto parking_plan = plans_.find(id);
-    const auto parking_base = traffic_routes_.find(mission->robot_id);
+    const auto stop_plan = plans_.find(id);
+    const auto stop_base = traffic_routes_.find(mission->robot_id);
     if (!mission->current_step || *mission->current_step < 0 ||
         request.move_node_id() != std::format("s{}", *mission->current_step) ||
-        parking_plan == plans_.end() || parking_base == traffic_routes_.end() ||
-        !parking_admitted(*mission, parking_plan->second, static_cast<std::size_t>(*mission->current_step),
-                          request, parking_base->second))
+        stop_plan == plans_.end() || stop_base == traffic_routes_.end() ||
+        stop_base->second.nodes.empty() || stop_base->second.nodes.size() != request.released_nodes() ||
+        stop_base->second.map != mission->map_id || stop_base->second.version != stop_plan->second.traffic_version)
         co_return;
+    const auto stop_step = static_cast<std::size_t>(*mission->current_step);
+    const bool finishes_step = reaches_step_end(stop_plan->second, stop_step, stop_base->second, &request);
+    if (!stop_admitted(*mission, stop_plan->second, stop_step, stop_base->second.nodes.back(), finishes_step))
+        co_return;
+    stop_plan->second.stop_wait_reason.clear();
 
     const bool scoped = entry->second.requires_scope();
     if (scoped) {
@@ -2390,14 +2398,30 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     ? std::span<const std::uint32_t>(detour->edges)
                     : std::span<const std::uint32_t>(wanted.edges).subspan(old_size - 1);
                 const auto clear = allowed.released_nodes - old_size;
-                const auto released = old_size + timed->grant_window.limit(
-                    next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait);
+                std::optional<std::size_t> first_denied_stop;
+                const auto can_stop = [&](std::size_t index) {
+                    const bool admitted = stop_admitted(*mission, plan, step, next_nodes[index],
+                                                        index + 1 == next_nodes.size(), false);
+                    if (!admitted && !first_denied_stop) first_denied_stop = index;
+                    return admitted;
+                };
+                // Ищем границу только внутри участка, уже проверенного по жёстким резервам.
+                const auto grant_edges = timed->grant_window.limit(
+                    next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait, can_stop);
+                if (!grant_edges) {
+                    if (first_denied_stop) {
+                        const auto index = *first_denied_stop;
+                        stop_admitted(*mission, plan, step, next_nodes[index], index + 1 == next_nodes.size());
+                    }
+                    continue;
+                }
+                const auto released = old_size + grant_edges;
                 const auto decision = grant_decision(
                     detour ? traffic::GrantKind::Detour : traffic::GrantKind::Extension,
                     planning_started, candidate.rank.wait_ms, candidate.step_attempt, plan.grant_block.sample());
                 bool queued;
                 if (detour) {
-                    queued = queue_detour(*mission, plan, step, *graph, current, *detour, released - old_size, decision);
+                    queued = queue_detour(*mission, plan, step, *graph, current, *detour, grant_edges, decision);
                 } else {
                     dpv1::ExtendMissionRequest request;
                     request.set_mission_id(mission->id);

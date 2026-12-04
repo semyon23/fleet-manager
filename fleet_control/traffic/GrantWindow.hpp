@@ -23,10 +23,13 @@ public:
 
     // nodes начинается в последней выданной точке, далее идёт свободный участок.
     // Возвращает число новых рёбер, включая проезд до выбранной точки ожидания.
+    // can_stop получает индекс в nodes и проверяет также конец свободного участка.
+    // Ноль означает, что весь прежний base остаётся в силе.
     std::size_t limit(std::span<const std::uint32_t> nodes,
                       std::span<const std::uint32_t> edges,
                       Time already_issued,
-                      const std::function<bool(std::uint32_t)>& can_wait) const;
+                      const std::function<bool(std::uint32_t)>& can_wait,
+                      const std::function<bool(std::size_t)>& can_stop = {}) const;
 
 private:
     static constexpr Time target = 15'000;

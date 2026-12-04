@@ -123,6 +123,24 @@ TEST_CASE("A grant ends at a usable stop and protects the exit of a corridor", "
         CHECK(window.limit(std::span(nodes).subspan(2), std::span(edges).subspan(2), 5'000,
                            [](auto) { return true; }) == 1);
     }
+    SECTION("pass C when stopping there would close the last exit") {
+        CHECK(window.limit(nodes, edges, 0, [](auto) { return true; },
+                           [](auto index) { return index != 2; }) == 3);
+    }
+    SECTION("fall back to C when the end of the clear prefix is unsafe") {
+        CHECK(window.limit(std::span(nodes).first(4), std::span(edges).first(3), 0,
+                           [](auto) { return true; }, [](auto index) { return index != 3; }) == 2);
+    }
+    SECTION("keep the old grant if the only available stop would close the exit") {
+        const auto remaining_nodes = std::span(nodes).subspan(2, 2);
+        const auto remaining_edges = std::span(edges).subspan(2, 1);
+        // Индекс относится к отрезку C–D. Запрещаем остановку по ID узла D.
+        const auto can_stop = [remaining_nodes](std::size_t index) {
+            return remaining_nodes[index] != 3U;
+        };
+        CHECK(window.limit(remaining_nodes, remaining_edges, 0,
+                           [](auto) { return true; }, can_stop) == 0);
+    }
 }
 
 TEST_CASE("Grant renewal includes position on the issued edge", "[rolling-base]") {
