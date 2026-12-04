@@ -4,9 +4,65 @@
 #include "traffic/ParkingExit.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <utility>
+#include <google/protobuf/util/time_util.h>
 #include <spdlog/spdlog.h>
+
+MissionRunner::OpposingRequests MissionRunner::opposing_requests(
+    std::span<Mission* const> active, std::span<const GrantCandidate> ordered) {
+    OpposingRequests requests;
+    const auto add = [&](const GrantCandidate& entry, std::size_t anchor) {
+        const auto& path = entry.plan->routes[entry.step];
+        for (auto index = anchor; index + 1 < path.size() &&
+             index - anchor < traffic::GrantWindow::intersection_lookahead; ++index) {
+            requests.emplace(OpposingKey{entry.mission->map_id, path[index], path[index + 1]}, entry);
+        }
+    };
+
+    // Индексируем направление каждого ближайшего ребра по карте.
+    for (const auto& entry : ordered) {
+        const auto released = entry.plan->progress[entry.step].released_nodes();
+        if (released && entry.plan->status_instance == mission_stream_instance_) add(entry, released - 1);
+    }
+
+    for (auto* mission : active) {
+        if (mission->state != "RUNNING" || !mission->current_step ||
+            extensions_.contains(mission->id)) continue;
+        auto& plan = plans_.at(mission->id);
+        const auto step = static_cast<std::size_t>(*mission->current_step);
+        const auto next = step + 1;
+        if (plan.status_instance != mission_stream_instance_ || next >= plan.routes.size() ||
+            plan.routes[next].size() < 2 || !mission->steps[step].actions.empty()) continue;
+
+        const auto& progress = plan.progress[step];
+        const auto& base = traffic_routes_.at(mission->robot_id);
+        if (progress.revision() != progress.confirmed_revision() || !progress.update_rejected().empty() ||
+            progress.released_nodes() != base.nodes.size() || !reaches_step_end(plan, step, base) ||
+            plan.routes[step].back() != plan.routes[next].front()) continue;
+
+        // Текущий base доводит робота до начала следующего шага.
+        // У будущей заявки пока нет своей попытки и времени ожидания.
+        add({mission, &plan, next, 0, {mission->priority, 0},
+             mission->assigned_at_ms.value_or(mission->created_at_ms)}, 0);
+    }
+    return requests;
+}
+
+MissionRunner::OpposingLane MissionRunner::opposing_lane(
+    const OpposingRequests& requests, std::string_view map, std::string_view from,
+    std::string_view to, std::string_view robot) {
+    const auto [begin, end] = requests.equal_range(OpposingKey{map, to, from});
+    const GrantCandidate* peer = nullptr;
+    for (auto it = begin; it != end; ++it) {
+        const auto& entry = it->second;
+        if (entry.mission->robot_id == robot) continue;
+        if (peer && entry.mission->robot_id != peer->mission->robot_id) return {true, nullptr};
+        peer = &entry;
+    }
+    return {peer != nullptr, peer};
+}
 
 std::optional<std::vector<traffic::IntersectionDependency>> MissionRunner::intersection_dependencies(
     const Graph& graph, const traffic::GrantWindow& window,
@@ -88,10 +144,11 @@ std::optional<std::vector<traffic::IntersectionDependency>> MissionRunner::inter
     return dependents;
 }
 
-std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_first(
+std::optional<MissionRunner::IntersectionDecision> MissionRunner::admit_intersection_first(
     const Graph& graph, const traffic::TimedDetourPlanner& planner,
     const GrantCandidate& first, const GrantCandidate& peer,
     const IntersectionProposal& proposal, const traffic::TrafficPassages& passages,
+    const OpposingRequests& opposing,
     const WaitingGoals& waiting_goals, std::span<const traffic::TrafficOccupant> occupants,
     std::span<const traffic::ProtectedRoute> held, std::int64_t now) {
     const auto started = traffic::GrantClock::now();
@@ -100,22 +157,58 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
     const auto& base = traffic_routes_.at(mission.robot_id);
     if (extensions_.contains(mission.id) || plan.status_instance != mission_stream_instance_ ||
         plan.traffic_version != graph.version || base.map != graph.map_id || base.version != graph.version ||
-        base.nodes.empty()) return std::nullopt;
+        base.nodes.empty() || !mission.current_step) return std::nullopt;
+
+    const auto current_step = static_cast<std::size_t>(*mission.current_step);
+    const bool next_step = peer.step == current_step + 1;
+    bool defer = next_step;
+    const auto stopped_approach_time = [&]() -> std::optional<traffic::Time> {
+        const auto* robot = traffic_availability_->live_status(mission.robot_id, mission_stream_instance_);
+        if (!robot || robot->mission_id() != mission.id || robot->paused() || robot->driving() ||
+            robot->safety().emergency_stop() != fms::v1::EMERGENCY_STOP_NONE ||
+            robot->safety().field_violation()) return std::nullopt;
+        const auto sample = google::protobuf::util::TimeUtil::TimestampToMilliseconds(robot->last_state_at());
+        if (sample > now || now - sample > traffic::DetourTiming::limits.max_sample_age) return std::nullopt;
+
+        const auto& anchor = graph.nodes[base.nodes.back()];
+        if (stopped_on_node(*robot, graph, anchor.id)) return traffic::Time{0};
+
+        // В конце последнего ребра driving может сброситься до смены lastNodeId.
+        // Свежую позу у границы учитываем только для выбора очередности следующего шага.
+        if (!next_step || base.reached + 1 != base.edges.size() || !robot->localized() || !robot->has_pose() ||
+            robot->pose().map_id() != graph.map_id ||
+            !recovery_assessment::matches_move(*robot, mission.id, current_step, plan.progress[current_step]))
+            return std::nullopt;
+        if (!(std::hypot(robot->pose().x() - anchor.x, robot->pose().y() - anchor.y) <= kOnNodeTolerance))
+            return std::nullopt;
+        return traffic::DetourTiming::limits.release_margin;
+    };
 
     traffic::Time to_boundary = 0;
     if (base.reached < base.edges.size()) {
-        // Смотрим только на подтверждённое движение по уже выданному участку.
         const auto motion = detour_observation(graph, base, planner.forecast, now).progress;
-        if (!motion || motion->confirmed_edges != base.edges.size() - base.reached) return std::nullopt;
-        to_boundary = planner.grant_window.remaining_time(std::span(base.edges).subspan(base.reached), *motion);
-        if (to_boundary > 15'000) return std::nullopt;
+        if (motion && motion->confirmed_edges == base.edges.size() - base.reached) {
+            to_boundary = planner.grant_window.remaining_time(std::span(base.edges).subspan(base.reached), *motion);
+            if (to_boundary > 15'000) return std::nullopt;
+        } else {
+            if (!next_step) return std::nullopt;
+            const auto approach_time = stopped_approach_time();
+            if (!approach_time) return std::nullopt;
+            to_boundary = *approach_time;
+        }
     } else if (!at_tail_boundary(mission, plan, peer.step, graph)) {
-        return std::nullopt;
+        // Между шагами dispatch может ещё ждать первый state нового заказа.
+        if (!next_step && (peer.step == 0 || base.nodes.size() != 1 ||
+            plan.progress[peer.step].revision() != 0)) return std::nullopt;
+        if (!stopped_approach_time()) return std::nullopt;
+        defer = true;
     }
 
-    const auto total = plan.routes.at(peer.step).size();
-    const auto issued = base.nodes.size();
-    if (issued >= total) return std::nullopt;
+    const auto& path = plan.routes.at(peer.step);
+    const auto total = path.size();
+    const auto issued = next_step ? std::size_t{1} : base.nodes.size();
+    if (issued >= total || path[issued - 1] != graph.nodes[base.nodes.back()].id)
+        return std::nullopt;
     const auto lookahead = std::min(total - issued, traffic::GrantWindow::intersection_lookahead);
     const auto& route_edges = plan.edges.at(peer.step);
     std::vector<std::uint32_t> nodes{base.nodes.back()};
@@ -141,12 +234,18 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
     traffic::ProtectedRoute granted;
     const auto can_clear = [&](std::size_t stop) {
         const auto node = nodes[stop];
-        const bool finishes_step = issued + stop == total;
+        const auto boundary = issued + stop - 1;
+        const bool finishes_step = boundary + 1 == total;
+        // Конец выдачи за одним участком может оказаться внутри другого.
+        if (opposing_lane(opposing, graph.map_id, path[boundary - 1], path[boundary], mission.robot_id).shared ||
+            (!finishes_step &&
+             opposing_lane(opposing, graph.map_id, path[boundary], path[boundary + 1], mission.robot_id).shared))
+            return false;
         if (!finishes_step && (planner.grant_window.inside_corridor(node) || !can_wait(node))) return false;
         if (!stop_admitted(mission, plan, peer.step, node, finishes_step, false)) return false;
 
         // Прогноз задаёт порядок. В проверку входят все реальные резервы,
-        // включая участок от текущей границы до выхода за перекрёсток.
+        // включая участок от текущей границы до выхода за общий проезд.
         auto wanted = base;
         wanted.nodes.insert(wanted.nodes.end(), nodes.begin() + 1, nodes.begin() + stop + 1);
         wanted.edges.insert(wanted.edges.end(), edges.begin(), edges.begin() + stop);
@@ -157,7 +256,8 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
     const auto& window = planner.grant_window;
     const auto order = window.intersection_order(proposal.route, {nodes, edges, to_boundary}, can_clear);
     // Ставим проезд в очередь только для того узла, где сравнили заявки.
-    if (!order || order->junction_index != proposal.junction) return std::nullopt;
+    if (!order || order->junction_index != proposal.junction ||
+        (defer && order->last_shared_index == order->junction_index)) return std::nullopt;
 
     if (first.rank.score == peer.rank.score) {
         const auto dependents = intersection_dependencies(
@@ -174,6 +274,10 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
         }
     }
 
+    // До подтверждения шага сохраняем только порядок. Когда он начнётся,
+    // обычный проход повторно проверит выезд и текущие резервы.
+    if (defer) return IntersectionDecision{*order, false};
+
     const auto& progress = plan.progress[peer.step];
     fms::dispatch::v1::ExtendMissionRequest request;
     request.set_mission_id(mission.id);
@@ -183,5 +287,5 @@ std::optional<traffic::IntersectionOrder> MissionRunner::queue_intersection_firs
     const auto decision = traffic::grant_decision(traffic::GrantKind::Extension, started, peer.rank.wait_ms,
                                                   peer.step_attempt, plan.grant_block.sample());
     if (!queue_extension(request, std::move(granted), decision)) return std::nullopt;
-    return order;
+    return IntersectionDecision{*order, true};
 }

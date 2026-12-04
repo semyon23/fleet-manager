@@ -219,6 +219,59 @@ TEST_CASE("Crossing requests are counted by map and junction", "[intersection-or
     CHECK(requests.sole_peer("warehouse", "n006", amr01, without_grant) == amr04);
 }
 
+TEST_CASE("Opposing routes clear the entire common section", "[opposing-passage]") {
+    Graph graph;
+    graph.nodes.resize(7);
+    // A–L–M–R–Z и C–R–M–L–Y. Пересечение маршрутов — весь отрезок L–M–R.
+    graph.edges = {{"AL", 0, 1, 25}, {"LM", 1, 2, 3}, {"MR", 2, 3, 3}, {"RZ", 3, 4, 4},
+                   {"CR", 5, 3, 7}, {"RM", 3, 2, 3}, {"ML", 2, 1, 3}, {"LY", 1, 6, 5},
+                   {"LZ", 1, 4, 10}, {"CL", 5, 1, 7}, {"RY", 3, 6, 10}};
+    const GrantWindow window(graph, 1.0);
+    constexpr std::array first_nodes{0U, 1U, 2U, 3U, 4U};
+    constexpr std::array first_edges{0U, 1U, 2U, 3U};
+    constexpr std::array peer_nodes{5U, 3U, 2U, 1U, 6U};
+    constexpr std::array peer_edges{4U, 5U, 6U, 7U};
+    const IntersectionApproach first{first_nodes, first_edges, 0};
+    const IntersectionApproach peer{peer_nodes, peer_edges, 5'000};
+
+    SECTION("the estimate includes travel past the far end of the section") {
+        const auto order = window.intersection_order(first, peer, [](std::size_t index) { return index == 4; });
+        REQUIRE(order);
+        CHECK(order->junction_index == 1);
+        CHECK(order->last_shared_index == 3);
+        CHECK(order->stop_index == 4);
+        CHECK(order->clearance == 23'000);
+        const auto waits = window.intersection_wait(first, *order, 0, peer.to_boundary, {});
+        CHECK(waits.keep_order == 30'000);
+        CHECK(waits.give_way == 23'000);
+    }
+
+    SECTION("a stop on L is still inside the common section") {
+        CHECK_FALSE(window.intersection_order(first, peer, [](std::size_t index) { return index == 3; }));
+    }
+
+    SECTION("both directions need a usable exit for comparison") {
+        CHECK_FALSE(window.intersection_order(first, peer, [](std::size_t) { return false; }));
+        const IntersectionApproach without_exit{std::span(peer_nodes).first(4),
+                                                std::span(peer_edges).first(3), 5'000};
+        CHECK_FALSE(window.intersection_order(first, without_exit, [](std::size_t) { return true; }));
+        const IntersectionApproach first_stops_at_r{std::span(first_nodes).first(4),
+                                                   std::span(first_edges).first(3), 0};
+        CHECK_FALSE(window.intersection_order(first_stops_at_r, peer, [](std::size_t) { return true; }));
+    }
+
+    SECTION("same direction and a second separate crossing stay outside this comparison") {
+        constexpr std::array same_direction{5U, 1U, 2U, 3U, 6U};
+        constexpr std::array same_direction_edges{9U, 1U, 2U, 10U};
+        CHECK_FALSE(window.intersection_order(first, {same_direction, same_direction_edges, 5'000},
+                                              [](std::size_t) { return true; }));
+        constexpr std::array two_crossings{5U, 3U, 2U, 1U, 4U};
+        constexpr std::array two_crossing_edges{4U, 5U, 6U, 8U};
+        CHECK_FALSE(window.intersection_order(first, {two_crossings, two_crossing_edges, 5'000},
+                                              [](std::size_t) { return true; }));
+    }
+}
+
 TEST_CASE("Crossing order compares the waits of connected robots", "[intersection-order]") {
     Graph graph;
     graph.nodes.resize(4);
@@ -229,7 +282,7 @@ TEST_CASE("Crossing order compares the waits of connected robots", "[intersectio
     constexpr std::array edges{0U, 1U, 2U};
     const IntersectionApproach lead{nodes, edges, 0};
     // D через 9 секунд придёт к границе base, через 21 — освободит X.
-    const IntersectionOrder order{2, 2, 35'000, 21'000};
+    const IntersectionOrder order{2, 2, 2, 35'000, 21'000};
 
     SECTION("the nearer robot goes first when only A has to wait") {
         const auto waits = window.intersection_wait(lead, order, 0, 9'000, {});

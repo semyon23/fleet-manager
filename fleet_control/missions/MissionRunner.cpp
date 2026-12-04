@@ -2277,6 +2277,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                                                    std::string_view(path.back())}, &entry);
                 }
             }
+            const auto opposing = opposing_requests(active, ordered);
             const auto update_held = [&](const std::string& robot) {
                 const auto route = std::ranges::lower_bound(held, robot, {}, &traffic::ProtectedRoute::robot);
                 *route = traffic_routes_.at(robot);
@@ -2406,8 +2407,16 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     ? std::span<const std::uint32_t>(detour->edges)
                     : std::span<const std::uint32_t>(wanted.edges).subspan(old_size - 1);
                 const auto clear = allowed.released_nodes - old_size;
+                const auto opposite = [&](std::size_t edge) {
+                    return opposing_lane(opposing, graph->map_id, graph->nodes[next_nodes[edge]].id,
+                                         graph->nodes[next_nodes[edge + 1]].id, mission->robot_id);
+                };
                 std::optional<std::size_t> first_denied_stop;
                 const auto can_stop = [&](std::size_t index) {
+                    // Берём соседей из полного маршрута, даже когда свободный
+                    // резерв заканчивается прямо перед занятым ребром.
+                    if ((index > 0 && opposite(index - 1).shared) ||
+                        (index < next_edges.size() && opposite(index).shared)) return false;
                     const bool admitted = stop_admitted(*mission, plan, step, next_nodes[index],
                                                         index + 1 == next_nodes.size(), false);
                     if (!admitted && !first_denied_stop) first_denied_stop = index;
@@ -2438,29 +2447,37 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     };
                     for (std::size_t index = 1; index <= grant_edges; ++index) {
                         const auto& node = graph->nodes[next_nodes[index]].id;
-                        const auto other = intersections.sole_peer(graph->map_id, node, candidate_index, is_waiting);
-                        if (!other || ordered[*other].rank.score < candidate.rank.score) continue;
-                        const auto& peer = ordered[*other];
+                        const auto against = index < next_edges.size() ? opposite(index) : OpposingLane{};
+                        const GrantCandidate* peer = against.peer;
+                        if (!against.shared && !opposite(index - 1).shared) {
+                            const auto other = intersections.sole_peer(graph->map_id, node, candidate_index, is_waiting);
+                            if (other) peer = &ordered[*other];
+                        }
+                        if (!peer || peer->rank.score < candidate.rank.score) continue;
 
-                        // Сначала убеждаемся, что уступающий сможет остановиться
-                        // перед перекрёстком или остаться на прежней границе.
+                        // Уступающий ждёт перед общим участком или остаётся на прежней границе.
                         auto wait_at = index - 1;
                         while (wait_at && (timed->grant_window.inside_corridor(next_nodes[wait_at]) ||
                             !can_wait(next_nodes[wait_at]) || !can_stop(wait_at))) --wait_at;
                         if (!wait_at && !can_stop(0)) continue;
 
                         if (!passages) passages.emplace(traffic_passages(active));
-                        const auto first = queue_intersection_first(*graph, *timed, candidate, peer,
+                        const auto first = admit_intersection_first(*graph, *timed, candidate, *peer,
                             {{next_nodes.first(grant_edges + 1), next_edges.first(grant_edges), remaining},
                              index, wait_at, selected_detour},
-                            *passages, waiting_goals, occupants, held, now_ms());
+                            *passages, opposing, waiting_goals, occupants, held, now_ms());
                         if (!first) continue;
 
-                        update_held(peer.mission->robot_id);
-                        detour_waits_.erase(peer.mission->id);
-                        spdlog::info("[traffic] intersection {}: {} before {} (clears {} ms, arrival {} ms)",
-                            node, peer.mission->robot_id, mission->robot_id, first->clearance, first->arrival);
-                        ++grants;
+                        if (first->queued) {
+                            update_held(peer->mission->robot_id);
+                            detour_waits_.erase(peer->mission->id);
+                            const auto kind = first->order.last_shared_index > first->order.junction_index
+                                ? "opposing passage" : "intersection";
+                            spdlog::info("[traffic] {} {}: {} before {} (clears {} ms, arrival {} ms)",
+                                kind, node, peer->mission->robot_id, mission->robot_id,
+                                first->order.clearance, first->order.arrival);
+                            ++grants;
+                        }
                         grant_edges = wait_at;
                         break;
                     }

@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -150,11 +151,21 @@ private:
         std::int64_t assigned_at;
     };
     using WaitingGoals = std::multimap<std::pair<std::string_view, std::string_view>, const GrantCandidate*>;
+    using OpposingKey = std::tuple<std::string_view, std::string_view, std::string_view>;
+    using OpposingRequests = std::multimap<OpposingKey, GrantCandidate>;
+    struct OpposingLane {
+        bool shared = false;
+        const GrantCandidate* peer = nullptr;
+    };
     struct IntersectionProposal {
         traffic::IntersectionApproach route;
         std::size_t junction;
         std::size_t wait_at;
         std::span<const std::uint32_t> detour;
+    };
+    struct IntersectionDecision {
+        traffic::IntersectionOrder order;
+        bool queued; // Для известного следующего шага выбираем порядок до выдачи команды.
     };
     // Следующая миссия робота
     struct Next {
@@ -220,10 +231,15 @@ private:
     bool detour_ready(const Mission& mission, const Plan& plan,
                       const fms::dispatch::v1::ExtendMissionRequest& request) const;
     traffic::TrafficPassages traffic_passages(std::span<Mission* const> active) const;
-    std::optional<traffic::IntersectionOrder> queue_intersection_first(
+    OpposingRequests opposing_requests(std::span<Mission* const> active,
+                                       std::span<const GrantCandidate> ordered);
+    static OpposingLane opposing_lane(const OpposingRequests& requests, std::string_view map,
+                                      std::string_view from, std::string_view to, std::string_view robot);
+    std::optional<IntersectionDecision> admit_intersection_first(
         const Graph& graph, const traffic::TimedDetourPlanner& planner,
         const GrantCandidate& first, const GrantCandidate& peer,
         const IntersectionProposal& proposal, const traffic::TrafficPassages& passages,
+        const OpposingRequests& opposing,
         const WaitingGoals& waiting_goals, std::span<const traffic::TrafficOccupant> occupants,
         std::span<const traffic::ProtectedRoute> held, std::int64_t now);
     std::optional<std::vector<traffic::IntersectionDependency>> intersection_dependencies(

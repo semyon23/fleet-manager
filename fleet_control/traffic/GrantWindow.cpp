@@ -60,29 +60,41 @@ std::optional<IntersectionOrder> GrantWindow::intersection_order(
     if (!valid(first) || !valid(other)) return std::nullopt;
 
     const auto shared = std::ranges::find_first_of(first.nodes, other.nodes);
-    if (shared == first.nodes.end() || shared == first.nodes.begin() || outgoing_.at(*shared).size() < 3 ||
-        std::ranges::find_first_of(std::ranges::subrange(shared + 1, first.nodes.end()), other.nodes) !=
-            first.nodes.end()) return std::nullopt;
-    const auto junction = std::ranges::find(other.nodes, *shared);
-    if (junction == other.nodes.begin() || std::find(junction + 1, other.nodes.end(), *junction) != other.nodes.end())
+    if (shared == first.nodes.end() || shared == first.nodes.begin()) return std::nullopt;
+    const auto junction_index = static_cast<std::size_t>(shared - first.nodes.begin());
+    const auto other_end = static_cast<std::size_t>(std::ranges::find(other.nodes, *shared) - other.nodes.begin());
+    if (other_end == 0) return std::nullopt;
+
+    // От входа первого робота идём вперёд по его пути и назад по чужому.
+    // Команда победителю должна дойти за дальнюю границу общего участка.
+    std::size_t common = 1;
+    while (common <= other_end && junction_index + common < first.nodes.size() &&
+           first.nodes[junction_index + common] == other.nodes[other_end - common]) ++common;
+    const auto last_shared = junction_index + common - 1;
+    const bool opposing = common > 1;
+    if (opposing ? last_shared == first.edges.size() : outgoing_.at(*shared).size() < 3)
+        return std::nullopt;
+    const auto common_nodes = first.nodes.subspan(junction_index, common);
+    if (std::ranges::any_of(common_nodes, [&](auto node) { return std::ranges::count(other.nodes, node) != 1; }) ||
+        std::ranges::find_first_of(first.nodes.subspan(last_shared + 1), other.nodes) != first.nodes.end())
         return std::nullopt;
 
     constexpr Time horizon = 45'000;
     constexpr Time margin = 3'000;
     constexpr ForecastProgress full_edge{0, 1.0};
-    const auto junction_index = static_cast<std::size_t>(shared - first.nodes.begin());
     const auto entry = remaining_time(first.edges.first(junction_index), full_edge);
-    if (first.to_boundary > horizon || entry > horizon - first.to_boundary) return std::nullopt;
+    if (first.to_boundary > horizon || other.to_boundary > horizon || entry > horizon - first.to_boundary)
+        return std::nullopt;
     const auto arrival = first.to_boundary + entry;
-    if (arrival < margin || other.to_boundary > arrival - margin) return std::nullopt;
-    const auto budget = arrival - margin - other.to_boundary;
+    // Для одного узла сохраняем прежний запас. На встречном участке
+    // уступающий остаётся перед входом, поэтому сравниваем оба ожидания.
+    const auto budget = (opposing ? horizon : arrival - margin) - other.to_boundary;
 
-    // Дойти до перекрёстка мало. Робот должен успеть добраться до точки за ним.
-    for (auto index = static_cast<std::size_t>(junction - other.nodes.begin()) + 1;
-         index < other.nodes.size(); ++index) {
+    for (auto index = other_end + 1; index < other.nodes.size(); ++index) {
         const auto drive = remaining_time(other.edges.first(index), full_edge);
         if (drive > budget) break;
-        if (can_clear(index)) return IntersectionOrder{junction_index, index, arrival, other.to_boundary + drive};
+        if (can_clear(index))
+            return IntersectionOrder{junction_index, last_shared, index, arrival, other.to_boundary + drive};
     }
     return std::nullopt;
 }
@@ -91,7 +103,8 @@ IntersectionWait GrantWindow::intersection_wait(
     const IntersectionApproach& first, const IntersectionOrder& order,
     std::size_t wait_at, Time other_to_boundary,
     std::span<const IntersectionDependency> dependents) const {
-    if (wait_at >= order.junction_index || order.junction_index > first.edges.size())
+    if (wait_at >= order.junction_index || order.last_shared_index < order.junction_index ||
+        order.last_shared_index > first.edges.size())
         throw std::invalid_argument("invalid intersection wait position");
 
     const auto add = [](Time a, Time b) {
@@ -104,9 +117,9 @@ IntersectionWait GrantWindow::intersection_wait(
         return add(first.to_boundary, remaining_time(first.edges.first(index), {0, 1.0}));
     };
 
-    // Обычно перекрёсток освобождается на следующем узле. Если его нет
-    // в выдаче, прибытие к перекрёстку даёт нижнюю оценку ожидания.
-    const auto after_crossing = std::min(order.junction_index + 1, first.edges.size());
+    // Для встречного проезда считаем ход до первого узла за всем участком.
+    // Одиночный перекрёсток может оставаться концом выдачи.
+    const auto after_crossing = std::min(order.last_shared_index + 1, first.edges.size());
     const auto keep_order = wait(arrival_at(after_crossing), other_to_boundary);
     const auto delay = wait(order.clearance, arrival_at(wait_at));
     auto give_way = delay;

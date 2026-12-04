@@ -14,6 +14,7 @@ struct IntersectionApproach {
 
 struct IntersectionOrder {
     std::size_t junction_index;  // В маршруте, который уступает.
+    std::size_t last_shared_index; // Последний общий узел в том же маршруте.
     std::size_t stop_index;      // В маршруте, который может проехать первым.
     Time arrival;
     Time clearance;
@@ -45,8 +46,8 @@ public:
     Time remaining_time(std::span<const std::uint32_t> edges,
                         const ForecastProgress& progress) const;
 
-    // Уступаем при единственном общем перекрёстке и достаточном запасе времени.
-    // can_clear проверяет реальный допуск подхода вплоть до остановки за ним.
+    // Сравниваем один перекрёсток или непрерывный участок, который роботы
+    // проходят навстречу. can_clear проверяет допуск до узла за всем участком.
     std::optional<IntersectionOrder> intersection_order(
         const IntersectionApproach& first, const IntersectionApproach& other,
         const std::function<bool(std::size_t)>& can_clear) const;
