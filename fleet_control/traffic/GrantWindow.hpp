@@ -43,6 +43,9 @@ public:
     // Такое место считается частью двустороннего коридора без бокового выезда.
     bool inside_corridor(std::uint32_t node) const;
 
+    // У тупиковой точки один и тот же сосед для въезда и выезда.
+    std::optional<std::uint32_t> single_access(std::uint32_t node) const;
+
     Time remaining_time(std::span<const std::uint32_t> edges,
                         const ForecastProgress& progress) const;
 
@@ -86,6 +89,7 @@ private:
     std::vector<Time> durations_;
     std::vector<std::vector<std::uint32_t>> outgoing_;
     std::vector<bool> corridor_nodes_;
+    std::vector<bool> single_access_nodes_;
 };
 
 } // namespace traffic

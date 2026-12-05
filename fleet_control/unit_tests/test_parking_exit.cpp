@@ -1,8 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <string>
 #include <utility>
 
+#include "traffic/GrantWindow.hpp"
 #include "traffic/ParkingExit.hpp"
 
 namespace {
@@ -89,4 +91,53 @@ TEST_CASE("A new continuation can be checked against already reserved parking", 
     const std::array parked_and_reserved{n004, n001};
     CHECK(traffic::parking_exit_available(router, step, parked_at_n004));
     CHECK_FALSE(traffic::parking_exit_available(router, step, parked_and_reserved));
+}
+
+TEST_CASE("A service pocket has the same single entrance and exit", "[shared-service-stop]") {
+    Graph graph;
+    graph.nodes.resize(3);
+    graph.edges = {{"in", 1, 0, 1.0}, {"out", 0, 1, 1.0}, {"parallel-in", 1, 0, 1.0}};
+    bool is_pocket = true;
+
+    SECTION("parallel edges still have one neighbour") {}
+    SECTION("a second entrance makes it a through node") {
+        graph.edges.push_back({"other-in", 2, 0, 1.0});
+        is_pocket = false;
+    }
+    SECTION("a second exit makes it a through node") {
+        graph.edges.push_back({"other-out", 0, 2, 1.0});
+        is_pocket = false;
+    }
+    SECTION("a one-way entrance cannot be used to leave") {
+        graph.edges.erase(graph.edges.begin() + 1);
+        is_pocket = false;
+    }
+
+    const traffic::GrantWindow window(graph, 1.0);
+    if (is_pocket) {
+        CHECK(window.single_access(0) == std::uint32_t{1});
+    } else {
+        CHECK_FALSE(window.single_access(0));
+    }
+}
+
+TEST_CASE("A shared service visit requires its planned departure to clear the access",
+          "[shared-service-stop]") {
+    Graph graph;
+    for (const auto* id : {"P", "J", "X", "Y"}) {
+        graph.node_index.emplace(id, static_cast<std::uint32_t>(graph.nodes.size()));
+        graph.nodes.push_back({id});
+    }
+    const std::array<std::string, 4> exit{"P", "J", "X", "Y"};
+    const std::array blocked_access{std::uint32_t{1}};
+    const std::array blocked_departure{std::uint32_t{2}};
+
+    // P–J освобождает карман, а ожидание на J ещё перекрывает въезд.
+    CHECK_FALSE(traffic::service_departure_clear(graph, 0, 1, std::span(exit).first(2), {}));
+    CHECK(traffic::service_departure_clear(graph, 0, 1, exit, {}));
+    CHECK_FALSE(traffic::service_departure_clear(graph, 0, 1, exit, blocked_access));
+    CHECK_FALSE(traffic::service_departure_clear(graph, 0, 1, exit, blocked_departure));
+
+    const std::array<std::string, 4> reentry{"P", "J", "X", "J"};
+    CHECK_FALSE(traffic::service_departure_clear(graph, 0, 1, reentry, {}));
 }

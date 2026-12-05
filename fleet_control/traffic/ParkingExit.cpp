@@ -1,5 +1,6 @@
 #include "ParkingExit.hpp"
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace traffic {
@@ -10,6 +11,22 @@ bool parking_exit_available(routing::Router& router, const ParkingContinuation& 
     if (occupied.contains(step.from) || occupied.contains(step.goal)) return false;
     return router.route(step.from, std::span(&step.goal, 1),
         [&](std::uint32_t, std::uint32_t to) { return !occupied.contains(to); }).has_value();
+}
+
+bool service_departure_clear(const Graph& graph, std::uint32_t stop, std::uint32_t access,
+                             std::span<const std::string> departure, std::span<const std::uint32_t> occupied) {
+    if (departure.size() < 3 || departure.front() != graph.nodes.at(stop).id ||
+        departure[1] != graph.nodes.at(access).id) return false;
+
+    // Подъезд нужен следующему роботу только после выезда за него.
+    for (const auto& id : departure.subspan(2)) {
+        if (id == departure[0] || id == departure[1]) return false;
+    }
+    const std::unordered_set<std::uint32_t> blocked(occupied.begin(), occupied.end());
+    return std::ranges::all_of(departure, [&](const auto& id) {
+        const auto node = graph.find_node(id);
+        return node && !blocked.contains(*node);
+    });
 }
 
 std::optional<std::size_t> parking_blocks_exit(

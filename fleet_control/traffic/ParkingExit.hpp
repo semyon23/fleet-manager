@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 
 namespace traffic {
 
@@ -16,6 +17,11 @@ struct ParkingContinuation {
 
 bool parking_exit_available(routing::Router& router, const ParkingContinuation& step,
                             std::span<const std::uint32_t> parked);
+
+// departure — следующий уже построенный маршрут на этой версии карты.
+// После действия этот маршрут должен освободить точку и её единственный подъезд.
+bool service_departure_clear(const Graph& graph, std::uint32_t stop, std::uint32_t access,
+                             std::span<const std::string> departure, std::span<const std::uint32_t> occupied);
 
 // Возвращает индекс первой миссии, которой предполагаемая стоянка закрывает
 // последний путь. Сравниваем два снимка: текущие стоянки и те же стоянки + parking.

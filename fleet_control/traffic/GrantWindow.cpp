@@ -13,16 +13,19 @@ constexpr Time crossing_margin = 3'000;
 }
 
 GrantWindow::GrantWindow(const Graph& graph, double default_speed)
-    : outgoing_(graph.nodes.size()), corridor_nodes_(graph.nodes.size()) {
+    : outgoing_(graph.nodes.size()), corridor_nodes_(graph.nodes.size()),
+      single_access_nodes_(graph.nodes.size()) {
     durations_.reserve(graph.edges.size());
     for (const auto& edge : graph.edges) {
         durations_.push_back(travel_time(edge, default_speed));
         outgoing_.at(edge.from).push_back(edge.to);
     }
     // Несколько параллельных рёбер к одному соседу считаются одним выездом.
+    std::vector<std::size_t> incoming(graph.nodes.size());
     for (auto& neighbors : outgoing_) {
         std::ranges::sort(neighbors);
         neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+        for (auto to : neighbors) ++incoming.at(to);
     }
     // Считаем один раз на версию карты, чтобы каждый допуск смотрел готовый признак.
     for (std::uint32_t node = 0; node < outgoing_.size(); ++node) {
@@ -31,11 +34,18 @@ GrantWindow::GrantWindow(const Graph& graph, double default_speed)
             std::ranges::all_of(neighbors, [&](auto peer) {
                 return std::ranges::binary_search(outgoing_.at(peer), node);
             });
+        single_access_nodes_[node] = neighbors.size() == 1 && incoming[node] == 1 &&
+            neighbors.front() != node && std::ranges::binary_search(outgoing_.at(neighbors.front()), node);
     }
 }
 
 bool GrantWindow::inside_corridor(std::uint32_t node) const {
     return corridor_nodes_.at(node);
+}
+
+std::optional<std::uint32_t> GrantWindow::single_access(std::uint32_t node) const {
+    if (!single_access_nodes_.at(node)) return std::nullopt;
+    return outgoing_.at(node).front();
 }
 
 Time GrantWindow::remaining_time(std::span<const std::uint32_t> edges,

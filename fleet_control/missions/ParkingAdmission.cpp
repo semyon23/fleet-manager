@@ -79,6 +79,14 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
     // так же, как конечную парковку, для уже разрешённых продолжений соседей.
     parked.insert(parked.end(), reserved_parking.begin(), reserved_parking.end());
     const auto* planner = maps_.timed_detour(mission.map_id);
+    const auto access = finishes_step && planner ? planner->grant_window.single_access(position) : std::nullopt;
+    const auto own_base = traffic_routes_.find(mission.robot_id);
+    const bool reserved_parking_here = parking && access && own_base != traffic_routes_.end() &&
+        own_base->second.map == graph->map_id && own_base->second.version == graph->version &&
+        own_base->second.terminal_parking && !own_base->second.nodes.empty() &&
+        own_base->second.nodes.back() == position &&
+        own_base->second.key == std::format("{}/{}/s{}", mission.id, journal_attempt(mission.id), step);
+    bool shared_visit = false;
     std::vector<traffic::ParkingContinuation> continuations;
     std::vector<const Mission*> owners;
     for (const auto* peer : missions_.active()) {
@@ -97,6 +105,23 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         const auto pending = extensions_.find(peer->id);
         const auto* command = pending == extensions_.end() ? nullptr : &pending->second.request();
         const bool finishes_other_step = reaches_step_end(other_plan, other_step, other_base, command);
+        if (access && !finishes_other_step && other_step < other_plan.routes.size() &&
+            !other_plan.routes[other_step].empty() &&
+            other_plan.routes[other_step].back() == graph->nodes[position].id) {
+            // Ранее выбранная парковка может уже ждать ACK журнала. Этот
+            // резерв сохраняет своё место перед новой заявкой на ту же точку.
+            if (reserved_parking_here) continue;
+            if (!parking) {
+                shared_visit = true;
+                continue;
+            }
+            const auto other_next = next_moving_step(other_plan, other_step);
+            if (other_next < other_plan.routes.size() &&
+                traffic::service_departure_clear(*graph, position, *access, other_plan.routes[other_next], {})) {
+                return deny(std::format("parking at {} waits for service visit of mission {}",
+                                        graph->nodes[position].id, peer->id));
+            }
+        }
         const auto target_step = finishes_other_step ? next_moving_step(other_plan, other_step) : other_step;
         // Уже выданный подъезд к остановке внутри коридора нуждается в выезде
         // и на первом шаге, в том числе если оба робота хотят на одну точку.
@@ -109,6 +134,23 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
             continue;
         continuations.push_back({other_base.nodes.back(), *goal});
         owners.push_back(peer);
+    }
+    if (shared_visit) {
+        // Учитываем ещё не пройденные части base и стоящих роботов.
+        // У каждого выданного ребра оба узла есть в этом остатке.
+        auto occupied = parked;
+        for (const auto& [robot, route] : traffic_routes_) {
+            if (robot == mission.robot_id || route.map != graph->map_id) continue;
+            if (route.version != graph->version || route.reached >= route.nodes.size()) {
+                return deny(std::format("service visit at {} waits for a verified base of robot {}",
+                                        graph->nodes[position].id, robot));
+            }
+            const auto remaining = std::span(route.nodes).subspan(route.reached);
+            occupied.insert(occupied.end(), remaining.begin(), remaining.end());
+        }
+        if (!traffic::service_departure_clear(*graph, position, *access, plan.routes[next], occupied)) {
+            return deny(std::format("service visit at {} waits for a clear departure", graph->nodes[position].id));
+        }
     }
     if (const auto blocked = traffic::parking_blocks_exit(*router, position, parked, continuations)) {
         const auto& continuation = continuations[*blocked];
