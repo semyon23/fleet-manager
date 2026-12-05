@@ -89,7 +89,13 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     };
     const auto stop = [&](std::size_t i) {
         const bool clears = frame.at("clears_future").get<bool>() && i == clear;
-        return GrantWindow::opposing_stop_allowed(i, edges.size(), clears, shared) &&
+        bool first = false;
+        if (const auto group = frame.find("group_stop"); group != frame.end()) {
+            first = group->at("first").get<bool>();
+            const auto limit = group->at("edge_limit").get<std::size_t>();
+            if (i > limit || (first && i != limit)) return false;
+        }
+        return (first || GrantWindow::opposing_stop_allowed(i, edges.size(), clears, shared)) &&
                frame.at("parking").at(std::to_string(i)).get<bool>();
     };
     const auto result = planner.grant_window.limit(nodes.first(clear + 1), edges.first(clear),
@@ -127,16 +133,18 @@ TEST_CASE("Replay distinguishes a clear path from a denied stopping point", "[de
         occupants.push_back({"parked", "test", "B", true, false});
         allowed = {false, "node B is reserved by robot parked", 1, {}, {}, "parked"};
     } else {
-        const bool shared = GENERATE(false, true);
+        const auto case_id = GENERATE(0, 1, 2);
+        const bool shared = case_id != 0;
+        const bool group_first = case_id == 2;
         f["opposing"] = json::array();
         if (shared) {
             for (const bool future : {false, true})
                 f["opposing"].push_back({{"edge_index", 0}, {"future", future}});
-        } else {
-            f["parking"]["1"] = true;
         }
+        if (group_first) f["group_stop"] = {{"first", true}, {"edge_limit", 1}};
+        if (!shared || group_first) f["parking"]["1"] = true;
         f["clears_future"] = false;
-        f["window_edges"] = shared ? 0 : 1;
+        f["window_edges"] = shared && !group_first ? 0 : 1;
     }
     f["occupants"] = occupants;
     f["gate"] = replay::gate_record(allowed, {});

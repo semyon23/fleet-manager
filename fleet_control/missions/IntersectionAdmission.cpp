@@ -2,6 +2,7 @@
 
 #include "fleet/Availability.hpp"
 #include "traffic/ParkingExit.hpp"
+#include "traffic/GroupPassage.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,169 @@ MissionRunner::OpposingLane MissionRunner::opposing_lane(
             entry.step == static_cast<std::size_t>(*entry.mission->current_step))) peer = &entry;
     }
     return {peer != nullptr, peer};
+}
+
+std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
+    const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,
+    const OpposingRequests& opposing, std::span<const traffic::TrafficOccupant> occupants,
+    std::span<const traffic::ProtectedRoute> held, std::int64_t now) {
+    struct Member {
+        GrantCandidate candidate;
+        std::size_t anchor;
+        std::span<const std::string> path;
+        std::vector<std::uint32_t> edges;
+        std::vector<std::uint32_t> nodes;
+    };
+    std::vector<Member> group;
+    group.reserve(traffic::max_passage_group);
+    const auto add = [&](const GrantCandidate& entry) {
+        const auto existing = std::ranges::find_if(group, [&](const Member& member) {
+            return member.candidate.mission == entry.mission;
+        });
+        if (existing != group.end()) return existing->candidate.step == entry.step;
+        if (group.size() == traffic::max_passage_group || !entry.mission->current_step) return false;
+
+        const auto& base = traffic_routes_.at(entry.mission->robot_id);
+        if (base.nodes.empty() || base.version != graph.version || base.map != graph.map_id ||
+            entry.plan->traffic_version != graph.version || extensions_.contains(entry.mission->id)) return false;
+        const bool future = entry.step != static_cast<std::size_t>(*entry.mission->current_step);
+        const auto anchor = future ? 0 : base.edges.size();
+        const auto& path = entry.plan->routes[entry.step];
+        if (anchor + 1 >= path.size() || path[anchor] != graph.nodes[base.nodes.back()].id) return false;
+        group.push_back({entry, anchor, std::span(path).subspan(anchor), {}, {}});
+        return true;
+    };
+    if (!add(candidate)) return std::nullopt;
+
+    // Обходим связанную группу по индексу встречных рёбер. Дальние хвосты
+    // не участвуют, как и в действующем выборе порядка на перекрёстке.
+    for (std::size_t i = 0; i < group.size(); ++i) {
+        const auto path = group[i].path;
+        for (std::size_t j = 0; j + 1 < path.size() && j < traffic::GrantWindow::intersection_lookahead; ++j) {
+            const auto [begin, end] = opposing.equal_range({graph.map_id, path[j + 1], path[j]});
+            for (auto it = begin; it != end; ++it) {
+                if (it->second.mission != group[i].candidate.mission && !add(it->second))
+                    return std::nullopt;
+            }
+        }
+    }
+    if (group.size() < 3) return std::nullopt;
+    std::ranges::sort(group, {}, [](const Member& member) { return member.candidate.mission->id; });
+
+    auto* router = maps_.router(graph.map_id);
+    if (!router) return std::nullopt;
+    const auto& window = planner.grant_window;
+    std::vector<std::uint32_t> parked;
+    for (const auto& occupant : occupants) {
+        if (occupant.map != graph.map_id || occupant.has_mission || !occupant.stationary) continue;
+        if (const auto node = graph.find_node(occupant.node)) parked.push_back(*node);
+    }
+    for (const auto& base : held) {
+        if (base.map == graph.map_id && base.terminal_parking && !base.nodes.empty())
+            parked.push_back(base.nodes.back());
+    }
+
+    std::vector<traffic::PassageTiming> timings;
+    timings.reserve(group.size());
+    for (auto& member : group) {
+        const auto& entry = member.candidate;
+        if (member.path.size() - 1 > traffic::GrantWindow::intersection_lookahead) return std::nullopt;
+        member.nodes.push_back(traffic_routes_.at(entry.mission->robot_id).nodes.back());
+        for (const auto& id : std::span(entry.plan->edges[entry.step]).subspan(member.anchor)) {
+            const auto edge = graph.edge_index.find(id);
+            if (edge == graph.edge_index.end()) return std::nullopt;
+            member.edges.push_back(edge->second);
+            member.nodes.push_back(graph.edges[edge->second].to);
+        }
+        if (member.nodes.size() != member.path.size() ||
+            !std::ranges::equal(member.nodes, member.path,
+                [&](auto node, const auto& id) { return graph.nodes[node].id == id; })) return std::nullopt;
+    }
+
+    for (const auto& member : group) {
+        const auto& entry = member.candidate;
+        const auto& mission = *entry.mission;
+        const auto& base = traffic_routes_.at(mission.robot_id);
+        const auto current = static_cast<std::size_t>(*mission.current_step);
+        const bool future = entry.step != current;
+
+        // Текущее разрешение уже защищает подъезд. Прогноз времени нужен
+        // только для порядка. Если ETA неизвестна, допускаем ранний подход.
+        const auto* robot = traffic_availability_->live_status(mission.robot_id, mission_stream_instance_);
+        if (!robot || robot->paused() || robot->safety().emergency_stop() != fms::v1::EMERGENCY_STOP_NONE ||
+            robot->safety().field_violation()) return std::nullopt;
+
+        traffic::Time approach = 0;
+        if (base.reached < base.edges.size()) {
+            // Для очереди хватает обычного state с поправкой на его возраст.
+            // Это время не попадает в прогноз освобождения ресурсов SIPP.
+            constexpr traffic::Time state_interval = 30'000;
+            const auto motion = detour_observation(graph, base, planner.forecast, now, state_interval).progress;
+            const auto in_base = std::span(base.edges).subspan(base.reached);
+            if (motion && motion->confirmed_edges == in_base.size()) {
+                approach = std::max<traffic::Time>(0, window.remaining_time(in_base, *motion) -
+                                                       (state_interval - motion->observed_at));
+            } else if (robot->driving() && robot->localized() && robot->has_pose() &&
+                       robot->pose().map_id() == graph.map_id &&
+                       robot->last_node_id() == graph.nodes[base.nodes[base.reached]].id &&
+                       std::hypot(robot->pose().x() - graph.nodes[base.nodes[base.reached]].x,
+                                  robot->pose().y() - graph.nodes[base.nodes[base.reached]].y) <= kOnNodeTolerance &&
+                       recovery_assessment::matches_move(*robot, mission.id, current, entry.plan->progress[current])) {
+                const auto sample = google::protobuf::util::TimeUtil::TimestampToMilliseconds(robot->last_state_at());
+                if (sample <= now && now - sample <= state_interval)
+                    approach = std::max<traffic::Time>(0, window.remaining_time(in_base, {0, 1.0}) - (now - sample));
+            }
+        } else if (future || !at_tail_boundary(mission, *entry.plan, current, graph)) {
+            if (!stopped_on_node(*robot, graph, member.path.front())) return std::nullopt;
+            // Между шагами status миссии приходит раньше первого state
+            // нового заказа. Заявка существует, выдача ждёт подтверждения.
+            const auto& progress = entry.plan->progress[current];
+            const bool new_step = current > 0 && base.edges.empty() && progress.revision() == 0;
+            if (!new_step && !recovery_assessment::matches_move(*robot, mission.id, current, progress))
+                return std::nullopt;
+        }
+
+        auto shared = member.nodes.size();
+        std::vector<traffic::ParkingContinuation> departures;
+        for (const auto& peer : group) {
+            if (&peer == &member) continue;
+            const auto common = std::ranges::find_first_of(member.nodes, peer.nodes);
+            shared = std::min(shared, static_cast<std::size_t>(common - member.nodes.begin()));
+            if (std::ranges::find(peer.nodes, member.nodes.back()) != peer.nodes.end())
+                departures.push_back({peer.nodes.front(), peer.nodes.back()});
+        }
+        if (shared >= member.edges.size()) return std::nullopt;
+
+        auto wanted = base;
+        wanted.edges.insert(wanted.edges.end(), member.edges.begin(), member.edges.end());
+        wanted.nodes.insert(wanted.nodes.end(), member.nodes.begin() + 1, member.nodes.end());
+        const auto stop = member.nodes.back();
+        const bool can_go_first = traffic_gate_.check(graph, occupants, held, wanted).granted &&
+            stop_admitted(mission, *entry.plan, entry.step, stop, true, false) &&
+            !traffic::parking_blocks_exit(*router, stop, parked, departures) &&
+            std::ranges::none_of(departures, [stop](const auto& route) { return route.goal == stop; });
+
+        const auto edges = std::span(member.edges);
+        const auto to_entry = window.remaining_time(edges.first(shared), {0, 1.0});
+        if (to_entry >= traffic::kForever - approach) return std::nullopt;
+        timings.push_back({approach + to_entry, window.remaining_time(edges.subspan(shared), {0, 1.0}),
+                           entry.rank, can_go_first});
+    }
+
+    const auto first = traffic::first_passage(timings);
+    if (!first) return std::nullopt;
+    const auto& winner = group[*first];
+    const auto& self = *std::ranges::find_if(group, [&](const Member& member) {
+        return member.candidate.mission == candidate.mission;
+    });
+    if (&self == &winner) return GroupPassage{true, self.edges.size()};
+
+    // Уступающий может подъехать до точки перед первым общим узлом.
+    // Действующие проверки дальше выберут, можно ли на этой точке ждать.
+    const auto conflict = std::ranges::find_first_of(self.nodes, winner.nodes);
+    if (conflict == self.nodes.end()) return std::nullopt;
+    const auto index = static_cast<std::size_t>(conflict - self.nodes.begin());
+    return GroupPassage{false, index == 0 ? 0 : index - 1};
 }
 
 bool MissionRunner::clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,

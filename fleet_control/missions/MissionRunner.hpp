@@ -227,7 +227,8 @@ private:
                           const Graph& graph) const;
     traffic::DetourObservation detour_observation(
         const Graph& graph, const traffic::ProtectedRoute& base,
-        const traffic::TrafficForecast& forecast, std::int64_t wall_now) const;
+        const traffic::TrafficForecast& forecast, std::int64_t wall_now,
+        traffic::Time max_sample_age = traffic::DetourTiming::limits.max_sample_age) const;
     bool detour_ready(const Mission& mission, const Plan& plan,
                       const fms::dispatch::v1::ExtendMissionRequest& request) const;
     traffic::TrafficPassages traffic_passages(std::span<Mission* const> active) const;
@@ -235,6 +236,14 @@ private:
                                        std::span<const GrantCandidate> ordered);
     static OpposingLane opposing_lane(const OpposingRequests& requests, std::string_view map,
                                       std::string_view from, std::string_view to, std::string_view robot);
+    struct GroupPassage {
+        bool first;
+        std::size_t edge_limit;
+    };
+    std::optional<GroupPassage> opposing_group(
+        const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,
+        const OpposingRequests& opposing, std::span<const traffic::TrafficOccupant> occupants,
+        std::span<const traffic::ProtectedRoute> held, std::int64_t now);
     bool clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,
                                  const GrantCandidate& peer, std::span<const std::uint32_t> edges,
                                  std::int64_t now) const;
