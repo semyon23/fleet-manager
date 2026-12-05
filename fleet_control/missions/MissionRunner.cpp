@@ -2,6 +2,8 @@
 #include "fleet/Availability.hpp"
 #include "alarms/AlarmEngine.hpp"
 #include "traffic/Deadlock.hpp"
+#include "missions/DecisionCapture.hpp"
+#include "env_config.hpp"
 #include "traffic/IntersectionRequests.hpp"
 
 #include <limits>
@@ -2139,6 +2141,7 @@ void MissionRunner::track_traffic(
 }
 
 asio::awaitable<void> MissionRunner::traffic_loop() {
+    traffic::replay::DecisionCapture capture(env_or("FMS_TRAFFIC_REPLAY_MISSIONS", ""));
     while (!stopped_) {
         traffic_timer_.expires_after(
             std::chrono::milliseconds(200));
@@ -2362,9 +2365,18 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     wanted.edges.push_back(edge->second);
                 }
 
+                capture.begin(mission->id, *graph, maps_.default_speed(), [&](json& f) {
+                    f = {{"mission", mission->id}, {"step", step}, {"attempt", candidate.step_attempt},
+                         {"revision", progress.revision()}, {"at_ms", now}, {"remaining", remaining},
+                         {"rank", candidate.rank.score}, {"wait_ms", candidate.rank.wait_ms},
+                         {"base_request", progress.base_requested()}, {"wanted", wanted}, {"held", held},
+                         {"occupants", occupants}, {"can_wait", json::object()}, {"observations", json::object()}};
+                });
                 const auto can_wait = [&](std::uint32_t node) {
                     if (!passages) passages.emplace(traffic_passages(active));
-                    return passages->can_wait(mission->map_id, graph->nodes[node].id, mission->robot_id);
+                    const bool ok = passages->can_wait(mission->map_id, graph->nodes[node].id, mission->robot_id);
+                    capture.observe([&](json& f) { f["can_wait"][std::to_string(node)] = ok; });
+                    return ok;
                 };
                 const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
                 // Пока подтверждается новый заказ, частичный подъезд может увести за развилку.
@@ -2379,7 +2391,9 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const traffic::DetourTiming timing{
                     *timed,
                     [&, timed](const traffic::ProtectedRoute& peer) {
-                        return detour_observation(*graph, peer, timed->forecast, now);
+                        const auto o = detour_observation(*graph, peer, timed->forecast, now);
+                        capture.observe([&](json& f) { f["observations"][peer.robot] = traffic::replay::observation(o); });
+                        return o;
                     },
                     std::chrono::steady_clock::now(),
                     waiting == detour_waits_.end() ? nullptr : &waiting->second};
@@ -2387,6 +2401,13 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     *graph, occupants, held, wanted, can_wait, detour_router,
                     &timing, wait_for_step_confirmation, &timed->grant_window);
 
+                capture.observe([&](json& f) {
+                    f["router"] = detour_router != nullptr;
+                    f["confirm"] = wait_for_step_confirmation;
+                    // Снять прежний дедлайн до замены записи в detour_waits_.
+                    f["prior_wait"] = traffic::replay::wait_record(timing.waiting, timing.tick);
+                    f["gate"] = traffic::replay::gate_record(allowed, timing.tick);
+                });
                 if (allowed.wait) detour_waits_.insert_or_assign(mission->id, *allowed.wait);
 
                 if (allowed.reason.empty()) {
@@ -2400,6 +2421,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 }
 
                 if (!allowed.granted || allowed.released_nodes <= old_size) {
+                    capture.finish(*graph, std::span(wanted.nodes).subspan(old_size - 1), opposing, mission->robot_id);
                     if (progress.waiting_for_release() && current.reached + 1 == old_size &&
                         plan.status_instance == mission_stream_instance_) {
                         const auto owner = inventory.find(allowed.blocking_robot);
@@ -2444,16 +2466,22 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     // Берём соседей из полного маршрута, даже когда свободный
                     // резерв заканчивается прямо перед занятым ребром.
                     const bool clears_first = distant_opponent && index == clear;
-                    if ((!clears_first && index > 0 && opposite(index - 1).shared) ||
-                        (index < next_edges.size() && opposite(index).shared)) return false;
+                    if (!traffic::GrantWindow::opposing_stop_allowed(index, next_edges.size(), clears_first,
+                            [&](std::size_t i) { return opposite(i).shared; })) return false;
                     const bool admitted = stop_admitted(*mission, plan, step, next_nodes[index],
                                                         index + 1 == next_nodes.size(), false);
+                    capture.observe([&](json& f) { f["parking"][std::to_string(index)] = admitted; });
                     if (!admitted && !first_denied_stop) first_denied_stop = index;
                     return admitted;
                 };
                 // Ищем границу только внутри участка, уже проверенного по жёстким резервам.
                 auto grant_edges = timed->grant_window.limit(
                     next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait, can_stop);
+                capture.observe([&](json& f) {
+                    f["clears_future"] = distant_opponent != nullptr;
+                    f["window_edges"] = grant_edges;
+                });
+                capture.finish(*graph, next_nodes, opposing, mission->robot_id);
                 if (!grant_edges) {
                     // Два подтверждённо остановившихся робота могут ждать друг
                     // друга из-за встречных заявок на пока свободный участок.

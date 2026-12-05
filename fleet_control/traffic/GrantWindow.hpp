@@ -53,6 +53,12 @@ public:
 
     bool clears_before_future_step(std::span<const std::uint32_t> edges, Time to_future_step) const;
 
+    // На конце проезда учитываем встречную заявку и на следующем ребре за границей выдачи.
+    template<class Shared>
+    static bool opposing_stop_allowed(std::size_t index, std::size_t edges, bool clears_first, Shared shared) {
+        return (index == 0 || clears_first || !shared(index - 1)) && (index >= edges || !shared(index));
+    }
+
     // Сравниваем один перекрёсток или непрерывный участок, который роботы
     // проходят навстречу. can_clear проверяет допуск до узла за всем участком.
     std::optional<IntersectionOrder> intersection_order(

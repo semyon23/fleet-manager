@@ -90,6 +90,7 @@ if(FMS_BUILD_TESTS)
             missions/RecoveryAssessment.cpp
             missions/ExecutionRecovery.cpp
             unit_tests/test_fixed_route_gate.cpp
+            unit_tests/test_decision_replay.cpp
             unit_tests/test_deadlock.cpp
             unit_tests/test_parking_exit.cpp
             unit_tests/test_recovery_admission.cpp

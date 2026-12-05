@@ -1,0 +1,46 @@
+#pragma once
+
+#include "traffic/FixedRouteGate.hpp"
+#include <nlohmann/json.hpp>
+
+namespace traffic {
+
+// Индексы в ProtectedRoute и Route относятся ровно к графу из заголовка журнала.
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ProtectedRoute, robot, key, map, version, nodes, edges, reached, terminal_parking)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TrafficOccupant, robot, map, node, stationary, has_mission)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ForecastProgress, observed_at, remaining_fraction, incoming_remaining, confirmed_edges)
+
+namespace replay {
+using nlohmann::json;
+using Clock = std::chrono::steady_clock;
+
+inline json map_record(const Graph& graph, double speed) {
+    auto nodes = json::array();
+    auto edges = json::array();
+    for (const auto& n : graph.nodes) nodes.push_back({n.id, n.x, n.y});
+    for (const auto& e : graph.edges)
+        edges.push_back({e.id, e.from, e.to, e.length, e.cost, e.max_speed ? json(*e.max_speed) : json(nullptr)});
+    return {{"schema", 1}, {"map", graph.map_id}, {"version", graph.version},
+            {"speed", speed}, {"nodes", std::move(nodes)}, {"edges", std::move(edges)}};
+}
+
+inline json observation(const DetourObservation& o) {
+    return {{"fresh", o.fresh}, {"progress", o.progress ? json(*o.progress) : json(nullptr)}};
+}
+
+inline json wait_record(const DetourWait* w, Clock::time_point tick) {
+    if (!w) return nullptr;
+    // Округление вверх сохраняет даже последнюю долю миллисекунды до дедлайна.
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(w->until - tick);
+    return {{"route", w->route_key}, {"blocker", w->blocker}, {"base", w->blocker_key},
+            {"reached", w->blocker_reached}, {"left_ms", left.count()}, {"reason", w->reason}};
+}
+
+inline json gate_record(const GateResult& r, Clock::time_point tick) {
+    json path = nullptr;
+    if (r.detour) path = {{"nodes", r.detour->nodes}, {"edges", r.detour->edges}, {"seconds", r.detour->seconds}};
+    return {{"granted", r.granted}, {"nodes", r.released_nodes}, {"reason", r.reason},
+            {"blocker", r.blocking_robot}, {"detour", path}, {"wait", wait_record(r.wait ? &*r.wait : nullptr, tick)}};
+}
+} // namespace replay
+} // namespace traffic

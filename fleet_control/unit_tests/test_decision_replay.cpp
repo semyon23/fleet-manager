@@ -1,0 +1,175 @@
+#include "traffic/DecisionRecord.hpp"
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <string_view>
+
+namespace {
+using namespace traffic;
+using replay::json;
+using replay::Clock;
+
+Graph read_map(const json& header) {
+    REQUIRE(header.at("schema").get<int>() == 1);
+    Graph g;
+    header.at("map").get_to(g.map_id);
+    header.at("version").get_to(g.version);
+    for (const auto& n : header.at("nodes")) {
+        GraphNode node;
+        n.at(0).get_to(node.id);
+        n.at(1).get_to(node.x);
+        n.at(2).get_to(node.y);
+        g.node_index.emplace(node.id, g.nodes.size());
+        g.nodes.push_back(std::move(node));
+    }
+    for (const auto& v : header.at("edges")) {
+        GraphEdge e;
+        v.at(0).get_to(e.id);
+        v.at(1).get_to(e.from);
+        v.at(2).get_to(e.to);
+        REQUIRE(e.from < g.nodes.size());
+        REQUIRE(e.to < g.nodes.size());
+        v.at(3).get_to(e.length);
+        v.at(4).get_to(e.cost);
+        if (!v.at(5).is_null()) e.max_speed = v.at(5).get<double>();
+        g.edge_index.emplace(e.id, g.edges.size());
+        g.edges.push_back(std::move(e));
+    }
+    return g;
+}
+
+void replay_frame(const Graph& graph, routing::Router& router, const TimedDetourPlanner& planner,
+                  const json& frame) {
+    const auto wanted = frame.at("wanted").get<ProtectedRoute>();
+    const auto held = frame.at("held").get<std::vector<ProtectedRoute>>();
+    const auto occupants = frame.at("occupants").get<std::vector<TrafficOccupant>>();
+    REQUIRE(wanted.map == graph.map_id);
+    REQUIRE(wanted.version == graph.version);
+    // Время воспроизведения заморожено. Срок ожидания отсчитывается от этого кадра.
+    const Clock::time_point tick{};
+    std::optional<DetourWait> wait;
+    const auto& w = frame.at("prior_wait");
+    if (!w.is_null()) {
+        wait = DetourWait{w.at("route").get<std::string>(), w.at("blocker").get<std::string>(),
+            w.at("base").get<std::string>(), w.at("reached").get<std::size_t>(),
+            tick + std::chrono::milliseconds(w.at("left_ms").get<std::int64_t>()), w.at("reason").get<std::string>()};
+    }
+    const auto observe = [&](const ProtectedRoute& peer) {
+        const auto& o = frame.at("observations").at(peer.robot);
+        DetourObservation value{o.at("fresh").get<bool>(), std::nullopt};
+        if (!o.at("progress").is_null()) value.progress = o.at("progress").get<ForecastProgress>();
+        return value;
+    };
+    const auto can_wait = [&](std::uint32_t node) {
+        return frame.at("can_wait").at(std::to_string(node)).get<bool>();
+    };
+    const DetourTiming timing{planner, observe, tick, wait ? &*wait : nullptr};
+    const auto actual = FixedRouteGate{}.plan_extension(graph, occupants, held, wanted, can_wait,
+        frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(), &planner.grant_window);
+    REQUIRE(replay::gate_record(actual, tick).dump() == frame.at("gate").dump());
+
+    const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
+    REQUIRE(owner != held.end());
+    const auto old = owner->nodes.size();
+    REQUIRE(old > 0);
+    const bool has_window = actual.granted && actual.released_nodes > old;
+    REQUIRE(has_window == frame.contains("window_edges"));
+    if (!has_window) return;
+    const auto clear = actual.released_nodes - old;
+    const auto nodes = actual.detour ? std::span(actual.detour->nodes) : std::span(wanted.nodes).subspan(old - 1);
+    const auto edges = actual.detour ? std::span(actual.detour->edges) : std::span(wanted.edges).subspan(old - 1);
+    REQUIRE(clear <= edges.size());
+    REQUIRE(clear < nodes.size());
+    const auto shared = [&](std::size_t i) {
+        return std::ranges::any_of(frame.at("opposing"), [&](const auto& claim) {
+            return claim.at("edge_index") == i;
+        });
+    };
+    const auto stop = [&](std::size_t i) {
+        const bool clears = frame.at("clears_future").get<bool>() && i == clear;
+        return GrantWindow::opposing_stop_allowed(i, edges.size(), clears, shared) &&
+               frame.at("parking").at(std::to_string(i)).get<bool>();
+    };
+    const auto result = planner.grant_window.limit(nodes.first(clear + 1), edges.first(clear),
+                                                  frame.at("remaining").get<Time>(), can_wait, stop);
+    REQUIRE(result == frame.at("window_edges").get<std::size_t>());
+}
+} // namespace
+
+TEST_CASE("Replay keeps the last fraction of a traffic wait", "[decision-replay]") {
+    const Clock::time_point tick{};
+    DetourWait w{"A/1", "B", "B/1", 2, tick + std::chrono::microseconds(1), "peer moving"};
+    CHECK(replay::wait_record(&w, tick).at("left_ms").get<int>() == 1);
+    CHECK(replay::wait_record(&w, w.until).at("left_ms").get<int>() == 0);
+    CHECK(replay::wait_record(nullptr, tick).is_null());
+}
+
+TEST_CASE("Replay distinguishes a clear path from a denied stopping point", "[decision-replay]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"B"}};
+    g.edges = {{"AB", 0, 1, 2}};
+    g = read_map(replay::map_record(g, 1));
+    ProtectedRoute base{"r", "m/s0", "test", 1, {0}, {}, 0};
+    auto wanted = base;
+    wanted.nodes.push_back(1);
+    wanted.edges.push_back(0);
+    GateResult allowed{true, "", 2};
+    const bool occupied = GENERATE(false, true);
+    std::vector<TrafficOccupant> occupants{{"r", "test", "A", true, true}};
+    json f{{"wanted", wanted}, {"held", std::vector{base}}, {"router", false},
+           {"confirm", false}, {"remaining", 0}, {"prior_wait", nullptr}};
+    if (occupied) {
+        // Стоящий B закрывает сам путь, до выбора конца base дело не доходит.
+        occupants.push_back({"parked", "test", "B", true, false});
+        allowed = {false, "node B is reserved by robot parked", 1, {}, {}, "parked"};
+    } else {
+        const bool shared = GENERATE(false, true);
+        f["opposing"] = json::array();
+        if (shared) {
+            for (const bool future : {false, true})
+                f["opposing"].push_back({{"edge_index", 0}, {"future", future}});
+        } else {
+            f["parking"]["1"] = true;
+        }
+        f["clears_future"] = false;
+        f["window_edges"] = shared ? 0 : 1;
+    }
+    f["occupants"] = occupants;
+    f["gate"] = replay::gate_record(allowed, {});
+    routing::Router router(g, 1);
+    replay_frame(g, router, TimedDetourPlanner(g, 1), f);
+}
+
+// Явный запуск по сохранённому control.log. Обычный прогон не требует файла.
+TEST_CASE("Replay a captured control decision log", "[.][decision-replay-file]") {
+    const char* path = std::getenv("FMS_TRAFFIC_REPLAY_LOG");
+    if (!path) SKIP("set FMS_TRAFFIC_REPLAY_LOG to a captured control.log");
+    std::ifstream log(path);
+    REQUIRE(log.is_open());
+    Graph graph;
+    std::optional<routing::Router> router;
+    std::optional<TimedDetourPlanner> planner;
+    std::size_t count = 0;
+    constexpr std::string_view header = "[traffic-replay-map] ", entry = "[traffic-replay] ";
+    for (std::string line; std::getline(log, line);) {
+        if (auto pos = line.find(header); pos != line.npos) {
+            const auto body = json::parse(line.substr(pos + header.size()));
+            graph = read_map(body);
+            const auto speed = body.at("speed").get<double>();
+            planner.emplace(graph, speed);
+            router.emplace(graph, speed);
+        } else if (auto pos = line.find(entry); pos != line.npos) {
+            REQUIRE(planner.has_value());
+            const auto f = json::parse(line.substr(pos + entry.size()));
+            CAPTURE(count, f.at("mission").dump(), f.at("at_ms").dump());
+            replay_frame(graph, *router, *planner, f);
+            ++count;
+        }
+    }
+    REQUIRE(log.eof());
+    REQUIRE(count > 0);
+}
