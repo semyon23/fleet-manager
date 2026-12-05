@@ -173,9 +173,10 @@ class Proxy(grpc.GenericRpcHandler):
 
 
 class Stand:
-    def __init__(self, stack, tmp):
+    def __init__(self, stack, tmp, *, max_state_interval_ms=500):
         import psycopg
         import yaml
+        from psycopg.conninfo import make_conninfo
 
         self.stack, self.tmp = stack, tmp
         self.build = ROOT / "cmake-build-debug"
@@ -183,10 +184,13 @@ class Stand:
             assert shutil.which(tool), f"missing {tool}"
         name = "fms_controlcp_" + uuid.uuid4().hex[:16]
         port = str(int(os.getenv("FMS_STAND_PGPORT", "5432")))
-        self.url = f"postgresql://fms:fms@127.0.0.1:{port}/{name}"
+        role = os.getenv("FMS_STAND_PGUSER")
+        # With an explicit role, libpq reads credentials from PGPASSFILE.
+        auth = {"user": role} if role else {"user": "fms", "password": "fms"}
+        self.url = make_conninfo(host="127.0.0.1", port=port, dbname=name, **auth)
         print(f"database={name} logs={tmp}", flush=True)
         pg = ["sudo", "-n", "-u", "postgres"]
-        subprocess.run([*pg, "createdb", "-p", port, "-O", "fms", name], check=True)
+        subprocess.run([*pg, "createdb", "-p", port, "-O", auth["user"], name], check=True)
         stack.callback(subprocess.run, [*pg, "dropdb", "-p", port, name], check=True)
         with ExitStack() as reserved:
             ports = []
@@ -221,8 +225,8 @@ class Stand:
         cfg["robots"] = [dict(serial_number="101", manufacturer="ktc", interface_name="amr")]
         cfg["initial_state"].update(map_id="map_1", x=1., y=2.5, theta=0.)
         cfg["motion"]["max_speed"] = 1.
-        # Pose changes alone do not trigger state. Sample it during the B-C trip.
-        cfg["publisher"]["max_state_interval_ms"] = 500
+        # Recovery cases use frequent pose samples. Base requests use ordinary VDA state events.
+        cfg["publisher"]["max_state_interval_ms"] = max_state_interval_ms
         cfg["behavior_tree"]["xml_path"] = str(ROOT / "robot_simulation/trees/robot_tree.xml")
         config = tmp / "simulator.yaml"
         config.write_text(yaml.safe_dump(cfg))

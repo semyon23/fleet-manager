@@ -58,6 +58,8 @@ void OrderTracker::on_state(const vda5050::State& state) {
     //     в state ошибка про наш order — последний update отклонён, робот едет по прежней base
     confirmed_update_id_ = state.order_update_id;
     update_rejected_ = confirmed_update_id_ < order_update_id_ ? order_error(state) : "";
+    // Запрос относится к base той ревизии, которую подтвердил робот.
+    base_requested_ = confirmed_update_id_ == order_update_id_ && state.new_base_request.value_or(false);
     // 4. Статусы наших действий. Провал действия запоминаем, но order не заканчиваем:
     //    робот может ещё ехать — ждём, пока он закончит, иначе следующий order наткнётся на занятого робота
     for (const auto& action_state : state.action_states) {

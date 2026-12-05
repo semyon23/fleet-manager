@@ -32,10 +32,12 @@ public:
     int passed_nodes() const { return passed_nodes_; }        // сколько узлов маршрута робот уже достиг
     int total_nodes() const { return total_nodes_; }
     bool waiting_for_release() const { return waiting_for_release_; }   // base кончилась, ждёт продления
+    bool base_requested() const { return phase_ == Phase::Accepted && base_requested_; }
     // ExtendMission: отправлен order update с этим номером
     void update_sent(std::uint32_t order_update_id, int total_nodes) {
         order_update_id_ = order_update_id;
         total_nodes_ = total_nodes;
+        base_requested_ = false;
     }
     std::uint32_t sent_update_id() const { return order_update_id_; }
     std::uint32_t confirmed_update_id() const { return confirmed_update_id_; }   // orderUpdateId из state
@@ -60,6 +62,7 @@ private:
     Phase phase_ = Phase::Sent;
     int passed_nodes_ = 0;
     bool waiting_for_release_ = false;
+    bool base_requested_ = false;
     std::string failure_;
 };
 

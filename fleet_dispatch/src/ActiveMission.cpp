@@ -255,6 +255,7 @@ void ActiveMission::extend(std::uint32_t revision, const fms::v1::MoveStep& move
     *mission_.mutable_nodes(current_)->mutable_move() = move;
     auto* progress = step_status().mutable_move();
     progress->set_revision(revision);
+    progress->set_base_requested(false);
     progress->set_released_nodes(move.released_nodes());
     progress->set_total_nodes(static_cast<std::uint32_t>(move.nodes_size()));
     *status_.mutable_updated_at() = TimeUtil::GetCurrentTime();
@@ -449,6 +450,7 @@ void ActiveMission::update_progress() {
         move->set_last_node_index(static_cast<std::uint32_t>(index));
         move->set_last_node_id(current_step().move().nodes(index).node_id());
         move->set_waiting_for_release(tracker_->waiting_for_release());
+        move->set_base_requested(tracker_->base_requested());
     }
     // Правки маршрута: робот принял update с последней правкой (или order, если правки были до него)
     if (step.has_move() && tracker_->phase() != OrderTracker::Phase::Sent) {

@@ -2311,13 +2311,26 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const auto& current = traffic_routes_.at(mission->robot_id);
                 traffic::Time remaining = 0;
                 if (current.reached < current.edges.size()) {
-                    // Досрочно продлеваем только при свежей позе на подтверждённом
-                    // участке. Стоящий на границе робот проходит обычную проверку.
-                    const auto motion = detour_observation(*graph, current, timed->forecast, now).progress;
-                    if (!motion) continue;
-                    remaining = timed->grant_window.remaining_time(
-                        std::span(current.edges).subspan(current.reached), *motion);
-                    if (remaining > traffic::GrantWindow::renew_before) continue;
+                    const auto remaining_edges = std::span(current.edges).subspan(current.reached);
+                    if (progress.base_requested()) {
+                        const auto* robot = traffic_availability_->live_status(mission->robot_id, mission_stream_instance_);
+                        if (!robot || !robot->driving() || progress.waiting_for_release() ||
+                            plan.status_instance != mission_stream_instance_ ||
+                            progress.last_node_index() != current.reached ||
+                            progress.released_nodes() != current.nodes.size() ||
+                            !recovery_assessment::matches_move(*robot, mission->id, step, progress)) continue;
+
+                        // Запрос задаёт момент продления. Для размера окна считаем весь остаток
+                        // от последнего узла, который робот подтвердил в state.
+                        remaining = timed->grant_window.remaining_time(
+                            remaining_edges, {.observed_at = 0, .remaining_fraction = 1.0});
+                    } else {
+                        // Робот, у которого есть свежая поза, может получить продление по прежней оценке.
+                        const auto motion = detour_observation(*graph, current, timed->forecast, now).progress;
+                        if (!motion) continue;
+                        remaining = timed->grant_window.remaining_time(remaining_edges, *motion);
+                        if (remaining > traffic::GrantWindow::renew_before) continue;
+                    }
                 }
 
                 auto wanted = current;

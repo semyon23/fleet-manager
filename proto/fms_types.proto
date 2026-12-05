@@ -314,7 +314,7 @@ message MoveProgress {
   string last_node_id = 1;
   uint32 last_node_index = 2;      // индекс в текущем маршруте шага (после всех ExtendMission)
   uint32 released_nodes = 3;       // сколько узлов сейчас released (для трафика)
-  bool waiting_for_release = 4;    // дошёл до конца base и ждёт ExtendMission (VDA newBaseRequest)
+  bool waiting_for_release = 4;    // дошёл до конца base и стоит в ожидании продолжения
 
   // Правки маршрута через ExtendMission (ExtendMissionRequest.revision).
   uint32 revision = 5;             // последняя правка, которую dispatch применил и отправил роботу
@@ -324,6 +324,7 @@ message MoveProgress {
   // Пусто — отказа не было. Сбрасывается следующей принятой правкой.
   string update_rejected = 7;
   uint32 total_nodes = 8;          // сколько узлов в маршруте шага сейчас (меняется при замене хвоста)
+  bool base_requested = 9;        // newBaseRequest в state для текущего подтверждённого order update
 }
 
 enum MissionErrorCode {
