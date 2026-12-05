@@ -50,6 +50,14 @@ Time GrantWindow::remaining_time(std::span<const std::uint32_t> edges,
     return remaining < static_cast<long double>(kForever) ? static_cast<Time>(remaining) : kForever;
 }
 
+std::optional<Time> GrantWindow::state_renewal_time(std::span<const std::uint32_t> edges,
+                                                   bool base_requested) const {
+    if (edges.empty() || (!base_requested && edges.size() != 1)) return std::nullopt;
+
+    // Берём полную длину выданного остатка для ограничения размера новой выдачи.
+    return remaining_time(edges, {.observed_at = 0, .remaining_fraction = 1.0});
+}
+
 std::optional<IntersectionOrder> GrantWindow::intersection_order(
     const IntersectionApproach& first, const IntersectionApproach& other,
     const std::function<bool(std::size_t)>& can_clear) const {

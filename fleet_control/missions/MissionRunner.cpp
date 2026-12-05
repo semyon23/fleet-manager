@@ -2310,9 +2310,20 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
                 const auto& current = traffic_routes_.at(mission->robot_id);
                 traffic::Time remaining = 0;
+                bool needs_uncontested_path = false;
                 if (current.reached < current.edges.size()) {
                     const auto remaining_edges = std::span(current.edges).subspan(current.reached);
-                    if (progress.base_requested()) {
+                    const bool requested = progress.base_requested();
+                    remaining = traffic::kForever;
+                    if (!requested) {
+                        // Сохраняем обычную проверку продления в конце разрешённого участка.
+                        const auto motion = detour_observation(*graph, current, timed->forecast, now).progress;
+                        if (motion) remaining = timed->grant_window.remaining_time(remaining_edges, *motion);
+                    }
+                    if (remaining > traffic::GrantWindow::renew_before) {
+                        const auto state_remaining = timed->grant_window.state_renewal_time(remaining_edges, requested);
+                        if (!state_remaining) continue;
+
                         const auto* robot = traffic_availability_->live_status(mission->robot_id, mission_stream_instance_);
                         if (!robot || !robot->driving() || progress.waiting_for_release() ||
                             plan.status_instance != mission_stream_instance_ ||
@@ -2320,16 +2331,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                             progress.released_nodes() != current.nodes.size() ||
                             !recovery_assessment::matches_move(*robot, mission->id, step, progress)) continue;
 
-                        // Запрос задаёт момент продления. Для размера окна считаем весь остаток
-                        // от последнего узла, который робот подтвердил в state.
-                        remaining = timed->grant_window.remaining_time(
-                            remaining_edges, {.observed_at = 0, .remaining_fraction = 1.0});
-                    } else {
-                        // Робот, у которого есть свежая поза, может получить продление по прежней оценке.
-                        const auto motion = detour_observation(*graph, current, timed->forecast, now).progress;
-                        if (!motion) continue;
-                        remaining = timed->grant_window.remaining_time(remaining_edges, *motion);
-                        if (remaining > traffic::GrantWindow::renew_before) continue;
+                        remaining = *state_remaining;
+                        needs_uncontested_path = !requested;
                     }
                 }
 
@@ -2443,6 +2446,11 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     }
                     continue;
                 }
+
+                // Для инициативного продления проверяем границу и все узлы новой выдачи.
+                // При чужой заявке этот проезд остаётся за обычной очередью.
+                if (needs_uncontested_path &&
+                    !std::ranges::all_of(next_nodes.first(grant_edges + 1), can_wait)) continue;
 
                 const bool can_check_intersection = current.reached + 1 == old_size &&
                     candidate.rank.wait_ms < 30'000 && grant_edges <= traffic::GrantWindow::intersection_lookahead;

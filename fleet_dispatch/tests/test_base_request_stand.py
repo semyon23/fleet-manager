@@ -21,11 +21,16 @@ PEER = "request-clear-x"
 ORDER_ID = LEAD + "-s0"
 
 
-def long_approach():
-    # S–J is a straight 12 m approach. J has a place to wait, and D can clear X via P.
+def long_approach(*, split=False):
+    # J has a place to wait, and D can clear X via P.
     points = {"S": (1, 5), "J": (13, 5), "X": (19, 5), "G": (23, 5),
               "H": (13, 9), "P": (19, 2)}
-    roads = ("SJ", "JX", "XG", "JH", "XP")
+    approach = ("SJ",)
+    if split:
+        # A request at S with two released edges exercises the explicit request only.
+        points["B"] = (7, 5)
+        approach = ("SB", "BJ")
+    roads = approach + ("JX", "XG", "JH", "XP")
     document = layout()
     document["waypoints"] = [dict(id=node, u=round(x / .05), v=240 - round(y / .05))
                              for node, (x, y) in points.items()]
@@ -58,10 +63,10 @@ def lead_progress(stand):
 def test_early_base_request(blocked, tmp_path):
     with ExitStack() as stack:
         stand = SippStand(stack, tmp_path, max_state_interval_ms=30_000)
-        stand.prepare(lead_start="S", peer_start="X" if blocked else "P", layout=long_approach())
+        stand.prepare(lead_start="S", peer_start="X" if blocked else "P", layout=long_approach(split=True))
         stand.trip(LEAD, "A", "G")
         _, initial = wait(lambda: updates(stand, LEAD), "first grant to J", 20)[0]
-        assert released(initial) == ["S", "J"]
+        assert released(initial) == ["S", "B", "J"]
         stand.state("A", LEAD, lambda state: state["orderUpdateId"] == 1 and state["driving"],
                     "A drives on the released approach")
 

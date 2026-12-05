@@ -46,6 +46,11 @@ public:
     Time remaining_time(std::span<const std::uint32_t> edges,
                         const ForecastProgress& progress) const;
 
+    // Рёбра от последнего узла в подтверждённом state движущегося робота.
+    // При отсутствии запроса рассматриваем только последнее ребро base.
+    std::optional<Time> state_renewal_time(std::span<const std::uint32_t> edges,
+                                           bool base_requested) const;
+
     // Сравниваем один перекрёсток или непрерывный участок, который роботы
     // проходят навстречу. can_clear проверяет допуск до узла за всем участком.
     std::optional<IntersectionOrder> intersection_order(

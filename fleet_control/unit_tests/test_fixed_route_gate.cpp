@@ -162,6 +162,26 @@ TEST_CASE("Grant renewal includes position on the issued edge", "[rolling-base]"
     CHECK(window.remaining_time(std::span(issued).last(1), before_center) == 2'700);
 }
 
+TEST_CASE("A moving robot can renew from the last released edge without asking", "[last-edge-base]") {
+    Graph g;
+    g.nodes.resize(3);
+    g.edges = {{"AB", 0, 1, 4}, {"BC", 1, 2, 12}};
+    const GrantWindow window(g, 1.0);
+    constexpr std::array issued{0U, 1U};
+    const auto edges = std::span(issued);
+
+    // B подтверждён в state. Для бюджета считаем всё ребро B–C.
+    CHECK(window.state_renewal_time(edges.last(1), false) == 12'000);
+
+    // Пока до границы два ребра, ранняя выдача требует явного запроса.
+    CHECK_FALSE(window.state_renewal_time(edges, false));
+    CHECK(window.state_renewal_time(edges, true) == 16'000);
+
+    // Робот у границы обрабатывается обычной веткой продления из остановки.
+    CHECK_FALSE(window.state_renewal_time(edges.last(0), false));
+    CHECK_FALSE(window.state_renewal_time(edges.last(0), true));
+}
+
 TEST_CASE("A robot gets to clear the crossing before the other robot arrives", "[intersection-order]") {
     Graph graph;
     graph.nodes.resize(5);
