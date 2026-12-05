@@ -8,6 +8,7 @@ from urllib.request import urlopen
 import pytest
 
 from test_move_restart_stand import wait
+from test_multi_release_forecast_stand import add_free_robot
 from test_sipp_detour_stand import SippStand
 
 
@@ -79,6 +80,51 @@ def test_passing_pocket(tmp_path):
         grant = next(i for i, (kind, msg) in enumerate(events) if kind == "order"
                      and msg["orderId"] == peer and "J" in released(msg))
         assert clear < grant
+
+
+def test_opposing_grants_resume_after_the_corridor_clears(tmp_path):
+    # The long outside route between L and R passes through both entrances.
+    # Both original routes therefore use LX and XR in opposite directions.
+    points = {"L": (1, 4), "J": (3, 4), "X": (5, 4), "K": (7, 4),
+              "R": (9, 4), "P": (5, 9), "H": (1, 1), "E": (5, 7)}
+    roads = ("LJ", "JX", "XK", "KR", "LP", "PR", "LH", "XE")
+    edges = [edge for road in roads for edge in (road, road[::-1])]
+    with ExitStack() as stack:
+        stand = SippStand(stack, tmp_path)
+        stand.prepare((points, edges), lead_start="L", peer_start="R")
+        add_free_robot(stand)
+        stand.place("E", "X")
+        create(stand, LEFT, "A", "L", "K")
+        create(stand, RIGHT, "D", "R", "J", "H")
+
+        for mission, node in ((LEFT, "L"), (RIGHT, "R")):
+            state = stand.wire.state(stand.mark, lambda msg: msg["orderId"] == mission + "-s1"
+                                     and msg.get("newBaseRequest") and not msg["driving"],
+                                     f"{mission} waiting at {node}")
+            assert state["lastNodeId"] == node
+            assert "X" in {item["nodeId"] for item in state["nodeStates"] if not item["released"]}
+        mark = len(stand.events())
+        stand.place("E", "E")
+
+        wait(lambda: stand.sealed(LEFT) and stand.sealed(RIGHT),
+             "both missions complete after the shared section is clear", 90)
+        stand.broker_barrier()
+        orders = {LEFT + "-s1", RIGHT + "-s1", RIGHT + "-s2"}
+        held, progress = {}, {}
+        assert "reserved deadlock maneuver" in (tmp_path / "control.log").read_text()
+        for kind, msg in stand.events()[mark:]:
+            order = msg["orderId"]
+            if order not in orders:
+                continue
+            if kind == "state":
+                progress[order] = msg["lastNodeSequenceId"]
+            elif kind == "order":
+                held[order] = [edge for edge in msg["edges"] if edge["released"]]
+            active = {order_id: {''.join(sorted(edge["edgeId"])) for edge in released_edges
+                                 if edge["sequenceId"] > progress.get(order_id, 0)}
+                      for order_id, released_edges in held.items()}
+            assert active.get(LEFT + "-s1", set()).isdisjoint(
+                active.get(RIGHT + "-s1", set()) | active.get(RIGHT + "-s2", set()))
 
 
 def test_corridor_without_pocket(tmp_path):

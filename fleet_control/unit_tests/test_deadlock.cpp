@@ -92,3 +92,41 @@ TEST_CASE("The first deadlock maneuver reserves only the passage to the pocket",
         CHECK_FALSE(plan_deadlock_move(graph, 1.0, gate, occupants, held, pair));
     }
 }
+
+TEST_CASE("Opposing missions can clear the corridor and retain a way to the next goal", "[traffic-deadlock]") {
+    constexpr std::uint32_t L = 0, J = 1, X = 2, K = 3, R = 4, P = 5, H = 6;
+    Graph graph{.map_id = "map", .version = 1};
+    graph.nodes.resize(7);
+    for (std::uint32_t i = 0; i < graph.nodes.size(); ++i) {
+        graph.nodes[i].id = std::to_string(i);
+        graph.node_index.emplace(graph.nodes[i].id, i);
+    }
+    // L–J–X–K–R is the shared corridor. L–P–R is the bypass, L–H the next step.
+    for (const auto& [from, to] : std::array<std::pair<std::uint32_t, std::uint32_t>, 7>{{
+             {L, J}, {J, X}, {X, K}, {K, R}, {L, P}, {P, R}, {L, H}}}) {
+        const auto length = from == P || to == P ? 8.0 : 2.0;
+        graph.edges.push_back({std::to_string(graph.edges.size()), from, to, length});
+        graph.edges.push_back({std::to_string(graph.edges.size()), to, from, length});
+    }
+
+    const std::array<ProtectedRoute, 2> held{{
+        {"A", "a/s1", "map", 1, {L}, {}, 0}, {"B", "b/s1", "map", 1, {R}, {}, 0}}};
+    std::vector<TrafficOccupant> occupants{{"A", "map", "0", true, true},
+                                           {"B", "map", "4", true, true}};
+    const auto can_wait = [](auto) { return false; };
+    const std::array<DeadlockRequest, 2> pair{{
+        {held[0], K, 1, 500, can_wait}, {held[1], J, 1, 0, can_wait, H}}};
+    const FixedRouteGate gate;
+
+    SECTION("A can use the corridor while B waits and can later use the bypass") {
+        const auto move = plan_deadlock_move(graph, 1.0, gate, occupants, held, pair);
+        REQUIRE(move);
+        CHECK(move->participant == 0);
+        CHECK(move->grant_edges == 3);
+        CHECK((move->route.nodes == std::vector<std::uint32_t>{L, J, X, K}));
+    }
+    SECTION("A permanent occupation of the next goal prevents the maneuver") {
+        occupants.push_back({"parked", "map", "6", true, false});
+        CHECK_FALSE(plan_deadlock_move(graph, 1.0, gate, occupants, held, pair));
+    }
+}

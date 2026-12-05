@@ -22,6 +22,7 @@ struct DeadlockRequest {
     std::uint32_t priority;
     std::uint64_t wait_ms;
     FixedRouteGate::CanWait can_wait;
+    std::optional<std::uint32_t> next_goal = std::nullopt;
 };
 
 struct DeadlockMove {

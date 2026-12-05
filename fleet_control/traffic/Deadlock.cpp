@@ -73,9 +73,30 @@ std::optional<DeadlockMove> plan_deadlock_move(
         if (table.try_replace(other++, reserved)) return std::nullopt;
     }
 
+    constexpr std::size_t max_expansions = 4'000;
     const TrafficCoordinator coordinator(graph, speed);
-    const auto result = coordinator.replan(table, now, requests, {.max_expansions = 4'000});
+    const auto result = coordinator.replan(table, now, requests, {.max_expansions = max_expansions});
     if (result.status != CoordinationStatus::Accepted) return std::nullopt;
+
+    if (pair[0].next_goal || pair[1].next_goal) {
+        // После прибытия обоих их цели считаются занятыми. Проверяем, что
+        // из промежуточной цели есть путь к следующему шагу и в этом снимке.
+        Time settled = now;
+        for (const auto& plan : result.plans)
+            settled = std::max(settled, plan.path.visits.back().arrival);
+
+        const SippPlanner planner(graph, speed);
+        auto budget = max_expansions - result.expanded;
+        for (const auto& plan : result.plans) {
+            const auto& request = pair[plan.robot];
+            if (!request.next_goal) continue;
+            if (budget == 0) return std::nullopt;
+            const auto exit = planner.search(table, {plan.robot, request.goal, {*request.next_goal},
+                                                     settled, settled + window, budget});
+            if (exit.status != SippStatus::Found) return std::nullopt;
+            budget -= exit.expanded;
+        }
+    }
 
     for (const auto& plan : result.plans) {
         const auto& path = plan.path;

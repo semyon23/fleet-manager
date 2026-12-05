@@ -2289,6 +2289,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 std::uint32_t goal;
                 std::string reason;
                 bool can_replace_tail;
+                bool opposing_stop = false;
             };
             std::vector<BlockedGrant> blocked;
             std::vector<traffic::TrafficDependency> dependencies;
@@ -2440,6 +2441,32 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 auto grant_edges = timed->grant_window.limit(
                     next_nodes.first(clear + 1), next_edges.first(clear), remaining, can_wait, can_stop);
                 if (!grant_edges) {
+                    // Два подтверждённо остановившихся робота могут ждать друг
+                    // друга из-за встречных заявок на пока свободный участок.
+                    if (at_boundary) {
+                        std::string_view blocker;
+                        // Включаем ребро после последней допустимой точки.
+                        for (std::size_t i = 0; i < std::min(next_edges.size(), clear + 1); ++i) {
+                            const auto lane = opposite(i);
+                            if (!lane.shared) continue;
+                            const auto* peer = lane.peer;
+                            if (!peer || !peer->mission->current_step ||
+                                peer->step != static_cast<std::size_t>(*peer->mission->current_step) ||
+                                extensions_.contains(peer->mission->id) ||
+                                (!blocker.empty() && blocker != peer->mission->robot_id)) {
+                                blocker = {};
+                                break;
+                            }
+                            blocker = peer->mission->robot_id;
+                        }
+                        if (inventory.contains(blocker)) {
+                            plan.grant_block.denied(traffic::GrantClock::now());
+                            blocked.push_back({candidate, wanted.nodes.back(),
+                                std::format("no grant boundary on the opposing route of robot {}", blocker),
+                                true, true});
+                            dependencies.push_back({mission->robot_id, blocker});
+                        }
+                    }
                     if (first_denied_stop) {
                         const auto index = *first_denied_stop;
                         stop_admitted(*mission, plan, step, next_nodes[index], index + 1 == next_nodes.size());
@@ -2546,17 +2573,25 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const auto& a = blocked[cycle[0]];
                 const auto& b = blocked[cycle[1]];
                 if (!a.can_replace_tail || !b.can_replace_tail ||
+                    extensions_.contains(a.candidate.mission->id) || extensions_.contains(b.candidate.mission->id) ||
                     a.candidate.mission->map_id != b.candidate.mission->map_id) continue;
                 const auto* graph = maps_.find(a.candidate.mission->map_id);
                 const auto* timed = maps_.timed_detour(graph->map_id);
                 if (!passages) passages.emplace(traffic_passages(active));
                 const auto request = [&](const BlockedGrant& wait) {
                     const auto* mission = wait.candidate.mission;
+                    std::optional<std::uint32_t> next_goal;
+                    if (a.opposing_stop || b.opposing_stop) {
+                        const auto& plan = *wait.candidate.plan;
+                        const auto next = next_moving_step(plan, wait.candidate.step);
+                        if (next < plan.routes.size())
+                            next_goal = graph->find_node(plan.routes[next].back()).value();
+                    }
                     return traffic::DeadlockRequest{traffic_routes_.at(mission->robot_id), wait.goal,
                         mission->priority, wait.candidate.rank.wait_ms, [&, mission](auto node) {
                             return !timed->grant_window.inside_corridor(node) &&
                                 passages->can_wait(mission->map_id, graph->nodes[node].id, mission->robot_id);
-                        }};
+                        }, next_goal};
                 };
                 const auto ids = std::minmax(a.candidate.mission->robot_id, b.candidate.mission->robot_id);
                 if (!deadlock_retry_.try_emplace({ids.first, ids.second}, tick + std::chrono::seconds(2)).second)
