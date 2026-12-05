@@ -8,6 +8,10 @@
 
 namespace traffic {
 
+namespace {
+constexpr Time crossing_margin = 3'000;
+}
+
 GrantWindow::GrantWindow(const Graph& graph, double default_speed)
     : outgoing_(graph.nodes.size()), corridor_nodes_(graph.nodes.size()) {
     durations_.reserve(graph.edges.size());
@@ -58,6 +62,11 @@ std::optional<Time> GrantWindow::state_renewal_time(std::span<const std::uint32_
     return remaining_time(edges, {.observed_at = 0, .remaining_fraction = 1.0});
 }
 
+bool GrantWindow::clears_before_future_step(std::span<const std::uint32_t> edges, Time to_future_step) const {
+    return !edges.empty() && to_future_step >= crossing_margin && to_future_step < kForever &&
+        remaining_time(edges, {0, 1.0}) <= to_future_step - crossing_margin;
+}
+
 std::optional<IntersectionOrder> GrantWindow::intersection_order(
     const IntersectionApproach& first, const IntersectionApproach& other,
     const std::function<bool(std::size_t)>& can_clear) const {
@@ -88,7 +97,6 @@ std::optional<IntersectionOrder> GrantWindow::intersection_order(
         return std::nullopt;
 
     constexpr Time horizon = 45'000;
-    constexpr Time margin = 3'000;
     constexpr ForecastProgress full_edge{0, 1.0};
     const auto entry = remaining_time(first.edges.first(junction_index), full_edge);
     if (first.to_boundary > horizon || other.to_boundary > horizon || entry > horizon - first.to_boundary)
@@ -96,7 +104,7 @@ std::optional<IntersectionOrder> GrantWindow::intersection_order(
     const auto arrival = first.to_boundary + entry;
     // Для одного узла сохраняем прежний запас. На встречном участке
     // уступающий остаётся перед входом, поэтому сравниваем оба ожидания.
-    const auto budget = (opposing ? horizon : arrival - margin) - other.to_boundary;
+    const auto budget = (opposing ? horizon : arrival - crossing_margin) - other.to_boundary;
 
     for (auto index = other_end + 1; index < other.nodes.size(); ++index) {
         const auto drive = remaining_time(other.edges.first(index), full_edge);

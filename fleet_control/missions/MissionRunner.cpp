@@ -2426,11 +2426,25 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     return opposing_lane(opposing, graph->map_id, graph->nodes[next_nodes[edge]].id,
                                          graph->nodes[next_nodes[edge + 1]].id, mission->robot_id);
                 };
+                const auto distant_opponent = [&]() -> const GrantCandidate* {
+                    // Сравниваем только полный проезд до цели от подтверждённой остановки.
+                    if (!at_boundary || detour || clear != next_edges.size() ||
+                        clear > traffic::GrantWindow::intersection_lookahead) return nullptr;
+                    const auto* peer = opposite(clear - 1).peer;
+                    if (!peer || !clears_before_next_step(*graph, *timed, *peer, next_edges, now)) return nullptr;
+                    for (std::size_t i = 0; i + 1 < clear; ++i) {
+                        const auto lane = opposite(i);
+                        if (lane.shared && (!lane.peer || lane.peer->mission != peer->mission ||
+                            lane.peer->step != peer->step)) return nullptr;
+                    }
+                    return peer;
+                }();
                 std::optional<std::size_t> first_denied_stop;
                 const auto can_stop = [&](std::size_t index) {
                     // Берём соседей из полного маршрута, даже когда свободный
                     // резерв заканчивается прямо перед занятым ребром.
-                    if ((index > 0 && opposite(index - 1).shared) ||
+                    const bool clears_first = distant_opponent && index == clear;
+                    if ((!clears_first && index > 0 && opposite(index - 1).shared) ||
                         (index < next_edges.size() && opposite(index).shared)) return false;
                     const bool admitted = stop_admitted(*mission, plan, step, next_nodes[index],
                                                         index + 1 == next_nodes.size(), false);
@@ -2500,6 +2514,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                             if (other) peer = &ordered[*other];
                         }
                         if (!peer || peer->rank.score < candidate.rank.score) continue;
+                        // Для полной выдачи уже сравнили её длительность с подходом этого соседа.
+                        if (distant_opponent && grant_edges == clear &&
+                            peer->mission == distant_opponent->mission && peer->step == distant_opponent->step)
+                            continue;
 
                         // Уступающий ждёт перед общим участком или остаётся на прежней границе.
                         auto wait_at = index - 1;

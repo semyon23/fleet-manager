@@ -5,6 +5,7 @@ from contextlib import ExitStack
 
 import pytest
 
+from test_deadlock_stand import create, released
 from test_intersection_order_stand import crossing_grant, map_layout
 from test_move_restart_stand import wait
 from test_multi_release_forecast_stand import add_free_robot
@@ -120,3 +121,39 @@ def test_new_opposing_request_waits_for_the_older_request(tmp_path):
         third = enter(events, THIRD)
         assert far is not None and third is not None
         assert request < at_exit(events, NEAR, "Y") < far < at_exit(events, FAR, "Z") < third
+
+
+@pytest.mark.parametrize("distant", [True, False], ids=["far", "near"])
+def test_future_opposing_step_depends_on_approach_time(distant, tmp_path):
+    lead, peer = "current-passage", "future-opposing-step"
+    points = {"A": (2, 8), "L": (5, 8), "M": (8, 8), "R": (11, 8),
+              "C": (11, 11), "S": (11, 43 if distant else 17),
+              "Y": (5, 4), "H": (20, 4)}
+    # C–R–M–L–Y is the short opposing route. C–H–Y stays available if A ends at R.
+    layout_doc = map_layout(points, ("AL", "LM", "MR", "SC", "CR", "LY", "CH", "HY"),
+                            460, 960)
+    with ExitStack() as stack:
+        stand = SippStand(stack, tmp_path)
+        stand.prepare(lead_start="A", peer_start="S", layout=layout_doc)
+        create(stand, peer, "D", "C", "Y")
+        stand.state("D", peer, lambda state: state["orderUpdateId"] == 1 and state["driving"]
+                    and state["lastNodeId"] == "S", "D is driving to C on its first step")
+        create(stand, lead, "A", "R")
+
+        wait(lambda: stand.sealed(lead) and stand.sealed(peer), "both original missions completed", 110)
+        stand.broker_barrier()
+        events = stand.events()
+        lead_grant = crossing_grant(events, lead, "M")
+        peer_grant = crossing_grant(events, peer, "M", step="s1")
+        assert lead_grant is not None
+        lead_start = next(i + 1 for i, (kind, msg) in enumerate(events) if kind == "order"
+                          and msg["orderId"] == lead + "-s0")
+        peer_first_step_end = at_exit(events, peer, "C")
+        assert lead_start < peer_first_step_end
+        if distant:
+            assert released(events[lead_grant - 1][1]) == ["A", "L", "M", "R"]
+            assert lead_grant < at_exit(events, lead, "R") < peer_first_step_end
+            assert peer_grant is None
+        else:
+            assert peer_grant is not None
+            assert peer_first_step_end < peer_grant < at_exit(events, peer, "L", "s1") < lead_grant

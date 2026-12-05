@@ -235,6 +235,9 @@ private:
                                        std::span<const GrantCandidate> ordered);
     static OpposingLane opposing_lane(const OpposingRequests& requests, std::string_view map,
                                       std::string_view from, std::string_view to, std::string_view robot);
+    bool clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,
+                                 const GrantCandidate& peer, std::span<const std::uint32_t> edges,
+                                 std::int64_t now) const;
     std::optional<IntersectionDecision> admit_intersection_first(
         const Graph& graph, const traffic::TimedDetourPlanner& planner,
         const GrantCandidate& first, const GrantCandidate& peer,

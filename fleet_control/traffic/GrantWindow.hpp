@@ -51,6 +51,8 @@ public:
     std::optional<Time> state_renewal_time(std::span<const std::uint32_t> edges,
                                            bool base_requested) const;
 
+    bool clears_before_future_step(std::span<const std::uint32_t> edges, Time to_future_step) const;
+
     // Сравниваем один перекрёсток или непрерывный участок, который роботы
     // проходят навстречу. can_clear проверяет допуск до узла за всем участком.
     std::optional<IntersectionOrder> intersection_order(

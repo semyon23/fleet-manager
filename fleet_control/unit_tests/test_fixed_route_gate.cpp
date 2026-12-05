@@ -292,6 +292,21 @@ TEST_CASE("Opposing routes clear the entire common section", "[opposing-passage]
     }
 }
 
+TEST_CASE("A grant clears the route only with time to spare before the future step", "[opposing-passage]") {
+    Graph graph;
+    graph.nodes.resize(4);
+    graph.edges = {{"AL", 0, 1, 3}, {"LM", 1, 2, 4}, {"MR", 2, 3, 5}};
+    const GrantWindow window(graph, 1.0);
+    constexpr std::array edges{0U, 1U, 2U};
+
+    // Проверяем время до конца всей выдачи, включая вход и выезд.
+    CHECK(window.clears_before_future_step(edges, 25'000));
+    CHECK(window.clears_before_future_step(edges, 15'000));
+    CHECK_FALSE(window.clears_before_future_step(edges, 14'999));
+    CHECK_FALSE(window.clears_before_future_step(edges, 5'000));
+    CHECK_FALSE(window.clears_before_future_step({}, 25'000));
+}
+
 TEST_CASE("Crossing order compares the waits of connected robots", "[intersection-order]") {
     Graph graph;
     graph.nodes.resize(4);

@@ -59,9 +59,29 @@ MissionRunner::OpposingLane MissionRunner::opposing_lane(
         const auto& entry = it->second;
         if (entry.mission->robot_id == robot) continue;
         if (peer && entry.mission->robot_id != peer->mission->robot_id) return {true, nullptr};
-        peer = &entry;
+        // Если соседу нужно то же ребро на обоих шагах, учитываем текущий.
+        if (!peer || (entry.mission->current_step &&
+            entry.step == static_cast<std::size_t>(*entry.mission->current_step))) peer = &entry;
     }
     return {peer != nullptr, peer};
+}
+
+bool MissionRunner::clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,
+                                            const GrantCandidate& peer, std::span<const std::uint32_t> edges,
+                                            std::int64_t now) const {
+    const auto& mission = *peer.mission;
+    if (!mission.current_step || peer.step != static_cast<std::size_t>(*mission.current_step) + 1 ||
+        extensions_.contains(mission.id)) return false;
+    const auto& base = traffic_routes_.at(mission.robot_id);
+    const auto motion = detour_observation(graph, base, planner.forecast, now).progress;
+    if (!motion || motion->confirmed_edges != base.edges.size() - base.reached) return false;
+
+    // Считаем до начала следующего шага, даже если его общий участок дальше.
+    // За время между кадром и расчётом сосед мог уже успеть подъехать ближе.
+    const auto approach = planner.grant_window.remaining_time(std::span(base.edges).subspan(base.reached), *motion);
+    const auto age = traffic::DetourTiming::now - motion->observed_at;
+    return approach < traffic::kForever && age >= 0 &&
+        planner.grant_window.clears_before_future_step(edges, approach - age);
 }
 
 std::optional<std::vector<traffic::IntersectionDependency>> MissionRunner::intersection_dependencies(
