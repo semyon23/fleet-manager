@@ -62,6 +62,9 @@ namespace traffic {
         std::optional<DetourWait> wait;
         // Владелец первого занятого ресурса исходного пути.
         std::string blocking_robot;
+        // Свободный префикс перед первым занятым ресурсом до выбора остановки.
+        std::size_t free_nodes = 0;
+        bool first_approach = false;  // Разрешение только на подъезд к первому перекрёстку.
     };
 
     // All possibly issued step bases from one verified mission/attempt.
@@ -116,6 +119,13 @@ namespace traffic {
     public:
         using CanWait = std::function<bool(std::uint32_t)>;
 
+        // Пробуем подъезд после отказа в обычном продлении. Индекс для
+        // can_stop отсчитывается от начала всего пути wanted.
+        static std::size_t following_approach(
+            const GateResult& denied, const ProtectedRoute& wanted, const ProtectedRoute& current,
+            std::span<const ProtectedRoute> routes, const GrantWindow& window,
+            const std::function<bool(std::size_t)>& can_stop);
+
         GateResult check(
             const Graph& graph,
             std::span<const TrafficOccupant> occupants,
@@ -135,6 +145,7 @@ namespace traffic {
         // Пока робот подтверждает новый шаг, разрешается только целиком свободный путь.
         // Подъезд может закончиться внутри коридора перед занятым узлом,
         // если timing подтверждает выезд владельца через другую ветку.
+        // stage_first_base ограничивает первую выдачу движения по выбранному пути.
         GateResult plan_extension(
             const Graph& graph,
             std::span<const TrafficOccupant> occupants,
@@ -144,7 +155,10 @@ namespace traffic {
             routing::Router* detour_router = nullptr,
             const DetourTiming* timing = nullptr,
             bool wait_for_step_confirmation = false,
-            const GrantWindow* grant_window = nullptr) const;
+            const GrantWindow* grant_window = nullptr,
+            bool stage_first_base = false,
+            // Проверка попутной остановки за пересечением по абсолютному индексу в wanted.
+            const std::function<bool(std::size_t)>& following_stop = {}) const;
 
     private:
         GateResult check_impl(

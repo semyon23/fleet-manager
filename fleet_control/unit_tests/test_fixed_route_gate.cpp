@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <array>
 #include <numbers>
@@ -8,6 +9,7 @@
 #include "traffic/AssignmentTraffic.hpp"
 #include "traffic/GrantWait.hpp"
 #include "traffic/GrantWindow.hpp"
+#include "traffic/GroupPassage.hpp"
 #include "traffic/IntersectionRequests.hpp"
 #include "traffic/TrafficPassages.hpp"
 namespace {
@@ -143,6 +145,171 @@ TEST_CASE("A grant ends at a usable stop and protects the exit of a corridor", "
         CHECK(window.limit(remaining_nodes, remaining_edges, 0,
                            [](auto) { return true; }, can_stop) == 0);
     }
+}
+
+TEST_CASE("First base uses distinct roads and the last usable approach node", "[first-junction-base]") {
+    Graph g;
+    g.nodes.resize(8);
+    // Маршрут A–B–C–X–D. У B есть обратное и параллельное ребро.
+    // Боковая дорога у X может быть только въездом или только выездом.
+    g.edges = {{"AB", 0, 1, 1}, {"BC", 1, 2, 1}, {"CX", 2, 3, 1}, {"XD", 3, 4, 1},
+               {"BA", 1, 0, 1}, {"BC2", 1, 2, 1}, {"BB", 1, 1, 1}, {"DY", 4, 6, 1},
+               {"YZ", 6, 7, 1}, {"PY", 5, 6, 1}};
+    if (GENERATE(false, true)) g.edges.push_back({"PX", 5, 3, 1});
+    else g.edges.push_back({"XP", 3, 5, 1});
+    const GrantWindow window(g, 1.0);
+    constexpr std::array path{0U, 1U, 2U, 3U, 4U, 6U};
+    const auto all = [](std::size_t) { return true; };
+    const auto end = window.approach_end(path);
+    REQUIRE(end == 2);
+    CHECK(GrantWindow::last_usable_stop(*end, all) == 2);
+    CHECK(GrantWindow::last_usable_stop(*end, [](auto i) { return i != 2; }) == 1);
+    CHECK(GrantWindow::last_usable_stop(*end, [](auto) { return false; }) == 0);
+    CHECK(GrantWindow::last_usable_stop(0, all) == 0);
+    CHECK_FALSE(window.approach_end(std::span(path).first(3))); // цель в C
+    CHECK_FALSE(window.approach_end(std::span(path).subspan(2))); // старт в C
+    CHECK(window.approach_end(std::span(path).first(4)) == 2); // цель в X
+    CHECK(window.approach_end(std::span(path).subspan(3)) == 1); // из X до D перед Y
+}
+
+TEST_CASE("First movement respects a parked robot and the installed base", "[first-junction-base]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"B"}, {"C"}, {"X"}, {"D"}, {"P"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i) g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"AB", 0, 1, 1}, {"BC", 1, 2, 1}, {"CX", 2, 3, 1}, {"XD", 3, 4, 1},
+               {"BA", 1, 0, 1}, {"CB", 2, 1, 1}, {"XC", 3, 2, 1}, {"PX", 5, 3, 1}};
+    const GrantWindow window(g, 1.0);
+    ProtectedRoute wanted{"r", "m/s0", "test", 1, {0, 1, 2, 3, 4}, {0, 1, 2, 3}, 0};
+    std::array held{ProtectedRoute{"r", "m/s0", "test", 1, {0}, {}, 0}};
+    std::vector<TrafficOccupant> fleet{{"r", "test", "A", true, true}};
+    const auto yes = [](auto) { return true; };
+    const auto plan = [&](const auto& stop) {
+        return FixedRouteGate{}.plan_extension(g, fleet, held, wanted, stop, nullptr,
+                                               nullptr, false, &window, true);
+    };
+    SECTION("a free crossing remains in the horizon") {
+        const auto grant = plan(yes);
+        REQUIRE(grant.granted);
+        CHECK(grant.first_approach);
+        CHECK(grant.released_nodes == 3);
+    }
+    SECTION("C is occupied, so B is the last reachable node") {
+        fleet.push_back({"peer", "test", "C", true, false});
+        const auto grant = plan(yes);
+        REQUIRE(grant.granted);
+        CHECK(grant.released_nodes == 2);
+        CHECK_FALSE(plan([](auto) { return false; }).granted);
+    }
+    SECTION("later extensions retain their installed prefix") {
+        held.front().nodes.push_back(1);
+        held.front().edges.push_back(0);
+        const auto grant = plan(yes);
+        CHECK_FALSE(grant.first_approach);
+        CHECK(grant.released_nodes == wanted.nodes.size());
+    }
+    SECTION("use the crossing on the chosen detour") {
+        g.edges.push_back({"AP", 0, 5, 1}); // B занят. Объезд идёт через P к X.
+        const GrantWindow detour_window(g, 1.0);
+        routing::Router router(g, 1.0);
+        fleet.push_back({"peer", "test", "B", true, false});
+        const auto grant = FixedRouteGate{}.plan_extension(g, fleet, held, wanted, yes,
+            &router, nullptr, false, &detour_window, true);
+        REQUIRE(grant.granted);
+        REQUIRE(grant.detour);
+        CHECK(grant.detour->nodes == std::vector<std::uint32_t>{0, 5, 3, 4});
+        CHECK(grant.released_nodes == 2); // A–P выдано. X–D остаётся в horizon.
+    }
+}
+
+TEST_CASE("A crossing needs an exit before the next independent junction", "[junction-passage]") {
+    Graph g;
+    g.nodes.resize(9);
+    // B–C–X–D–Y–G. Боковые въезды в X и Y односторонние.
+    g.edges = {{"BC",0,1,1}, {"CX",1,2,1}, {"XD",2,3,1}, {"DY",3,4,1},
+               {"YG",4,5,1}, {"PX",6,2,1}, {"QY",7,4,1}};
+    const GrantWindow w(g, 1.0);
+    constexpr std::array path{0U,1U,2U,3U,4U,5U};
+    const auto p = std::span(path);
+    const auto yes = [](auto) { return true; };
+    CHECK(w.junction_end(p.first(1), p, 5, true, yes) == 1);          // До C.
+    CHECK(w.junction_end(p.first(2), p.subspan(1), 4, true, yes) == 2); // Через X до D.
+    CHECK(w.junction_end(p.first(2), p.subspan(1), 1, true, yes) == 0); // Выход занят.
+    CHECK(w.junction_end(p.first(2), p.subspan(1), 4, true,
+                         [](auto i) { return i != 2; }) == 0); // За Y не ищем.
+    CHECK(w.junction_end(p.subspan(2,2), p.subspan(3), 2, true, yes) == 0); // state ещё в X.
+    CHECK(w.junction_end(p.subspan(3,1), p.subspan(3), 2, true, yes) == 2); // state уже в D.
+    CHECK(w.junction_end(p.first(2), p.subspan(1,2), 1, false, yes) == 0); // Обрезанная выдача.
+    CHECK(w.junction_end(p.first(2), p.subspan(1,2), 1, true, yes) == 1);  // Настоящая цель X.
+    CHECK_FALSE(w.junction_end(p.first(1), p.first(2), 1, true, yes).has_value());
+
+    auto two_exits = g;
+    two_exits.edges[3].to = 8; // Теперь между D и Y есть ещё одна обычная точка T.
+    two_exits.edges.push_back({"TY",8,4,1});
+    const GrantWindow longer(two_exits, 1.0);
+    constexpr std::array via{1U,2U,3U,8U,4U,5U};
+    CHECK(longer.junction_end(p.first(2), via, 4, true, [](auto i) { return i != 2; }) == 3);
+
+    // D тоже стал пересечением. Между X, D и Y больше негде ждать.
+    g.edges.push_back({"TD",8,3,1});
+    const GrantWindow cluster(g, 1.0);
+    CHECK(cluster.junction_end(p.first(2), p.subspan(1), 4, true, yes) == 4);
+    CHECK(cluster.junction_end(p.first(2), p.subspan(1), 3, true, yes) == 0);
+}
+
+TEST_CASE("Only ready contenders at a shared junction change order", "[junction-passage]") {
+    std::vector<JunctionBid> bids{
+        {"map", {2,3}, {20'000, 2'000, {1,0}, true}},
+        {"other-map", {3}, {0, 1'000, {1,0}, true}},
+        {"map", {3}, {0, 2'000, {1,0}, true}},
+        {"map", {}, {}}};
+    CHECK(junction_order(bids) == std::vector<std::size_t>{2,1,0,3});
+    // При одинаковом времени проезда выбираем по приоритету, затем по ожиданию.
+    bids[0].timing.entry = 0;
+    bids[0].timing.rank = {2,0};
+    CHECK(junction_order(bids).front() == 0);
+    bids[2].timing.rank = {2,5'000};
+    CHECK(junction_order(bids).front() == 2);
+    // Маршруты 0 и 4 связаны через 2, хотя въезжают с разных сторон.
+    bids[2].junctions = {3,4};
+    bids.push_back({"map", {4}, {0, 2'000, {3,0}, true}});
+    CHECK(junction_order(bids) == std::vector<std::size_t>{4,1,0,3,2});
+    // Семь претендентов сохраняют исходную очередь без перебора перестановок.
+    const auto same = bids.front();
+    bids.assign(7, same);
+    CHECK(junction_order(bids) == std::vector<std::size_t>{0,1,2,3,4,5,6});
+}
+
+TEST_CASE("A blocked later junction does not hide a free exit", "[junction-passage]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"C"},{"X"},{"D"},{"Y"},{"G"},{"P"},{"Q"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i) g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"CX",0,1,1},{"XD",1,2,1},{"DY",2,3,1},{"YG",3,4,1},
+               {"DX",2,1,1},{"YD",3,2,1},{"PX",5,1,1},{"QY",6,3,1}};
+    const GrantWindow w(g, 1.0);
+    const std::array held{route("A",0)};
+    const ProtectedRoute wanted{"A","A/s0","test",1,{0,1,2,3,4},{0,1,2,3},0};
+    const std::vector<TrafficOccupant> fleet{{"A","test","C",true,true},{"peer","test","Y",true,false}};
+    const auto grant = FixedRouteGate{}.plan_extension(g, fleet, held, wanted,
+        [](auto) { return true; }, nullptr, nullptr, false, &w, true, [](auto) { return false; });
+    REQUIRE(grant.granted);
+    CHECK(grant.released_nodes == 3); // C–X–D, хотя Y занят.
+}
+
+TEST_CASE("A group can share a future exit only in one direction", "[junction-passage]") {
+    TrafficPassages paths;
+    using Part = TrafficPassages::Part;
+    for (auto robot : {"A","B","C","D"})
+        paths.add("map","exit",robot,Part::UnreleasedTail,{"X","Y"});
+    CHECK(paths.can_wait_following("map","exit","A",{"X","Y"}));
+    CHECK_FALSE(paths.can_wait("map","exit","A"));
+    CHECK_FALSE(paths.can_wait_following("map","exit","A",{"Y","X"}));
+    if (GENERATE(false,true)) paths.add("map","exit","E",Part::Retained);
+    else paths.add("map","exit","E",Part::UnreleasedTail,{"Y","X"});
+    CHECK_FALSE(paths.can_wait_following("map","exit","A",{"X","Y"}));
 }
 
 TEST_CASE("Grant renewal includes position on the issued edge", "[rolling-base]") {
@@ -373,6 +540,80 @@ TEST_CASE("A detour removes only the abandoned claim on the crossing exit", "[in
         passages.add("other", "n005", "amr-02", Part::Retained);
         CHECK(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
         CHECK_FALSE(passages.can_wait("other", "n005", "amr-04", "amr-01"));
+    }
+}
+
+TEST_CASE("Following uses the prefix already cleared by the leader", "[following-passage]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"B"}, {"X"}, {"K"}, {"G"}, {"Y"}, {"E"}, {"Z"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i) g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"AB", 0, 1, 4}, {"BX", 1, 2, 4}, {"XK", 2, 3, 4}, {"KG", 3, 4, 4},
+               {"EB", 6, 1, 4}, {"XY", 2, 5, 2}, {"KZ", 3, 7, 4}, {"XB", 2, 1, 4},
+               {"KX", 3, 2, 4}, {"ZK", 7, 3, 4}};
+    const GrantWindow window(g, 1.0);
+    const FixedRouteGate gate;
+    const ProtectedRoute wanted{"A", "A/s0", "test", 1, {0, 1, 2, 3, 4}, {0, 1, 2, 3}, 0};
+    std::vector held{route("A", 0),
+        ProtectedRoute{"D", "D/s0", "test", 1, {1, 2, 3, 7}, {1, 2, 6}, 2}};
+    std::vector<TrafficOccupant> fleet{{"A", "test", "A", true, true},
+                                      {"D", "test", "K", false, true}};
+    using Part = TrafficPassages::Part;
+    TrafficPassages passages;
+    passages.add("test", "B", "E", Part::UnreleasedTail, {"E", "X"});
+    passages.add("test", "X", "E", Part::UnreleasedTail, {"B", "K"});
+    const auto plan = [&] {
+        return gate.plan_extension(g, fleet, held, wanted,
+            [&](auto node) { return passages.can_wait("test", g.nodes[node].id, "A"); },
+            nullptr, nullptr, false, &window);
+    };
+    const auto follow = [&] {
+        return gate.following_approach(plan(), wanted, held[0], held, window, [&](auto i) {
+            return passages.can_wait_following("test", g.nodes[wanted.nodes[i]].id, "A",
+                {g.nodes[wanted.nodes[i - 1]].id, g.nodes[wanted.nodes[i + 1]].id});
+        });
+    };
+
+    SECTION("same direction permits X past the merge at B, while K is retained") {
+        const auto denied = plan();
+        REQUIRE_FALSE(denied.granted);
+        CHECK(denied.free_nodes == 3);
+        CHECK_FALSE(passages.can_wait_following("test", "B", "A", {"A", "X"}));
+        CHECK(follow() == 2);
+        fleet[1].stationary = true;
+        // Пауза без продвижения сохраняет ту же границу.
+        CHECK(follow() == 2);
+        CHECK_FALSE(gate.check(g, fleet, held, wanted).granted);
+        held[1].reached = 3;
+        fleet[1].node = "Z";
+        CHECK(gate.check(g, fleet, held, wanted).granted);
+    }
+    SECTION("an unchanged report at X leaves only the merge available") {
+        held[1].reached = 1;
+        fleet[1].node = "X";
+        CHECK(follow() == 0);
+    }
+    SECTION("a robot that reached K from another branch is not a leader") {
+        held[1].nodes = {7, 3};
+        held[1].edges = {9};
+        held[1].reached = 1;
+        REQUIRE(plan().free_nodes == 3);
+        CHECK(follow() == 0);
+    }
+    SECTION("opposite and crossing claims keep X available to others") {
+        const TrafficPassages::Direction direction = GENERATE(
+            (TrafficPassages::Direction{"K", "B"}), (TrafficPassages::Direction{"B", "Y"}));
+        passages.add("test", "X", "F", Part::UnreleasedTail, direction);
+        CHECK(follow() == 0);
+    }
+    SECTION("an issued or later claim from the same robot is retained") {
+        passages.add("test", "X", "E", Part::Retained);
+        CHECK(follow() == 0);
+    }
+    SECTION("two different visits of the same peer cannot imply a direction") {
+        passages.add("test", "X", "E", Part::UnreleasedTail, {"Y", "B"});
+        CHECK(follow() == 0);
     }
 }
 

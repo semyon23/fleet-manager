@@ -21,7 +21,6 @@ EDGES = ["AB", "BA", "BX", "XB", "XC", "CX", "BP", "PB",
          "PQ", "QP", "QX", "XQ", "XY", "YX", "QH", "HQ"]
 PEER = "peer-at-crossing"
 DIRECT = ["B", "X", "C"]
-APPROACH = ["B", "P", "Q"]
 
 
 def create(stand, mid, robot, steps):
@@ -64,9 +63,9 @@ def test_alternative_approach(case, tmp_path):
             assert s.dbproxy.grant_committed.wait(20), "the partial grant was not journaled"
             (saved,) = s.step_grants()
             request = dp.ExtendMissionRequest.FromString(saved.command.request_proto)
-            assert request.HasField("replace_tail") and request.released_nodes == 3
+            assert request.HasField("replace_tail") and request.released_nodes == 2
             # Между записью и отправкой сосед занимает последнюю точку резерва.
-            s.place("D", "Q")
+            s.place("D", "P")
             sent, looked_up = s.fdproxy.count("ExtendMission"), s.fdproxy.count("GetMission")
             s.dbproxy.release_grant.set()
             wait(lambda: s.fdproxy.count("GetMission") >= looked_up + 2,
@@ -76,14 +75,15 @@ def test_alternative_approach(case, tmp_path):
             assert [o["orderUpdateId"] for o in orders(s)] == [0]
             s.place("D", "X")
 
-        waiting_at(s, "Q", 1)
+        waiting_at(s, "Q", 2)
         assert s.status("D").last_node_id == "X"
-        initial, partial = orders(s)
+        initial, partial, to_q = orders(s)
         assert [node["nodeId"] for node in initial["nodes"]] == DIRECT
         assert [(node["nodeId"], node["released"]) for node in partial["nodes"]] == [
-            ("B", True), ("P", True), ("Q", True), ("X", False), ("C", False)]
+            ("B", True), ("P", True), ("Q", False), ("X", False), ("C", False)]
         assert [(edge["edgeId"], edge["released"]) for edge in partial["edges"]] == [
-            ("BP", True), ("PQ", True), ("QX", False), ("XC", False)]
+            ("BP", True), ("PQ", False), ("QX", False), ("XC", False)]
+        assert [n["nodeId"] for n in to_q["nodes"] if n["released"]] == ["P", "Q"]
         assert partial["nodes"][0] == initial["nodes"][0]
 
         if case == "restart":
@@ -91,20 +91,20 @@ def test_alternative_approach(case, tmp_path):
             s.control()
             wait(lambda: s.remaining(MID, "mission_stream") == ["Q"],
                  "control recovered the issued prefix ending at Q", 30)
-            assert [o["orderUpdateId"] for o in orders(s)] == [0, 1]
+            assert [o["orderUpdateId"] for o in orders(s)] == [0, 1, 2]
 
         s.trip(PEER, "D", "Y")
         wait(lambda: s.sealed(PEER), "control confirms D's completion after it leaves X", 25)
-        finish(s, 2)
+        finish(s, 3)
         events = s.events()
         clear = next(i for i, (kind, st) in enumerate(events) if kind == "state"
                      and st["orderId"] == PEER + "-s0" and st["lastNodeId"] == "Y"
                      and not st["driving"])
         continued = next(i for i, (kind, order) in enumerate(events) if kind == "order"
-                         and order["orderId"] == ORDER_ID and order["orderUpdateId"] == 2)
+                         and order["orderId"] == ORDER_ID and order["orderUpdateId"] == 3)
         assert clear < continued
         updates = orders(s)
-        assert [o["orderUpdateId"] for o in updates] == [0, 1, 2]
+        assert [o["orderUpdateId"] for o in updates] == [0, 1, 2, 3]
         assert [n["nodeId"] for n in updates[-1]["nodes"] if n["released"]] == ["Q", "X", "C"]
         if case == "recheck":
             assert s.step_grants()[0].command.request_proto == saved.command.request_proto

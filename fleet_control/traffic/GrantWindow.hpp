@@ -46,6 +46,21 @@ public:
     // У тупиковой точки один и тот же сосед для въезда и выезда.
     std::optional<std::uint32_t> single_access(std::uint32_t node) const;
 
+    // Индекс последней точки перед первым перекрёстком впереди.
+    // Если перекрёстка нет или старт уже у въезда, отдельного подъезда нет.
+    std::optional<std::size_t> approach_end(std::span<const std::uint32_t> path) const;
+
+    bool is_junction(std::uint32_t node) const { return junctions_.at(node); }
+
+    // issued начинается в последнем подтверждённом узле, path — в конце base.
+    // clear — число свободных новых рёбер. nullopt оставляет обычное продление.
+    std::optional<std::size_t> junction_end(std::span<const std::uint32_t> issued,
+        std::span<const std::uint32_t> path, std::size_t clear, bool ends_step,
+        const std::function<bool(std::size_t)>& safe_stop) const;
+
+    // end уже ограничен свободным участком. Ноль оставляет робота на старте.
+    static std::size_t last_usable_stop(std::size_t end, const std::function<bool(std::size_t)>& can_stop);
+
     Time remaining_time(std::span<const std::uint32_t> edges,
                         const ForecastProgress& progress) const;
 
@@ -90,6 +105,7 @@ private:
     std::vector<std::vector<std::uint32_t>> outgoing_;
     std::vector<bool> corridor_nodes_;
     std::vector<bool> single_access_nodes_;
+    std::vector<bool> junctions_;
 };
 
 } // namespace traffic

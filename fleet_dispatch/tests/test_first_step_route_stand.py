@@ -127,7 +127,8 @@ def test_first_step_route(case, tmp_path):
         if case == "recheck":
             assert s.dbproxy.grant_committed.wait(20), "the first grant was not committed"
             (saved,) = s.step_grants()
-            s.place("D", "n004")
+            # n018 входит в реально записанный первый участок. n004 пока в horizon.
+            s.place("D", "n018")
             extensions = s.fdproxy.count("ExtendMission")
             checks = s.fdproxy.count("GetMission")
             s.dbproxy.release_grant.set()
@@ -143,7 +144,9 @@ def test_first_step_route(case, tmp_path):
                                         if order["orderUpdateId"] > 0), None),
                            "first moving order for s1", 20)
         assert first_grant["orderUpdateId"] == 1
-        assert [node["nodeId"] for node in first_grant["nodes"] if node["released"]] == expected
+        assert [node["nodeId"] for node in first_grant["nodes"]] == expected
+        assert [node["nodeId"] for node in first_grant["nodes"] if node["released"]] == expected[:4]
+        assert expected[3:5] == ["n018", "n006"]
 
         s.wire.state(s.mark, lambda state: state["orderId"] == ORDER_ID
                      and state["lastNodeId"] == "n001" and not state["driving"]
@@ -151,15 +154,18 @@ def test_first_step_route(case, tmp_path):
                      "A completes the second step at n001")
         s.wait_final("COMPLETED")
         s.broker_barrier()
-        initial, update = s.orders_for_step()
-        assert initial["orderUpdateId"] == 0 and update == first_grant
+        initial, *updates = s.orders_for_step()
+        assert initial["orderUpdateId"] == 0 and updates[0] == first_grant
+        assert [o["orderUpdateId"] for o in updates] == list(range(1, len(updates) + 1))
+        assert updates[-1]["nodes"][-1]["nodeId"] == "n001" and updates[-1]["nodes"][-1]["released"]
         assert [node["nodeId"] for node in initial["nodes"] if node["released"]] == ["n040"]
         assert [node["nodeId"] for node in initial["nodes"]] == STRAIGHT
-        assert initial["nodes"][0] == update["nodes"][0]
+        assert initial["nodes"][0] == first_grant["nodes"][0]
 
-        (row,) = s.step_grants()
+        (row,) = [row for row in s.step_grants() if row.command.revision == 1]
         command = dp.ExtendMissionRequest.FromString(row.command.request_proto)
         assert command.revision == 1
+        assert command.released_nodes == 4
         assert command.HasField("replace_tail") == (case == "detour")
         if case == "recheck":
             assert row.command.request_proto == saved.command.request_proto

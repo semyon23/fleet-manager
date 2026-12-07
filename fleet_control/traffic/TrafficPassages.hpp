@@ -13,14 +13,30 @@ class TrafficPassages {
 public:
     enum class Part { UnreleasedTail, Retained };
 
-    void add(std::string_view map, std::string_view node, std::string_view robot, Part part) {
+    struct Direction {
+        std::string_view from;
+        std::string_view to;
+        bool operator==(const Direction&) const = default;
+    };
+
+    void add(std::string_view map, std::string_view node, std::string_view robot, Part part,
+             Direction direction = {}) {
         auto& claims = claims_[{map, node}];
+        // Для большой очереди достаточно знать, что ВСЕ заявки относятся
+        // к одному попутному невыданному проезду. Любое отличие снимает признак.
+        if (claims.owners.front().robot.empty()) claims.common_tail = direction;
+        if (part != Part::UnreleasedTail || direction != claims.common_tail) claims.common_tail = {};
         if (claims.has_third_robot) return;
 
         for (auto& owner : claims.owners) {
-            if (owner.robot.empty() || owner.robot == robot) {
-                owner.robot = robot;
+            if (owner.robot.empty()) {
+                owner = {robot, part == Part::Retained, direction};
+                return;
+            }
+            if (owner.robot == robot) {
                 owner.retained |= part == Part::Retained;
+                // Повторный заезд с другой стороны делает узел спорным.
+                if (owner.direction != direction) owner.direction = {};
                 return;
             }
         }
@@ -40,16 +56,32 @@ public:
         });
     }
 
+    bool can_wait_following(std::string_view map, std::string_view node, std::string_view robot,
+                            Direction direction) const {
+        const auto found = claims_.find({map, node});
+        if (found == claims_.end()) return true;
+        const auto& claims = found->second;
+        if (direction.from.empty() || direction.to.empty()) return false;
+        if (claims.has_third_robot) return claims.common_tail == direction;
+        // Совпадать должны въезд и выезд. На самом слиянии ждут перед общей дорогой.
+        return std::ranges::all_of(claims.owners, [&](const auto& owner) {
+            return owner.robot.empty() || owner.robot == robot ||
+                (!owner.retained && owner.direction == direction);
+        });
+    }
+
 private:
     struct Owner {
         std::string_view robot;
         bool retained = false;
+        Direction direction;
     };
 
     struct Claims {
         // Проверка может исключить самого робота и один заменяемый хвост.
         // При трёх владельцах всегда останется чужая заявка на этот узел.
         std::array<Owner, 2> owners{};
+        Direction common_tail{};
         bool has_third_robot = false;
     };
 

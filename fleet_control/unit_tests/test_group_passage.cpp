@@ -36,3 +36,16 @@ TEST_CASE("Nearly equal passage times favour the aged request", "[group-passage]
     for (auto& request : requests) request.can_go_first = false;
     CHECK_FALSE(first_passage(requests));
 }
+
+TEST_CASE("Following compares both orders through a merge", "[following-passage]") {
+    Graph graph;
+    graph.nodes.resize(4);
+    graph.edges = {{"AX", 0, 2, 12}, {"BX", 1, 2, 2}, {"XY", 2, 3, 4}};
+    const GrantWindow window(graph, 1.0);
+    constexpr std::array a{0U, 2U, 3U}, b{1U, 2U, 3U};
+    constexpr std::array ea{0U, 2U}, eb{1U, 2U};
+    const IntersectionApproach far{a, ea, 0}, near{b, eb, 0};
+    const std::array ranks{GrantRank{1, 0}, GrantRank{1, 0}};
+    CHECK(first_following_approach(window, {far, near}, ranks) == 1);
+    CHECK(first_following_approach(window, {near, far}, ranks) == 0);
+}

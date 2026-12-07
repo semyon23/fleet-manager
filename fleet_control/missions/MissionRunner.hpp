@@ -218,7 +218,7 @@ private:
     asio::awaitable<void> send_extension(const std::string& id);
     void schedule_extension(const std::string& id, ExtensionSchedule::Time due);
     // Команда и проверенный резерв устанавливаются вместе до первого await.
-    bool queue_extension(const fms::dispatch::v1::ExtendMissionRequest& request,
+    bool queue_extension(fms::dispatch::v1::ExtendMissionRequest request,
                          traffic::ProtectedRoute reserved, traffic::GrantDecision decision);
     bool queue_detour(const Mission& mission, const Plan& plan, std::size_t step, const Graph& graph,
                       traffic::ProtectedRoute base, const routing::Route& route, std::size_t grant_edges,
@@ -232,6 +232,8 @@ private:
     bool detour_ready(const Mission& mission, const Plan& plan,
                       const fms::dispatch::v1::ExtendMissionRequest& request) const;
     traffic::TrafficPassages traffic_passages(std::span<Mission* const> active) const;
+    bool ready_to_cross(const Mission& mission, const Plan& plan, std::size_t step,
+                        const Graph& graph, const traffic::ProtectedRoute& base) const;
     OpposingRequests opposing_requests(std::span<Mission* const> active,
                                        std::span<const GrantCandidate> ordered);
     static OpposingLane opposing_lane(const OpposingRequests& requests, std::string_view map,

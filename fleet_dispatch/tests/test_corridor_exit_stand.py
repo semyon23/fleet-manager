@@ -85,7 +85,9 @@ def test_opposing_grants_are_separated(tmp_path):
         s = SippStand(stack, tmp_path)
         s.prepare(lead_start="A", peer_start="Y", layout=layout())
         s.trip(LEAD, "A", "G")
-        corridor_grant(s, LEAD, "B", ["A", "B", "C", "D"])
+        corridor_grant(s, LEAD, "B", ["A", "B", "C"])
+        # Встречная заявка поступает, когда первый робот уже получил сам выезд D.
+        wait(lambda: crossing_grant(s.events(), LEAD, "D"), "D is reserved before the opposing request")
 
         s.trip(PEER, "D", "E")
         at_waiting_node(s, "D", PEER, "Y")

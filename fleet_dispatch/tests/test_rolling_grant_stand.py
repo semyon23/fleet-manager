@@ -66,9 +66,9 @@ def test_rolling_grant(crossing, tmp_path):
         s.trip(LEAD, "A", "G")
         _, initial = wait(lambda: updates(s, LEAD), "first moving order", 20)[0]
         assert initial["orderUpdateId"] == 1
-        # M — промежуточный узел коридора. J — выход на развилку.
-        assert released(initial) == ["S", "M", "J"]
-        assert [n["nodeId"] for n in initial["nodes"] if not n["released"]] == ["X", "G"]
+        # J — первый перекрёсток. Подъезд заканчивается перед ним, в M.
+        assert released(initial) == ["S", "M"]
+        assert [n["nodeId"] for n in initial["nodes"] if not n["released"]] == ["J", "X", "G"]
 
         if crossing:
             s.trip(PEER, "D", "Y")

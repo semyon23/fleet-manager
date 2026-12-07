@@ -22,7 +22,7 @@ ORDER_ID = LEAD + "-s0"
 
 
 def long_approach(*, split=False):
-    # J has a place to wait, and D can clear X via P.
+    # J is the last ordinary node before X. D can leave X via P.
     points = {"S": (1, 5), "J": (13, 5), "X": (19, 5), "G": (23, 5),
               "H": (13, 9), "P": (19, 2)}
     approach = ("SJ",)
@@ -30,7 +30,9 @@ def long_approach(*, split=False):
         # A request at S with two released edges exercises the explicit request only.
         points["B"] = (7, 5)
         approach = ("SB", "BJ")
-    roads = approach + ("JX", "XG", "JH", "XP")
+    # X — первый перекрёсток. В варианте split до J выданы ровно два длинных
+    # ребра, поэтому ранний запрос можно отличить от продления на последнем ребре.
+    roads = approach + ("JX", "XG", "XH", "XP")
     document = layout()
     document["waypoints"] = [dict(id=node, u=round(x / .05), v=240 - round(y / .05))
                              for node, (x, y) in points.items()]

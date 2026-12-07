@@ -14,7 +14,7 @@ constexpr Time crossing_margin = 3'000;
 
 GrantWindow::GrantWindow(const Graph& graph, double default_speed)
     : outgoing_(graph.nodes.size()), corridor_nodes_(graph.nodes.size()),
-      single_access_nodes_(graph.nodes.size()) {
+      single_access_nodes_(graph.nodes.size()), junctions_(graph.nodes.size()) {
     durations_.reserve(graph.edges.size());
     for (const auto& edge : graph.edges) {
         durations_.push_back(travel_time(edge, default_speed));
@@ -27,8 +27,19 @@ GrantWindow::GrantWindow(const Graph& graph, double default_speed)
         neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
         for (auto to : neighbors) ++incoming.at(to);
     }
+    // Въезд с односторонней ветки тоже образует перекрёсток. Два направления
+    // одной дороги и параллельные рёбра к соседу считаем одной веткой.
+    std::vector<std::size_t> arms(graph.nodes.size());
+    for (std::size_t from = 0; from < outgoing_.size(); ++from) {
+        for (auto to : outgoing_[from]) {
+            if (from == to) continue;
+            ++arms[from];
+            if (!std::ranges::binary_search(outgoing_[to], from)) ++arms[to];
+        }
+    }
     // Считаем один раз на версию карты, чтобы каждый допуск смотрел готовый признак.
     for (std::uint32_t node = 0; node < outgoing_.size(); ++node) {
+        junctions_[node] = arms[node] >= 3;
         const auto& neighbors = outgoing_[node];
         corridor_nodes_[node] = neighbors.size() == 2 &&
             std::ranges::all_of(neighbors, [&](auto peer) {
@@ -46,6 +57,45 @@ bool GrantWindow::inside_corridor(std::uint32_t node) const {
 std::optional<std::uint32_t> GrantWindow::single_access(std::uint32_t node) const {
     if (!single_access_nodes_.at(node)) return std::nullopt;
     return outgoing_.at(node).front();
+}
+
+std::optional<std::size_t> GrantWindow::approach_end(std::span<const std::uint32_t> path) const {
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        if (!junctions_.at(path[i])) continue;
+        if (i == 1) break; // Робот уже стоит перед въездом.
+        return i - 1;
+    }
+    return std::nullopt;
+}
+
+std::size_t GrantWindow::last_usable_stop(std::size_t end, const std::function<bool(std::size_t)>& can_stop) {
+    while (end && !can_stop(end)) --end;
+    return end;
+}
+
+std::optional<std::size_t> GrantWindow::junction_end(std::span<const std::uint32_t> issued,
+    std::span<const std::uint32_t> path, std::size_t clear, bool ends_step,
+    const std::function<bool(std::size_t)>& safe_stop) const {
+    if (issued.empty() || path.empty() || issued.back() != path.front() || clear >= path.size())
+        throw std::invalid_argument("invalid junction approach");
+    const auto junction = [this](auto node) { return is_junction(node); };
+    const auto first = std::ranges::find_if(path.subspan(1), junction);
+    if (first == path.end()) return std::nullopt;
+    const auto entry = static_cast<std::size_t>(first - path.begin());
+
+    // Сначала выдаём подъезд. Пока state оставляет прошлое пересечение внутри
+    // действующей base, можно приблизиться к следующему, но нельзя занять его.
+    if (entry > 1 || std::ranges::any_of(issued.first(issued.size() - 1), junction))
+        return last_usable_stop(std::min(clear, entry - 1), safe_stop);
+
+    // Соседние пересечения без точки ожидания проходим одной командой.
+    auto exit = entry;
+    while (exit < path.size() && junction(path[exit])) ++exit;
+    if (exit == path.size())
+        return ends_step && clear == path.size() - 1 && safe_stop(clear) ? clear : 0;
+    for (; exit <= clear && !junction(path[exit]); ++exit)
+        if (safe_stop(exit)) return exit;
+    return 0; // Нет свободного выхода до следующего перекрёстка.
 }
 
 Time GrantWindow::remaining_time(std::span<const std::uint32_t> edges,
@@ -99,7 +149,7 @@ std::optional<IntersectionOrder> GrantWindow::intersection_order(
            first.nodes[junction_index + common] == other.nodes[other_end - common]) ++common;
     const auto last_shared = junction_index + common - 1;
     const bool opposing = common > 1;
-    if (opposing ? last_shared == first.edges.size() : outgoing_.at(*shared).size() < 3)
+    if (opposing ? last_shared == first.edges.size() : !is_junction(*shared))
         return std::nullopt;
     const auto common_nodes = first.nodes.subspan(junction_index, common);
     if (std::ranges::any_of(common_nodes, [&](auto node) { return std::ranges::count(other.nodes, node) != 1; }) ||

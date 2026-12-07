@@ -1,5 +1,6 @@
 """Keep a departure from an already granted intermediate destination."""
 
+import json
 import os
 import threading
 from contextlib import ExitStack
@@ -43,6 +44,7 @@ def layout(*, intermediate_stop=False):
 class ParkingAck(Proxy):
     def __init__(self, stack, upstream):
         self.armed = None
+        self.whole_step = False
         self.committed = threading.Event()
         self.release = threading.Event()
         super().__init__(stack, upstream)
@@ -58,6 +60,11 @@ class ParkingAck(Proxy):
             reply = handler.unary_unary(raw, context)
             if (command.mission_id == self.armed and
                     command.kind == db.CONTROL_COMMAND_KIND_EXTEND_MISSION):
+                if self.whole_step:
+                    snap = json.loads(command.recovery_json)
+                    step = int(command.move_node_id[1:])
+                    if len(snap["protectedBase"]["nodes"]) < len(snap["routes"][step]):
+                        return reply
                 self.armed = None
                 self.committed.set()
                 while not self.release.wait(.02):

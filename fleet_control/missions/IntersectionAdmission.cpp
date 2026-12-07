@@ -11,6 +11,23 @@
 #include <google/protobuf/util/time_util.h>
 #include <spdlog/spdlog.h>
 
+bool MissionRunner::ready_to_cross(const Mission& mission, const Plan& plan, std::size_t step,
+                                   const Graph& graph, const traffic::ProtectedRoute& base) const {
+    const auto& progress = plan.progress.at(step);
+    const auto* robot = traffic_availability_->live_status(mission.robot_id, mission_stream_instance_);
+    if (!robot || base.reached >= base.nodes.size() || base.version != graph.version ||
+        graph.nodes.at(base.nodes[base.reached]).id != progress.last_node_id() ||
+        plan.status_instance != mission_stream_instance_ ||
+        progress.revision() != progress.confirmed_revision() || !progress.update_rejected().empty() ||
+        progress.released_nodes() != base.nodes.size() || progress.last_node_index() != base.reached ||
+        !recovery_assessment::matches_move(*robot, mission.id, step, progress)) return false;
+    // Учитываем только текущий заказ. На последнем ребре обычного state
+    // достаточно; явный запрос также позволяет проверить более длинный подход.
+    if (base.reached < base.edges.size())
+        return robot->driving() && (base.edges.size() - base.reached == 1 || progress.base_requested());
+    return progress.waiting_for_release() || robot->driving() || stopped_on_node(*robot, graph, progress.last_node_id());
+}
+
 MissionRunner::OpposingRequests MissionRunner::opposing_requests(
     std::span<Mission* const> active, std::span<const GrantCandidate> ordered) {
     OpposingRequests requests;

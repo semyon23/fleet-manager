@@ -168,7 +168,7 @@ def test_detour_before_approach(case, tmp_path):
     # В варианте approach обе ветки требуют занятого X.
     roads.append("XD" if case == "approach" else "JD")
     edges = [direction for edge in roads for direction in (edge, edge[::-1])]
-    expected = {"detour": ["B", "J", "D", "C"], "approach": ["B", "J", "P"],
+    expected = {"detour": ["B", "J", "D", "C"], "approach": ["B", "J"],
                 "direct": ["B", "J", "P", "X", "C"]}[case]
 
     with ExitStack() as stack:
@@ -204,14 +204,15 @@ def test_detour_before_approach(case, tmp_path):
         if case == "approach":
             stand.wire.state(stand.mark, lambda s: s["orderId"] == OID and s["lastNodeId"] == "P"
                              and not s["driving"], "A stops before occupied X")
-            assert [order["orderUpdateId"] for order in orders()] == [0, 1]
+            assert [order["orderUpdateId"] for order in orders()] == [0, 1, 2]
+            assert [n["nodeId"] for n in orders()[-1]["nodes"] if n["released"]] == ["J", "P"]
             stand.trip(PEER, "D", "Y")
 
         stand.wire.state(stand.mark, lambda s: s["orderId"] == OID and s["lastNodeId"] == "C"
                          and not s["driving"] and not s["nodeStates"], "A reaches the original goal C")
         wait(lambda: stand.sealed(MID), "original mission completed", 25)
         stand.broker_barrier()
-        assert [order["orderUpdateId"] for order in orders()] == ([0, 1, 2] if case == "approach" else [0, 1])
+        assert [order["orderUpdateId"] for order in orders()] == ([0, 1, 2, 3] if case == "approach" else [0, 1])
 
         command = next(row.command for row in stand.commands() if row.command.move_node_id == "s1"
                        and row.command.revision == 1)

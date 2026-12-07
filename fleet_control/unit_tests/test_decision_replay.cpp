@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <format>
 #include <string_view>
 
 namespace {
@@ -66,8 +67,15 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
         return frame.at("can_wait").at(std::to_string(node)).get<bool>();
     };
     const DetourTiming timing{planner, observe, tick, wait ? &*wait : nullptr};
+    const auto same_direction = [&](std::span<const std::uint32_t> path, std::size_t i) {
+        if (!i || i + 1 >= path.size()) return false;
+        return frame.at("following_stops").at(std::format("{}/{}/{}", path[i - 1], path[i], path[i + 1])).get<bool>();
+    };
+    std::function<bool(std::size_t)> follow;
+    if (frame.value("stage_junction", false)) follow = [&](auto i) { return same_direction(wanted.nodes, i); };
     const auto actual = FixedRouteGate{}.plan_extension(graph, occupants, held, wanted, can_wait,
-        frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(), &planner.grant_window);
+        frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(),
+        &planner.grant_window, frame.value("stage_first_base", false), follow);
     REQUIRE(replay::gate_record(actual, tick).dump() == frame.at("gate").dump());
 
     const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
@@ -77,9 +85,11 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     const bool has_window = actual.granted && actual.released_nodes > old;
     REQUIRE(has_window == frame.contains("window_edges"));
     if (!has_window) return;
-    const auto clear = actual.released_nodes - old;
     const auto nodes = actual.detour ? std::span(actual.detour->nodes) : std::span(wanted.nodes).subspan(old - 1);
     const auto edges = actual.detour ? std::span(actual.detour->edges) : std::span(wanted.edges).subspan(old - 1);
+    const bool at_entry = frame.value("stage_junction", false) && planner.grant_window.is_junction(nodes[1]);
+    const auto free_nodes = at_entry && !actual.detour ? actual.free_nodes : 0;
+    const auto clear = std::max(actual.released_nodes, free_nodes) - old;
     REQUIRE(clear <= edges.size());
     REQUIRE(clear < nodes.size());
     const auto shared = [&](std::size_t i) {
@@ -93,13 +103,23 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
         if (const auto group = frame.find("group_stop"); group != frame.end()) {
             first = group->at("first").get<bool>();
             const auto limit = group->at("edge_limit").get<std::size_t>();
-            if (i > limit || (first && i != limit)) return false;
+            if (i > limit || (first && !at_entry && i != limit)) return false;
         }
         return (first || GrantWindow::opposing_stop_allowed(i, edges.size(), clears, shared)) &&
                frame.at("parking").at(std::to_string(i)).get<bool>();
     };
-    const auto result = planner.grant_window.limit(nodes.first(clear + 1), edges.first(clear),
-                                                  frame.at("remaining").get<Time>(), can_wait, stop);
+    // У старых кадров остаются правила той версии, на которой их записали.
+    const auto boundary = frame.value("stage_junction", false) ? planner.grant_window.junction_end(
+        std::span(owner->nodes).subspan(owner->reached), nodes, clear, true, [&](auto i) {
+            return (i + 1 == nodes.size() || can_wait(nodes[i]) ||
+                    (!actual.first_approach && !actual.detour && same_direction(nodes, i))) && stop(i);
+        }) : std::nullopt;
+    const auto result = boundary ? *boundary : actual.first_approach
+        ? GrantWindow::last_usable_stop(clear, [&](std::size_t i) {
+              return can_wait(nodes[i]) && stop(i);
+          })
+        : planner.grant_window.limit(nodes.first(clear + 1), edges.first(clear),
+                                     frame.at("remaining").get<Time>(), can_wait, stop);
     REQUIRE(result == frame.at("window_edges").get<std::size_t>());
 }
 } // namespace
@@ -150,6 +170,29 @@ TEST_CASE("Replay distinguishes a clear path from a denied stopping point", "[de
     f["gate"] = replay::gate_record(allowed, {});
     routing::Router router(g, 1);
     replay_frame(g, router, TimedDetourPlanner(g, 1), f);
+}
+
+TEST_CASE("First approach falls back when stopping at C would close an exit",
+          "[first-junction-base][decision-replay]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"B"}, {"C"}, {"X"}, {"D"}, {"P"}};
+    g.edges = {{"AB",0,1,1}, {"BC",1,2,1}, {"CX",2,3,1}, {"XD",3,4,1}, {"PX",5,3,1}};
+    g = read_map(replay::map_record(g, 1));
+    ProtectedRoute start{"r", "m/s0", "test", 1, {0}, {}, 0};
+    ProtectedRoute path{"r", "m/s0", "test", 1, {0,1,2,3,4}, {0,1,2,3}, 0};
+    const bool b_free = GENERATE(false, true);
+    // Участок A–B–C свободен, но парковка в C перекроет чужой выезд.
+    // Проверяем конечную выдачу: до B или сохранение старта.
+    json frame{{"wanted", path}, {"held", std::vector{start}},
+               {"occupants", std::vector<TrafficOccupant>{{"r", "test", "A", true, true}}},
+               {"router", false}, {"confirm", false}, {"prior_wait", nullptr}, {"stage_first_base", true},
+               {"can_wait", {{"1", true}, {"2", true}}}, {"parking", {{"1", b_free}, {"2", false}}},
+               {"opposing", json::array()}, {"clears_future", false}, {"remaining", 0},
+               {"gate", replay::gate_record(GateResult{true, "", 3}, {})}, {"window_edges", b_free ? 1 : 0}};
+    routing::Router router(g, 1);
+    replay_frame(g, router, TimedDetourPlanner(g, 1), frame);
 }
 
 // Явный запуск по сохранённому control.log. Обычный прогон не требует файла.

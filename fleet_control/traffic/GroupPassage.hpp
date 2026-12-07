@@ -1,14 +1,18 @@
 #pragma once
 
 #include "traffic/GrantWait.hpp"
+#include "traffic/GrantWindow.hpp"
 #include "traffic/ReservationTable.hpp"
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace traffic {
 
@@ -69,6 +73,75 @@ inline std::optional<std::size_t> first_passage(std::span<const PassageTiming> g
             (group[i].rank == group[*first].rank && best[i] < best[*first])) first = i;
     }
     return first;
+}
+
+struct JunctionBid {
+    std::string_view map;
+    std::vector<std::uint32_t> junctions;
+    PassageTiming timing;
+};
+
+// Вход уже упорядочен по приоритету и возрасту. Меняем только порядок
+// кандидатов с общим пересечением. Фактический резерв проверяет вызывающий.
+inline std::vector<std::size_t> junction_order(std::span<const JunctionBid> bids) {
+    using Key = std::pair<std::string_view, std::uint32_t>;
+    std::map<Key, std::vector<std::size_t>> at;
+    std::vector<std::size_t> order(bids.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    for (auto i : order)
+        for (auto node : bids[i].junctions) at[{bids[i].map, node}].push_back(i);
+
+    std::vector<bool> seen(bids.size());
+    for (std::size_t i = 0; i < bids.size(); ++i) {
+        if (seen[i] || bids[i].junctions.empty()) continue;
+        std::vector<std::size_t> group{i};
+        seen[i] = true;
+        for (std::size_t j = 0; j < group.size(); ++j) {
+            const auto& bid = bids[group[j]];
+            for (auto node : bid.junctions) {
+                auto peers = at.extract(Key{bid.map, node});
+                if (!peers) continue;
+                for (auto peer : peers.mapped()) {
+                    if (seen[peer]) continue;
+                    seen[peer] = true;
+                    group.push_back(peer);
+                }
+            }
+        }
+        if (group.size() < 2 || group.size() > max_passage_group) continue;
+        std::ranges::sort(group);
+        std::vector<PassageTiming> timing;
+        for (auto index : group) timing.push_back(bids[index].timing);
+        if (const auto first = first_passage(timing)) {
+            for (auto j = *first; j > 0; --j) order[group[j]] = group[j - 1];
+            order[group.front()] = group[*first];
+        }
+    }
+    return order;
+}
+
+// Обе заявки уже могут проехать за слияние. Прогноз определяет только
+// порядок, а следующий робот ждёт подтверждённого освобождения.
+inline std::optional<std::size_t> first_following_approach(
+    const GrantWindow& window, const std::array<IntersectionApproach, 2>& routes,
+    const std::array<GrantRank, 2>& ranks) {
+    const auto& a = routes[0].nodes;
+    const auto& b = routes[1].nodes;
+    const auto shared = std::ranges::find_first_of(a, b);
+    if (shared == a.end()) return std::nullopt;
+    const auto other = std::ranges::find(b, *shared);
+    const std::array entry{static_cast<std::size_t>(shared - a.begin()),
+                           static_cast<std::size_t>(other - b.begin())};
+    if (!entry[0] || !entry[1] || entry[0] >= routes[0].edges.size() ||
+        entry[1] >= routes[1].edges.size() || a[entry[0] + 1] != b[entry[1] + 1]) return std::nullopt;
+
+    std::array<PassageTiming, 2> timing;
+    for (std::size_t i = 0; i < timing.size(); ++i) {
+        const auto edges = routes[i].edges;
+        timing[i] = {window.remaining_time(edges.first(entry[i]), {0, 1.0}),
+                     window.remaining_time(edges.subspan(entry[i]), {0, 1.0}), ranks[i], true};
+    }
+    return first_passage(timing);
 }
 
 } // namespace traffic

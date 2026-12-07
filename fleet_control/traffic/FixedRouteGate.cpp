@@ -92,6 +92,39 @@ bool can_wait_before_crossing(std::span<const std::uint32_t> path, std::size_t b
 
 }  // namespace
 
+std::size_t FixedRouteGate::following_approach(
+    const GateResult& denied, const ProtectedRoute& wanted, const ProtectedRoute& current,
+    std::span<const ProtectedRoute> routes, const GrantWindow& window,
+    const std::function<bool(std::size_t)>& can_stop) {
+    const auto issued = current.nodes.size();
+    const auto clear = denied.free_nodes;
+    if (denied.granted || denied.wait || !issued || current.reached != issued - 1 ||
+        clear <= issued || clear >= wanted.nodes.size()) return 0;
+
+    // Состояние ведущего подтвердило проезд одного общего ребра.
+    // Префикс перед ним уже проверен по всем жёстким резервам.
+    const auto leader = std::ranges::find(routes, denied.blocking_robot, &ProtectedRoute::robot);
+    if (leader == routes.end() || leader->map != wanted.map || leader->version != wanted.version ||
+        !leader->reached || leader->reached >= leader->nodes.size() ||
+        leader->nodes[leader->reached] != wanted.nodes[clear] ||
+        leader->nodes[leader->reached - 1] != wanted.nodes[clear - 1]) return 0;
+
+    const auto anchor = issued - 1;
+    const auto path = std::span(wanted.nodes).subspan(anchor);
+    if (leader->terminal_parking && std::ranges::find(path, leader->nodes.back()) != path.end()) return 0;
+
+    const auto edges = std::min(clear - issued, GrantWindow::intersection_lookahead);
+    if (issued == 1) {
+        if (const auto end = window.approach_end(path))
+            return GrantWindow::last_usable_stop(std::min(*end, edges), can_stop);
+    }
+    const auto nodes = path.first(edges + 1);
+    const auto approach = std::span(wanted.edges).subspan(anchor, edges);
+    return window.limit(nodes, approach, 0, [](auto) { return true; }, [&](std::size_t index) {
+        return !window.inside_corridor(nodes[index]) && can_stop(anchor + index);
+    });
+}
+
 GateResult FixedRouteGate::check(
     const Graph& graph,
     std::span<const TrafficOccupant> occupants,
@@ -120,10 +153,42 @@ GateResult FixedRouteGate::plan_extension(
     routing::Router* detour_router,
     const DetourTiming* timing,
     bool wait_for_step_confirmation,
-    const GrantWindow* grant_window) const {
-    return check_impl(graph, occupants, routes, wanted,
-                      RecoveryBounds{graph.map_id, graph.version, true, {}},
-                      &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window);
+    const GrantWindow* grant_window, bool stage_first_base,
+    const std::function<bool(std::size_t)>& following_stop) const {
+    auto result = check_impl(graph, occupants, routes, wanted,
+        RecoveryBounds{graph.map_id, graph.version, true, {}},
+        &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window);
+    if ((!stage_first_base && !following_stop) || !grant_window || result.wait) return result;
+
+    // free_nodes учитывает первый занятый узел или ребро даже тогда, когда
+    // прежнее правило остановки в коридоре отклонило весь свободный подход.
+    const auto clear = result.free_nodes ? result.free_nodes : result.released_nodes;
+    if (clear <= 1) return result;
+    const auto held = std::ranges::find(routes, wanted.robot, &ProtectedRoute::robot);
+    if (held == routes.end()) return result;
+    // Занятый участок дальше по маршруту не должен скрыть свободный выход
+    // сразу за X. free_nodes получен при проверке физических резервов.
+    const auto old = held->nodes.size();
+    if (following_stop && !result.detour && result.free_nodes > old) {
+        const auto tail = std::span(wanted.nodes).subspan(old - 1);
+        const auto stop = grant_window->junction_end(std::span(held->nodes).subspan(held->reached),
+            tail, result.free_nodes - old, true, [&](auto i) { return can_wait(tail[i]) || following_stop(old - 1 + i); });
+        if (stop && *stop && old + *stop > result.released_nodes) {
+            result.granted = true;
+            result.released_nodes = old + *stop;
+        }
+    }
+    if (!stage_first_base || !held->edges.empty()) return result;
+    const auto& path = result.detour ? result.detour->nodes : wanted.nodes;
+    if (const auto end = grant_window->approach_end(path)) {
+        const auto stop = GrantWindow::last_usable_stop(std::min(*end, clear - 1),
+            [&](std::size_t i) { return can_wait(path[i]); });
+        result.released_nodes = 1 + stop;
+        result.granted = stop > 0;
+        result.first_approach = true;
+        if (!result.granted && result.reason.empty()) result.reason = "no safe stop before the first junction";
+    }
+    return result;
 }
 
 GateResult FixedRouteGate::check_impl(
@@ -375,6 +440,7 @@ GateResult FixedRouteGate::check_impl(
             }
 
             const auto held_by_blocker = by_robot.find(blocker->first);
+            const auto free_nodes = i;
             const bool corridor_stop = i > old_size && !lane_blocked && grant_window && timing &&
                 held_by_blocker != by_robot.end() &&
                 can_wait_before_crossing(wanted.nodes, i, *held_by_blocker->second, *can_wait,
@@ -464,7 +530,7 @@ GateResult FixedRouteGate::check_impl(
                     }
                 }
             }
-            return {i > old_size, std::move(reason), i, {}, {}, blocker->first};
+            return {i > old_size, std::move(reason), i, {}, {}, blocker->first, free_nodes};
         }
         return {true, {}, wanted.nodes.size()};
     }

@@ -23,10 +23,11 @@ CLEAR_X = "service-open-exit"
 
 
 def layout():
-    points = {"A": (1, 4), "I": (3, 4), "L": (5, 4), "N": (5, 1),
+    # L и M — места ожидания перед J. Боковая дорога сделала бы их перекрёстками.
+    points = {"A": (1, 4), "I": (3, 4), "L": (5, 4),
               "J": (10, 4), "P": (10, 1), "D": (10, 15), "M": (10, 10),
-              "V": (7, 10), "X": (15, 4), "Y": (20, 4), "E": (17, 1)}
-    return map_layout(points, ("AI", "IL", "LJ", "LN", "DM", "MJ", "MV",
+              "X": (15, 4), "Y": (20, 4), "E": (17, 1)}
+    return map_layout(points, ("AI", "IL", "LJ", "DM", "MJ",
                                 "JP", "JX", "XY", "JE", "XE"), 460, 340)
 
 
@@ -132,6 +133,7 @@ def test_new_service_visit_waits_for_the_already_reserved_parking(tmp_path):
         stand = ParkingStand(stack, tmp_path)
         stand.prepare(lead_start="A", peer_start="D", layout=layout())
         stand.parking_ack.armed = PARK
+        stand.parking_ack.whole_step = True
         stand.trip(PARK, "A", "P")
 
         # A уже получил резерв до P в control. Поздняя заявка D не должна
