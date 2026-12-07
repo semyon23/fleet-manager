@@ -2,6 +2,7 @@
 
 #include "traffic/TrafficForecast.hpp"
 
+#include <bitset>
 #include <functional>
 
 namespace traffic {
@@ -37,6 +38,10 @@ public:
     static constexpr Time renew_before = 5'000;
     static constexpr std::size_t intersection_lookahead = 12;
 
+    // Бит i отмечает ребро path[i] → path[i+1] общего участка.
+    // Дополнительный бит проверяет выезд с последней допустимой остановки.
+    using PassageEdges = std::bitset<intersection_lookahead + 1>;
+
     GrantWindow(const Graph& graph, double default_speed);
 
     // У узла два различных выезда и оба имеют встречное ребро.
@@ -56,7 +61,24 @@ public:
     // clear — число свободных новых рёбер. nullopt оставляет обычное продление.
     std::optional<std::size_t> junction_end(std::span<const std::uint32_t> issued,
         std::span<const std::uint32_t> path, std::size_t clear, bool ends_step,
-        const std::function<bool(std::size_t)>& safe_stop) const;
+        const std::function<bool(std::size_t)>& safe_stop, const PassageEdges& shared = {}) const;
+
+    struct FollowingPassage {
+        std::size_t end;
+        PassageEdges edges;
+    };
+    // Для робота, подтвердившего остановку перед въездом. shared_node(i) означает,
+    // что другой текущий horizon использует те же въезд и выезд в узле i.
+    std::optional<FollowingPassage> following_passage(std::span<const std::uint32_t> path,
+        std::size_t clear, const std::function<bool(std::size_t)>& shared_node,
+        const std::function<bool(std::size_t)>& opposing_edge,
+        const std::function<bool(std::size_t)>& safe_exit) const;
+
+    // Уступающий может подъехать на один узел к свободной развилке до общего пути.
+    // before_conflict — число рёбер перед первым узлом маршрута победителя.
+    bool can_stage_before_group(std::span<const std::uint32_t> issued,
+        std::span<const std::uint32_t> path, std::size_t clear, std::size_t before_conflict,
+        const std::function<bool(std::uint32_t)>& can_hold) const;
 
     // end уже ограничен свободным участком. Ноль оставляет робота на старте.
     static std::size_t last_usable_stop(std::size_t end, const std::function<bool(std::size_t)>& can_stop);
@@ -100,6 +122,9 @@ public:
                       const std::function<bool(std::size_t)>& can_stop = {}) const;
 
 private:
+    std::size_t shared_exit(std::span<const std::uint32_t> path, std::size_t clear,
+        const PassageEdges& shared, const std::function<bool(std::size_t)>& safe_exit) const;
+
     static constexpr Time target = 15'000;
     std::vector<Time> durations_;
     std::vector<std::vector<std::uint32_t>> outgoing_;

@@ -219,7 +219,9 @@ private:
     void schedule_extension(const std::string& id, ExtensionSchedule::Time due);
     // Команда и проверенный резерв устанавливаются вместе до первого await.
     bool queue_extension(fms::dispatch::v1::ExtendMissionRequest request,
-                         traffic::ProtectedRoute reserved, traffic::GrantDecision decision);
+                         traffic::ProtectedRoute reserved, traffic::GrantDecision decision,
+                         const traffic::GrantWindow::PassageEdges& shared = {},
+                         std::size_t before_conflict = 0);
     bool queue_detour(const Mission& mission, const Plan& plan, std::size_t step, const Graph& graph,
                       traffic::ProtectedRoute base, const routing::Route& route, std::size_t grant_edges,
                       traffic::GrantDecision decision);
@@ -238,9 +240,12 @@ private:
                                        std::span<const GrantCandidate> ordered);
     static OpposingLane opposing_lane(const OpposingRequests& requests, std::string_view map,
                                       std::string_view from, std::string_view to, std::string_view robot);
+    static bool at_opposing_entry(const OpposingRequests& requests, const Mission& mission,
+                                  std::span<const std::string> path);
     struct GroupPassage {
         bool first;
         std::size_t edge_limit;
+        std::string_view lead_robot;
     };
     std::optional<GroupPassage> opposing_group(
         const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,

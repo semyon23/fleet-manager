@@ -1535,3 +1535,102 @@ TEST_CASE("traffic: release a safe prefix of a blocked alternative", "[alternati
         CHECK(result.released_nodes == 2);
     }
 }
+
+TEST_CASE("Opposing horizons have one clear exit across linked junctions", "[junction-stall]") {
+    // Геометрия маршрута №3 на v10. На n018 и n050 нельзя ждать встречного.
+    Graph g;
+    g.nodes.resize(12);
+    g.edges = {{"44-6",0,1,1}, {"6-18",1,2,1}, {"18-7",2,3,1}, {"7-50",3,4,1},
+               {"50-8",4,5,1}, {"8-70",5,6,1}, {"70-58",6,7,1},
+               {"55-6",8,1,1}, {"27-7",9,3,1}, {"40-8",10,5,1}, {"69-70",11,6,1}};
+    const GrantWindow w(g, 1);
+    constexpr std::array nodes{0U,1U,2U,3U,4U,5U,6U,7U};
+    const auto path = std::span(nodes);
+    const auto outside = [](std::size_t i) { return i == 7; };
+    GrantWindow::PassageEdges oncoming;
+    for (std::size_t i = 0; i < 6; ++i) oncoming.set(i);
+
+    CHECK(w.junction_end(path.first(1), path, 7, true, outside) == 0); // Уступающий.
+    CHECK(w.junction_end(path.first(1), path, 7, true, outside, oncoming) == 7);
+    CHECK(w.junction_end(path.first(1), path, 6, true, outside, oncoming) == 0); // Занят выход.
+    CHECK(w.junction_end(path.first(1), path, 7, true, [](auto) { return false; }, oncoming) == 0);
+    // Это два отдельных встречных участка. Одной выдачей связывать их нельзя.
+    oncoming.reset(2);
+    CHECK(w.junction_end(path.first(1), path, 7, true, outside, oncoming) == 0);
+}
+
+TEST_CASE("Two approaches share R-M-L and leave by separate exits", "[junction-stall][following-passage]") {
+    // A и D стоят у R. В M оба ещё на общем пути, за L у каждого свой выезд.
+    Graph g;
+    g.nodes = {{"A"}, {"R"}, {"M"}, {"L"}, {"Y"}, {"D"}, {"W"}};
+    g.edges = {{"AR",0,1,1}, {"DR",5,1,1}, {"RM",1,2,1}, {"ML",2,3,1},
+               {"LY",3,4,1}, {"LW",3,6,1}};
+    const GrantWindow window(g, 1);
+    constexpr std::array nodes{0U,1U,2U,3U,4U};
+    const auto path = std::span(nodes);
+    const auto shared = [](auto i) { return i == 2; }; // Только R → M → L.
+    const auto none = [](auto) { return false; };
+    const auto exit = [](auto i) { return i == 4; };
+
+    CHECK(window.junction_end(path.first(1), path, 4, true, exit) == 0);
+    const auto pass = window.following_passage(path, 4, shared, none, exit);
+    REQUIRE(pass.has_value());
+    CHECK(pass->end == 4);
+    CHECK(pass->edges.count() == 2);
+    // До журнала проверяется та же граница, с теми же двумя общими рёбрами.
+    CHECK(window.junction_end(path.first(1), path, 4, true, exit, pass->edges) == 4);
+    CHECK_FALSE(window.following_passage(path, 3, shared, none, exit)); // Выход занят.
+    CHECK_FALSE(window.following_passage(path, 4, none, none, exit));   // Совпадения пути нет.
+    CHECK_FALSE(window.following_passage(path, 4, shared, none, none)); // На выходе нельзя ждать.
+    for (std::size_t edge = 0; edge < 4; ++edge)
+        CHECK_FALSE(window.following_passage(path, 4, shared, [edge](auto i) { return i == edge; }, exit));
+}
+
+TEST_CASE("A yielding robot can wait at a free junction outside the common route", "[junction-stall][group-passage]") {
+    // A → P → L. Победитель идёт через L, у P отдельный боковой выезд B.
+    Graph g;
+    g.nodes = {{"A"}, {"P"}, {"L"}, {"B"}};
+    g.edges = {{"AP",0,1,1}, {"PL",1,2,1}, {"PB",1,3,1}};
+    const GrantWindow window(g, 1);
+    constexpr std::array nodes{0U,1U,2U};
+    const auto path = std::span(nodes);
+    const auto free_p = [](auto node) { return node == 1; };
+    CHECK(window.can_stage_before_group(path.first(1), path, 2, 1, free_p));
+    CHECK(window.can_stage_before_group(path.first(1), path.first(2), 1, 1, free_p)); // Перед журналом.
+    CHECK_FALSE(window.can_stage_before_group(path.first(1), path, 0, 1, free_p));    // Ребро занято.
+    CHECK_FALSE(window.can_stage_before_group(path.first(1), path, 2, 0, free_p));    // P нужна победителю.
+    CHECK_FALSE(window.can_stage_before_group(path.first(1), path, 2, 1, [](auto) { return false; }));
+    CHECK_FALSE(window.can_stage_before_group(path.first(2), path.subspan(1), 1, 1, free_p));
+}
+
+TEST_CASE("A new opposing arrival respects the promoted waiting robot", "[junction-stall][group-passage]") {
+    std::array<PassageTiming, 2> pair{{
+        {25'000, 10'000, {1, 10'000}, true}, {7'000, 11'000, {1, 3'000}, true}
+    }};
+    CHECK(first_stopped_pair(pair) == 1);         // Одинаковый балл, ближний быстрее.
+    pair[0].rank = {2, 40'000};
+    CHECK(first_stopped_pair(pair) == 0);         // Старшая заявка с доступным выходом.
+    pair[0].can_go_first = false;
+    CHECK(first_stopped_pair(pair) == 1);         // Повышенный балл не открывает занятый выезд.
+    pair[1].can_go_first = false;
+    CHECK_FALSE(first_stopped_pair(pair));
+}
+
+TEST_CASE("The common lane can begin before the first topological junction", "[junction-stall][group-passage]") {
+    // C → R → M → L → Y. Робот напротив хочет закончить в R, развилка только в L.
+    Graph g;
+    g.nodes = {{"C"}, {"R"}, {"M"}, {"L"}, {"Y"}, {"A"}};
+    g.edges = {{"CR",0,1,1}, {"RM",1,2,1}, {"ML",2,3,1}, {"LY",3,4,1}, {"AL",5,3,1}};
+    const GrantWindow window(g, 1);
+    constexpr std::array nodes{0U,1U,2U,3U,4U};
+    const auto path = std::span(nodes);
+    const auto exit = [](auto i) { return i == 4; };
+    GrantWindow::PassageEdges lane;
+    lane.set(1).set(2);
+    CHECK_FALSE(window.is_junction(nodes[1]));
+    CHECK(window.junction_end(path.first(1), path, 4, true, exit) == 0);
+    CHECK(window.junction_end(path.first(1), path, 4, true, exit, lane) == 4);
+    CHECK(window.junction_end(path.first(1), path, 3, true, exit, lane) == 0);
+    lane.reset(1); // До разделяемого ребра есть отдельный подход, его пропускать нельзя.
+    CHECK(window.junction_end(path.first(1), path, 4, true, exit, lane) == 0);
+}

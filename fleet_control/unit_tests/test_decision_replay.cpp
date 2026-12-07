@@ -1,10 +1,13 @@
 #include "traffic/DecisionRecord.hpp"
+#include "traffic/GroupPassage.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <format>
+#include <set>
 #include <string_view>
 
 namespace {
@@ -73,9 +76,16 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     };
     std::function<bool(std::size_t)> follow;
     if (frame.value("stage_junction", false)) follow = [&](auto i) { return same_direction(wanted.nodes, i); };
-    const auto actual = FixedRouteGate{}.plan_extension(graph, occupants, held, wanted, can_wait,
+    auto actual = FixedRouteGate{}.plan_extension(graph, occupants, held, wanted, can_wait,
         frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(),
         &planner.grant_window, frame.value("stage_first_base", false), follow);
+    const bool opposing_entry = frame.value("opposing_entry", false);
+    if (opposing_entry) {
+        REQUIRE((actual.first_approach && !actual.granted && !actual.wait && !actual.detour));
+        REQUIRE(frame.at("group_stop").at("first").get<bool>());
+        actual = FixedRouteGate{}.check(graph, occupants, held, wanted);
+        REQUIRE(actual.granted);
+    }
     REQUIRE(replay::gate_record(actual, tick).dump() == frame.at("gate").dump());
 
     const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
@@ -87,7 +97,8 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     if (!has_window) return;
     const auto nodes = actual.detour ? std::span(actual.detour->nodes) : std::span(wanted.nodes).subspan(old - 1);
     const auto edges = actual.detour ? std::span(actual.detour->edges) : std::span(wanted.edges).subspan(old - 1);
-    const bool at_entry = frame.value("stage_junction", false) && planner.grant_window.is_junction(nodes[1]);
+    const bool at_entry = opposing_entry ||
+        (frame.value("stage_junction", false) && planner.grant_window.is_junction(nodes[1]));
     const auto free_nodes = at_entry && !actual.detour ? actual.free_nodes : 0;
     const auto clear = std::max(actual.released_nodes, free_nodes) - old;
     REQUIRE(clear <= edges.size());
@@ -109,11 +120,19 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
                frame.at("parking").at(std::to_string(i)).get<bool>();
     };
     // У старых кадров остаются правила той версии, на которой их записали.
-    const auto boundary = frame.value("stage_junction", false) ? planner.grant_window.junction_end(
+    auto boundary = frame.value("stage_junction", false) ? planner.grant_window.junction_end(
         std::span(owner->nodes).subspan(owner->reached), nodes, clear, true, [&](auto i) {
             return (i + 1 == nodes.size() || can_wait(nodes[i]) ||
                     (!actual.first_approach && !actual.detour && same_direction(nodes, i))) && stop(i);
-        }) : std::nullopt;
+        }, GrantWindow::PassageEdges{frame.value("shared_edges", frame.value("winner_edges", 0ULL))}) : std::nullopt;
+    if (frame.value("staged_before_group", false)) {
+        REQUIRE(boundary == 0);
+        REQUIRE_FALSE(frame.at("group_stop").at("first").get<bool>());
+        REQUIRE(planner.grant_window.can_stage_before_group(std::span(owner->nodes).subspan(owner->reached),
+            nodes, clear, frame.at("group_stop").at("edge_limit").get<std::size_t>(),
+            [&](auto node) { return can_wait(node) && stop(1); }));
+        boundary = 1;
+    }
     const auto result = boundary ? *boundary : actual.first_approach
         ? GrantWindow::last_usable_stop(clear, [&](std::size_t i) {
               return can_wait(nodes[i]) && stop(i);
@@ -223,4 +242,55 @@ TEST_CASE("Replay a captured control decision log", "[.][decision-replay-file]")
     }
     REQUIRE(log.eof());
     REQUIRE(count > 0);
+}
+
+TEST_CASE("v10 stalled fleet has a physically clear way out for mission 3", "[junction-stall]") {
+    const auto file = std::filesystem::path(__FILE__).parent_path() / "fixtures/v10_junction_stall.json";
+    std::ifstream input(file);
+    REQUIRE(input.good());
+    const auto data = json::parse(input);
+    const auto g = read_map(data.at("map"));
+    const auto wanted = data.at("wanted").get<ProtectedRoute>();
+    const auto held = data.at("held").get<std::vector<ProtectedRoute>>();
+    auto occupants = data.at("occupants").get<std::vector<TrafficOccupant>>();
+    const auto base = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
+    REQUIRE(base != held.end());
+    // Время до общей точки и до выхода посчитано по рёбрам сохранённой карты.
+    std::vector<PassageTiming> bids;
+    const auto& group = data.at("group_timings");
+    for (const auto& peer : group)
+        bids.push_back({peer.at("entry_ms").get<Time>(), peer.at("crossing_ms").get<Time>(),
+                        {}, peer.at("physically_clear").get<bool>()});
+    const auto leader = first_passage(bids);
+    REQUIRE(leader.has_value());
+    CHECK(group[*leader].at("robot").get<std::string>() == wanted.robot);
+    REQUIRE(held.size() == 6);
+    const auto issued = std::span(base->nodes).subspan(base->reached);
+    const auto path = std::span(wanted.nodes).subspan(base->nodes.size() - 1);
+    REQUIRE(g.nodes[path.front()].id == "n044");
+    const auto free = FixedRouteGate{}.check(g, occupants, held, wanted);
+    REQUIRE(free.granted);
+    REQUIRE(free.released_nodes == wanted.nodes.size());
+
+    // Строим встречные заявки из маршрутов, реально полученных по MQTT.
+    std::set<std::string> claims;
+    std::set<std::pair<std::string, std::string>> reverse;
+    for (const auto& peer : data.at("peer_paths")) {
+        const auto nodes = peer.get<std::vector<std::string>>();
+        claims.insert(nodes.begin(), nodes.end());
+        for (std::size_t i = 1; i < nodes.size(); ++i) reverse.emplace(nodes[i], nodes[i - 1]);
+    }
+    GrantWindow::PassageEdges winner;
+    for (std::size_t i = 1; i < path.size(); ++i)
+        winner.set(i - 1, reverse.contains({g.nodes[path[i - 1]].id, g.nodes[path[i]].id}));
+    const auto safe = [&](auto i) { return !claims.contains(g.nodes[path[i]].id); };
+    const GrantWindow w(g, 1);
+    const auto clear = free.released_nodes - base->nodes.size();
+    REQUIRE(w.junction_end(issued, path, clear, true, safe) == 0);
+    const auto end = w.junction_end(issued, path, clear, true, safe, winner);
+    REQUIRE(end == 7);
+    CHECK(g.nodes[path[*end]].id == "n058");
+
+    occupants.push_back({"parked", g.map_id, "n058", true, false});
+    CHECK_FALSE(FixedRouteGate{}.check(g, occupants, held, wanted).granted);
 }

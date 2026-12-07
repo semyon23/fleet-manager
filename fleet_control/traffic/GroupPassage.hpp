@@ -75,6 +75,20 @@ inline std::optional<std::size_t> first_passage(std::span<const PassageTiming> g
     return first;
 }
 
+// Оба робота уже подтвердили остановку на встречных входах. Высший балл
+// за приоритет или длительное ожидание действует только при свободном выезде.
+inline std::optional<std::size_t> first_stopped_pair(std::span<const PassageTiming, 2> pair) {
+    if (pair[0].rank.score != pair[1].rank.score) {
+        const std::size_t senior = pair[0].rank.score > pair[1].rank.score ? 0 : 1;
+        if (pair[senior].can_go_first) {
+            std::array eligible{pair[0], pair[1]};
+            eligible[1 - senior].can_go_first = false;
+            if (const auto first = first_passage(eligible)) return first;
+        }
+    }
+    return first_passage(pair);
+}
+
 struct JunctionBid {
     std::string_view map;
     std::vector<std::uint32_t> junctions;

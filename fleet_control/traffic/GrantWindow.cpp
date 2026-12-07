@@ -75,10 +75,14 @@ std::size_t GrantWindow::last_usable_stop(std::size_t end, const std::function<b
 
 std::optional<std::size_t> GrantWindow::junction_end(std::span<const std::uint32_t> issued,
     std::span<const std::uint32_t> path, std::size_t clear, bool ends_step,
-    const std::function<bool(std::size_t)>& safe_stop) const {
+    const std::function<bool(std::size_t)>& safe_stop, const PassageEdges& shared) const {
     if (issued.empty() || path.empty() || issued.back() != path.front() || clear >= path.size())
         throw std::invalid_argument("invalid junction approach");
     const auto junction = [this](auto node) { return is_junction(node); };
+    // У выбранного робота вход в общую полосу может лежать перед развилкой.
+    // Первое смежное встречное ребро и свободный выход подтверждены на этом снимке.
+    if (issued.size() == 1 && clear && !junction(path[1]) && (shared[0] || shared[1]))
+        return shared_exit(path, clear, shared, safe_stop);
     const auto first = std::ranges::find_if(path.subspan(1), junction);
     if (first == path.end()) return std::nullopt;
     const auto entry = static_cast<std::size_t>(first - path.begin());
@@ -95,7 +99,55 @@ std::optional<std::size_t> GrantWindow::junction_end(std::span<const std::uint32
         return ends_step && clear == path.size() - 1 && safe_stop(clear) ? clear : 0;
     for (; exit <= clear && !junction(path[exit]); ++exit)
         if (safe_stop(exit)) return exit;
-    return 0; // Нет свободного выхода до следующего перекрёстка.
+    return issued.size() == 1 ? shared_exit(path, clear, shared, safe_stop) : 0;
+}
+
+std::size_t GrantWindow::shared_exit(std::span<const std::uint32_t> path, std::size_t clear,
+    const PassageEdges& shared, const std::function<bool(std::size_t)>& safe_exit) const {
+    if (shared.none() || !clear) return 0;
+    // Первая пригодная точка за одним непрерывным общим участком.
+    const auto bound = std::min(clear, intersection_lookahead);
+    std::size_t edge = 0;
+    while (edge < bound && !shared[edge]) {
+        // Если следующий узел сразу входит в общую полосу, отдельного подхода нет.
+        if (!is_junction(path[edge + 1]) && !(edge == 0 && shared[1])) return 0;
+        ++edge;
+    }
+    while (edge < bound && shared[edge]) ++edge;
+    for (auto i = edge + 1; i <= bound; ++i) {
+        if (shared[i - 1]) return 0;             // Начался другой общий участок.
+        if (is_junction(path[i])) continue;
+        return !shared[i] && safe_exit(i) ? i : 0;
+    }
+    return 0;
+}
+
+std::optional<GrantWindow::FollowingPassage> GrantWindow::following_passage(
+    std::span<const std::uint32_t> path, std::size_t clear,
+    const std::function<bool(std::size_t)>& shared_node,
+    const std::function<bool(std::size_t)>& opposing_edge,
+    const std::function<bool(std::size_t)>& safe_exit) const {
+    if (path.empty() || clear >= path.size()) throw std::invalid_argument("invalid following approach");
+    const auto bound = std::min(clear, intersection_lookahead);
+    std::size_t free = 0;
+    while (free < bound && !opposing_edge(free)) ++free;
+    PassageEdges shared;
+    for (std::size_t i = 1; i < free; ++i) {
+        if (shared_node(i)) {
+            shared.set(i - 1); // Совпали оба ребра, а не только точка слияния.
+            shared.set(i);
+        }
+    }
+    const auto end = shared_exit(path, free, shared, safe_exit);
+    if (!end || (end + 1 < path.size() && opposing_edge(end))) return std::nullopt;
+    return FollowingPassage{end, shared};
+}
+
+bool GrantWindow::can_stage_before_group(std::span<const std::uint32_t> issued,
+    std::span<const std::uint32_t> path, std::size_t clear, std::size_t before_conflict,
+    const std::function<bool(std::uint32_t)>& can_hold) const {
+    return issued.size() == 1 && path.size() > 1 && issued.back() == path.front() &&
+        clear > 0 && before_conflict > 0 && is_junction(path[1]) && can_hold(path[1]);
 }
 
 Time GrantWindow::remaining_time(std::span<const std::uint32_t> edges,

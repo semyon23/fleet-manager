@@ -84,6 +84,14 @@ MissionRunner::OpposingLane MissionRunner::opposing_lane(
     return {peer != nullptr, peer};
 }
 
+bool MissionRunner::at_opposing_entry(const OpposingRequests& requests, const Mission& mission,
+                                      std::span<const std::string> path) {
+    // Следующий узел уже общий, если встречным является въезд в него или выезд из него.
+    for (std::size_t i = 0; i + 1 < path.size() && i < 2; ++i)
+        if (opposing_lane(requests, mission.map_id, path[i], path[i + 1], mission.robot_id).shared) return true;
+    return false;
+}
+
 std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
     const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,
     const OpposingRequests& opposing, std::span<const traffic::TrafficOccupant> occupants,
@@ -128,7 +136,21 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
             }
         }
     }
-    if (group.size() < 3) return std::nullopt;
+    if (group.size() < 2) return std::nullopt;
+    if (group.size() == 2) {
+        // Пара уже на встречных входах. Будущие шаги и движущиеся роботы
+        // по-прежнему проходят обычное сравнение времени подъезда.
+        for (const auto& member : group) {
+            const auto& c = member.candidate;
+            const auto& base = traffic_routes_.at(c.mission->robot_id);
+            const auto entry = graph.find_node(member.path[1]);
+            if (c.step != static_cast<std::size_t>(*c.mission->current_step) || !entry ||
+                (!planner.grant_window.is_junction(*entry) && !at_opposing_entry(opposing, *c.mission, member.path)) ||
+                base.reached != base.edges.size() ||
+                !c.plan->progress[c.step].waiting_for_release() ||
+                !ready_to_cross(*c.mission, *c.plan, c.step, graph, base)) return std::nullopt;
+        }
+    }
     std::ranges::sort(group, {}, [](const Member& member) { return member.candidate.mission->id; });
 
     auto* router = maps_.router(graph.map_id);
@@ -219,7 +241,11 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
         wanted.edges.insert(wanted.edges.end(), member.edges.begin(), member.edges.end());
         wanted.nodes.insert(wanted.nodes.end(), member.nodes.begin() + 1, member.nodes.end());
         const auto stop = member.nodes.back();
-        const bool can_go_first = traffic_gate_.check(graph, occupants, held, wanted).granted &&
+        // Для стоящей пары конечная точка на встречном ребре не освобождает полосу.
+        // После прохода соседа здесь можно будет закончить обычной выдачей.
+        const bool parks_in_lane = group.size() == 2 && opposing_lane(opposing, graph.map_id,
+            member.path[member.path.size() - 2], member.path.back(), mission.robot_id).shared;
+        const bool can_go_first = !parks_in_lane && traffic_gate_.check(graph, occupants, held, wanted).granted &&
             stop_admitted(mission, *entry.plan, entry.step, stop, true, false) &&
             !traffic::parking_blocks_exit(*router, stop, parked, departures) &&
             std::ranges::none_of(departures, [stop](const auto& route) { return route.goal == stop; });
@@ -231,20 +257,21 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
                            entry.rank, can_go_first});
     }
 
-    const auto first = traffic::first_passage(timings);
+    const auto first = timings.size() == 2 ? traffic::first_stopped_pair(std::span(timings).first<2>())
+                                           : traffic::first_passage(timings);
     if (!first) return std::nullopt;
     const auto& winner = group[*first];
     const auto& self = *std::ranges::find_if(group, [&](const Member& member) {
         return member.candidate.mission == candidate.mission;
     });
-    if (&self == &winner) return GroupPassage{true, self.edges.size()};
+    if (&self == &winner) return GroupPassage{true, self.edges.size(), winner.candidate.mission->robot_id};
 
     // Уступающий может подъехать до точки перед первым общим узлом.
     // Действующие проверки дальше выберут, можно ли на этой точке ждать.
     const auto conflict = std::ranges::find_first_of(self.nodes, winner.nodes);
     if (conflict == self.nodes.end()) return std::nullopt;
     const auto index = static_cast<std::size_t>(conflict - self.nodes.begin());
-    return GroupPassage{false, index == 0 ? 0 : index - 1};
+    return GroupPassage{false, index == 0 ? 0 : index - 1, winner.candidate.mission->robot_id};
 }
 
 bool MissionRunner::clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,
