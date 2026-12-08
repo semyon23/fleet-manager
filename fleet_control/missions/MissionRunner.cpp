@@ -1406,7 +1406,7 @@ asio::awaitable<void> MissionRunner::uncertain_loop() {
 bool MissionRunner::queue_extension(
     dpv1::ExtendMissionRequest request, traffic::ProtectedRoute reserved,
     traffic::GrantDecision decision, const traffic::GrantWindow::PassageEdges& shared,
-    std::size_t before_conflict) {
+    std::size_t before_conflict, bool rolling_junction) {
 
     Mission* mission = missions_.find(request.mission_id());
 
@@ -1473,11 +1473,16 @@ bool MissionRunner::queue_extension(
     const bool terminal = reaches_step_end(plan->second, step, reserved, &request);
     const auto scope = decision.kind == traffic::GrantKind::Recovery;
     const auto issued = std::span(base.nodes).subspan(base.reached);
-    auto limit = planner->grant_window.junction_end(issued,
+    // Для уже проверенного предложения считаем границу от конца base.
+    // Маршрут в резерве и индекс достигнутого узла остаются прежними.
+    if (rolling_junction && (scope || issued.size() != 2)) return false;
+    const auto window_start = rolling_junction ? issued.last(1) : issued;
+    auto limit = planner->grant_window.junction_end(window_start,
         tail, tail.size() - 1, terminal, [&](auto i) {
             if (!scope) return i + 1 == tail.size();
             return can_hold(tail[i], terminal && i + 1 == tail.size());
         }, shared);
+    if (rolling_junction && !limit) return false;
     if (before_conflict) {
         // Разрешение подъехать относится к одному ребру и к этому снимку группы.
         if (tail.size() != 2 || !planner->grant_window.can_stage_before_group(
@@ -2415,6 +2420,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 bool group_first;
                 traffic::GrantWindow::PassageEdges shared;
                 std::size_t before_conflict;
+                bool rolling_junction;
                 std::optional<std::uint32_t> after_stop;
                 std::size_t grants_when_checked;
             };
@@ -2746,6 +2752,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 std::optional<std::size_t> boundary;
                 traffic::GrantWindow::PassageEdges shared;
                 std::size_t before_conflict = 0;
+                bool rolling_junction = false;
                 if (group_exit) {
                     // Решение группы относится к одной точке и к одному снимку резервов.
                     const auto exit = group->edge_limit;
@@ -2753,6 +2760,20 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     if (*boundary) shared = group->shared;
                 } else {
                     boundary = window.junction_end(issued, next_nodes, clear, true, safe_stop);
+                }
+                const bool rolling_candidate = boundary == 0 && at_entry && issued.size() == 2 && !group &&
+                    !detour && !allowed.first_approach && ready_to_cross(*mission, plan, step, *graph, current);
+                if (rolling_candidate) {
+                    // Движение на последнем ребре подтверждено действующим заказом в state.
+                    // При любой чужой заявке оставляем обычную очередь на проезд.
+                    const auto end = window.rolling_junction_end(issued, next_nodes, clear, safe_stop,
+                        [&](std::size_t i) {
+                            return can_wait(next_nodes[i]) && (i == 0 || !opposite(i - 1).shared);
+                        });
+                    if (end) {
+                        boundary = end;
+                        rolling_junction = true;
+                    }
                 }
                 if (!group_exit && boundary == 0 && at_entry && issued.size() == 1 && !detour && !allowed.first_approach &&
                     progress.waiting_for_release() && ready_to_cross(*mission, plan, step, *graph, current)) {
@@ -2792,6 +2813,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     f["window_edges"] = grant_edges;
                     if (shared.any()) f["shared_edges"] = shared.to_ullong();
                     if (before_conflict) f["staged_before_group"] = true;
+                    if (rolling_candidate) f["rolling_candidate"] = true;
                     if (group) f["group_stop"] = {{"first", group->first}, {"edge_limit", group->edge_limit},
                                                    {"lead_robot", group->lead_robot}, {"clearance", group_exit}};
                 });
@@ -2915,7 +2937,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 bids.push_back(std::move(bid));
                 pending.push_back({&candidate, std::move(route), detour, decision,
                                    group && group->first && (shared.any() || grant_edges == group->edge_limit), shared,
-                                   before_conflict,
+                                   before_conflict, rolling_junction,
                                    grant_edges < next_edges.size() ? std::optional{next_nodes[grant_edges + 1]} : std::nullopt,
                                    grants_when_checked});
             }
@@ -2930,7 +2952,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const auto* graph = maps_.find(mission.map_id);
                 // Очерёдность относится к одному снимку. После чужой новой выдачи
                 // пересчитаем её в следующем проходе с уже установленным резервом.
-                if ((proposal.shared.any() || proposal.before_conflict) && grants != proposal.grants_when_checked) continue;
+                if ((proposal.shared.any() || proposal.before_conflict || proposal.rolling_junction) &&
+                    grants != proposal.grants_when_checked) continue;
                 if (extensions_.contains(mission.id) || (grants != proposal.grants_when_checked &&
                     !traffic_gate_.check(*graph, occupants, held, proposal.route).granted)) continue;
                 const auto count = proposal.route.nodes.size();
@@ -2954,7 +2977,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     request.set_revision(candidate.plan->progress[candidate.step].revision() + 1);
                     request.set_released_nodes(static_cast<std::uint32_t>(count));
                     queued = queue_extension(std::move(request), std::move(proposal.route), proposal.decision,
-                                             proposal.shared, proposal.before_conflict);
+                                             proposal.shared, proposal.before_conflict, proposal.rolling_junction);
                 }
                 if (!queued) continue;
                 update_held(mission.robot_id);
@@ -2964,6 +2987,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     spdlog::info("[traffic] opposing group: {} goes first to {}", mission.id, graph->nodes[stop].id);
                 else if (proposal.shared.any())
                     spdlog::info("[traffic] following passage: {} clears to {}", mission.id, graph->nodes[stop].id);
+                else if (proposal.rolling_junction)
+                    spdlog::info("[traffic] rolling junction: {} extends to {}", mission.id, graph->nodes[stop].id);
                 if (!junctions.empty())
                     spdlog::info("[traffic] junction {}: {} released to {} for mission {} (entry {} ms, crossing {} ms)",
                                  graph->nodes[junctions.front()].id, mission.robot_id, graph->nodes[stop].id, mission.id,

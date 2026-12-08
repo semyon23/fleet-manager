@@ -379,6 +379,63 @@ TEST_CASE("A crossing needs an exit before the next independent junction", "[jun
     CHECK(cluster.junction_end(p.first(2), p.subspan(1), 3, true, yes) == 0);
 }
 
+TEST_CASE("The last edge of base can roll into an uncontested junction", "[rolling-junction]") {
+    Graph g;
+    g.nodes = {{"A"}, {"P"}, {"X"}, {"Q"}, {"Y"}, {"D"}, {"B"}, {"C"}, {"E"}};
+    // A, X и Y — перекрёстки. P — подход к X, Q — первый выход из X.
+    g.edges = {{"AP",0,1,1}, {"PX",1,2,1}, {"XQ",2,3,1}, {"QY",3,4,1}, {"YD",4,5,1},
+               {"BA",6,0,1}, {"CA",7,0,1}, {"BX",6,2,1}, {"EY",8,4,1}};
+    const GrantWindow window(g, 1.0);
+    constexpr std::array base{0U, 1U};
+    constexpr std::array tail{1U, 2U, 3U, 4U, 5U};
+    const auto path = std::span(tail);
+    const auto safe = [](std::size_t) { return true; };
+
+    TrafficPassages claims;
+    std::optional<std::size_t> opposing_edge;
+    const auto uncontested = [&](std::size_t i) {
+        return claims.can_wait("test", g.nodes[tail[i]].id, "robot") &&
+            (i == 0 || opposing_edge != i - 1);
+    };
+
+    // Пока робот едет A–P, обычная граница сохраняет base до P.
+    REQUIRE(window.junction_end(base, path, 4, true, safe) == 0);
+
+    SECTION("reserve X and its exit while leaving A protected") {
+        // Резервируем P–X–Q. Подъезд к Y останется в horizon.
+        CHECK(window.rolling_junction_end(base, path, 4, safe, uncontested) == 2);
+        CHECK(window.rolling_junction_end(base, path, 2, safe, uncontested) == 2);
+        claims.add("test", "Y", "peer", TrafficPassages::Part::UnreleasedTail);
+        CHECK(window.rolling_junction_end(base, path, 4, safe, uncontested) == 2);
+    }
+
+    SECTION("keep base if X has no usable exit") {
+        CHECK(window.rolling_junction_end(base, path, 1, safe, uncontested) == 0);
+        CHECK(window.rolling_junction_end(base, path, 4,
+            [](auto i) { return i != 2; }, uncontested) == 0);
+        CHECK(window.rolling_junction_end(base, path.first(2), 1, safe, uncontested) == 0);
+    }
+
+    SECTION("leave the approach to the normal queue when another robot needs it") {
+        const auto i = GENERATE(0U, 1U, 2U);
+        claims.add("test", g.nodes[path[i]].id, "peer", TrafficPassages::Part::UnreleasedTail);
+        CHECK(window.rolling_junction_end(base, path, 4, safe, uncontested) == 0);
+    }
+
+    SECTION("leave the approach to the normal queue on an opposing edge") {
+        opposing_edge = GENERATE(0U, 1U);
+        CHECK(window.rolling_junction_end(base, path, 4, safe, uncontested) == 0);
+    }
+
+    SECTION("a longer issued route and a reached boundary use the usual rule") {
+        constexpr std::array longer_base{6U, 0U, 1U};
+        const auto reached = std::span(base).last(1);
+        CHECK(window.rolling_junction_end(longer_base, path, 4, safe, uncontested) == 0);
+        CHECK(window.rolling_junction_end(reached, path, 4, safe, uncontested) == 0);
+        CHECK(window.junction_end(reached, path, 4, true, safe) == 2);
+    }
+}
+
 TEST_CASE("Only ready contenders at a shared junction change order", "[junction-passage]") {
     std::vector<JunctionBid> bids{
         {"map", {2,3}, {20'000, 2'000, {1,0}, true}},

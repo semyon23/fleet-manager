@@ -102,6 +102,23 @@ std::optional<std::size_t> GrantWindow::junction_end(std::span<const std::uint32
     return issued.size() == 1 ? shared_exit(path, clear, shared, safe_stop) : 0;
 }
 
+std::size_t GrantWindow::rolling_junction_end(std::span<const std::uint32_t> issued,
+    std::span<const std::uint32_t> path, std::size_t clear,
+    const std::function<bool(std::size_t)>& safe_stop,
+    const std::function<bool(std::size_t)>& uncontested) const {
+    if (issued.size() != 2 || path.size() < 2 || !is_junction(issued.front()) ||
+        is_junction(issued.back()) || !is_junction(path[1])) return 0;
+
+    // Считаем границу от подхода. Предыдущее пересечение и ребро остаются в резерве.
+    // Требуем точку за перекрёстком даже при завершении шага.
+    const auto end = junction_end(issued.last(1), path, std::min(clear, intersection_lookahead),
+                                  false, safe_stop);
+    if (!end || !*end) return 0;
+    for (std::size_t i = 0; i <= *end; ++i)
+        if (!uncontested(i)) return 0;
+    return *end;
+}
+
 std::size_t GrantWindow::shared_exit(std::span<const std::uint32_t> path, std::size_t clear,
     const PassageEdges& shared, const std::function<bool(std::size_t)>& safe_exit) const {
     if (path.empty() || clear >= path.size()) throw std::invalid_argument("invalid passage");

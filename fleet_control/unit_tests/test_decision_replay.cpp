@@ -145,6 +145,13 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
             nodes, clear, true, safe_stop,
             GrantWindow::PassageEdges{frame.value("shared_edges", frame.value("winner_edges", 0ULL))});
     }
+    if (frame.value("rolling_candidate", false)) {
+        REQUIRE(boundary == 0);
+        boundary = planner.grant_window.rolling_junction_end(std::span(owner->nodes).subspan(owner->reached),
+            nodes, clear, safe_stop, [&](std::size_t i) {
+                return can_wait(nodes[i]) && (i == 0 || !shared(i - 1));
+            });
+    }
     if (frame.value("staged_before_group", false)) {
         REQUIRE(boundary == 0);
         REQUIRE_FALSE(frame.at("group_stop").at("first").get<bool>());
@@ -230,6 +237,31 @@ TEST_CASE("First approach falls back when stopping at C would close an exit",
                {"can_wait", {{"1", true}, {"2", true}}}, {"parking", {{"1", b_free}, {"2", false}}},
                {"opposing", json::array()}, {"clears_future", false}, {"remaining", 0},
                {"gate", replay::gate_record(GateResult{true, "", 3}, {})}, {"window_edges", b_free ? 1 : 0}};
+    routing::Router router(g, 1);
+    replay_frame(g, router, TimedDetourPlanner(g, 1), frame);
+}
+
+TEST_CASE("Replay keeps a moving approach when a peer claims the crossing",
+          "[rolling-junction][decision-replay]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"P"}, {"X"}, {"Q"}, {"R"}, {"B"}, {"C"}};
+    g.edges = {{"AP",0,1,1}, {"PX",1,2,1}, {"XQ",2,3,1}, {"QR",3,4,1},
+               {"BA",5,0,1}, {"CA",6,0,1}, {"BX",5,2,1}};
+    g = read_map(replay::map_record(g, 1));
+    const ProtectedRoute base{"r", "m/s0", "test", 1, {0, 1}, {0}, 0};
+    const ProtectedRoute wanted{"r", "m/s0", "test", 1, {0, 1, 2, 3, 4}, {0, 1, 2, 3}, 0};
+    const auto peer_claim = GENERATE(false, true);
+    // Резервы позволяют весь путь, но чужой horizon к X оставляет обычную очередь.
+    json frame{{"wanted", wanted}, {"held", std::vector{base}},
+               {"occupants", std::vector<TrafficOccupant>{{"r", "test", "A", true, false}}},
+               {"router", false}, {"confirm", false}, {"prior_wait", nullptr},
+               {"stage_junction", true}, {"rolling_candidate", true},
+               {"can_wait", {{"1", true}, {"2", !peer_claim}, {"3", true}}}, {"parking", {{"2", true}}},
+               {"opposing", json::array()}, {"clears_future", false}, {"remaining", 1'000},
+               {"gate", replay::gate_record(GateResult{true, "", wanted.nodes.size()}, {})},
+               {"window_edges", peer_claim ? 0 : 2}};
     routing::Router router(g, 1);
     replay_frame(g, router, TimedDetourPlanner(g, 1), frame);
 }

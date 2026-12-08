@@ -63,6 +63,13 @@ public:
         std::span<const std::uint32_t> path, std::size_t clear, bool ends_step,
         const std::function<bool(std::size_t)>& safe_stop, const PassageEdges& shared = {}) const;
 
+    // Вызов после подтверждения движения на последнем ребре base. Проверяем
+    // каждый индекс нового участка, включая подход и выход. Ноль оставляет base прежней.
+    std::size_t rolling_junction_end(std::span<const std::uint32_t> issued,
+        std::span<const std::uint32_t> path, std::size_t clear,
+        const std::function<bool(std::size_t)>& safe_stop,
+        const std::function<bool(std::size_t)>& uncontested) const;
+
     // Первая пригодная остановка за ближайшим общим участком.
     // Результат — число рёбер от начала path, 0 оставляет прежнюю base.
     std::size_t shared_exit(std::span<const std::uint32_t> path, std::size_t clear,
