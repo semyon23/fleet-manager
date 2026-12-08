@@ -60,6 +60,71 @@ std::vector<TrafficOccupant> occupants() {
 
 } // namespace
 
+TEST_CASE("A clear shortcut can replace an older detour before departure", "[departure-route]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"X"}, {"U"}, {"V"}, {"C"}, {"Y"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i) g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"AX", 0, 1, 2}, {"XC", 1, 4, 2},
+               {"AU", 0, 2, 3}, {"UV", 2, 3, 3}, {"VC", 3, 4, 3}, {"CY", 4, 5, 2}};
+    // При назначении планировали A–U–V–C. Первый выезд ещё не выдан.
+    std::vector held{route("A", 0)};
+    ProtectedRoute wanted{"A", "A/s0", "test", 1, {0, 2, 3, 4}, {2, 3, 4}, 0};
+    std::vector<TrafficOccupant> robots{{"A", "test", "A", true, true}};
+    bool shortcut_expected = true;
+    bool original_clear = true;
+    bool confirmed = true;
+    bool stage = false;
+    bool can_wait_at_x = true;
+    SECTION("X has been released before leaving A") {}
+    SECTION("if the old route is blocked the same shortcut is a regular detour") {
+        robots.push_back({"peer", "test", "U", true, false});
+        original_clear = false;
+    }
+    SECTION("another robot still occupies X") {
+        robots.push_back({"peer", "test", "X", true, false});
+        shortcut_expected = false;
+    }
+    SECTION("the first movement is already part of base") {
+        held[0].nodes.push_back(2);
+        held[0].edges.push_back(2);
+        held[0].reached = wanted.reached = 1;
+        robots[0].node = "U";
+        shortcut_expected = false;
+    }
+    SECTION("equal routing cost keeps the previously selected path") {
+        g.edges[0].cost = 5;
+        shortcut_expected = false;
+    }
+    SECTION("replacement is unavailable without a confirmed stop") {
+        confirmed = shortcut_expected = false;
+    }
+    SECTION("a shortcut still stops before the first intersection") { stage = true; }
+    SECTION("the old approach is available if the shortcut has no usable stop") {
+        stage = true;
+        can_wait_at_x = shortcut_expected = false;
+    }
+
+    routing::Router router(g, 1.0);
+    const GrantWindow window(g, 1.0);
+    const auto result = FixedRouteGate{}.plan_extension(g, robots, held, wanted,
+        [&](std::uint32_t node) { return node != 1 || can_wait_at_x; },
+        confirmed ? &router : nullptr, nullptr, false, &window, stage, {}, true);
+    REQUIRE(result.granted);
+    if (shortcut_expected) {
+        REQUIRE(result.detour);
+        CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 1, 4});
+        CHECK(result.detour->edges == std::vector<std::uint32_t>{0, 1});
+        CHECK(result.released_nodes == (stage ? 2 : 3));
+        CHECK(result.shorter_departure == original_clear);
+    } else {
+        CHECK_FALSE(result.detour);
+        CHECK(result.released_nodes == (stage ? 3 : wanted.nodes.size()));
+    }
+    CHECK(result.first_approach == stage);
+}
+
 TEST_CASE("Grant priority grows only with actual waiting at the same boundary", "[grant-priority]") {
     using namespace std::chrono_literals;
     const GrantWait::Clock::time_point start{};

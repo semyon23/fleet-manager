@@ -42,8 +42,13 @@ public:
     // Быстрейший путь от from до ближайшей по времени из targets. Нет пути — nullopt.
     // from среди targets — путь из одного узла, 0 с
     // Фильтр получает индекс ребра и его конечный узел. Вызывается синхронно.
+    // max_expansions == 0 означает поиск без дополнительного лимита.
     using AllowEdge = std::function<bool(uint32_t, uint32_t)>;
-    std::optional<Route> route(uint32_t from, std::span<const uint32_t> targets, const AllowEdge& allow_edge = {});
+    std::optional<Route> route(uint32_t from, std::span<const uint32_t> targets,
+                               const AllowEdge& allow_edge = {}, std::size_t max_expansions = 0);
+
+    // Тот же вес, что в Route::seconds, для указанного пути по этой карте.
+    double path_seconds(std::span<const uint32_t> edges) const;
 
     // Путь до той же цели с выдачей только свободного подъезда. В каждой точке
     // подъезда оставшееся время по карте должно уменьшаться, включая первый поворот.

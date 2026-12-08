@@ -44,6 +44,7 @@ namespace routing {
     struct Router::Impl {
         Csr graph;
         std::vector<uint32_t> edge_from; // откуда ребро — чтобы пройти маршрут назад от цели
+        std::vector<double> edge_seconds;
         std::vector<uint32_t> component;
         uint32_t component_count = 0;
 
@@ -152,6 +153,7 @@ namespace routing {
         std::vector<std::pair<uint32_t, uint32_t> > ends;
         std::vector<EdgeData> data;
         s.edge_from.resize(graph.edges.size());
+        s.edge_seconds.assign(graph.edges.size(), kInf);
         for (uint32_t i = 0; i < graph.edges.size(); ++i) {
             const GraphEdge &edge = graph.edges[i];
             s.edge_from[i] = edge.from;
@@ -160,7 +162,8 @@ namespace routing {
                 continue; // maxSpeed 0 — по ребру не проехать
             }
             ends.emplace_back(edge.from, edge.to);
-            data.push_back({edge.length / speed + edge.cost, i});
+            s.edge_seconds[i] = edge.length / speed + edge.cost;
+            data.push_back({s.edge_seconds[i], i});
         }
         s.graph = Csr(boost::edges_are_unsorted_multi_pass, ends.begin(), ends.end(), data.begin(), nodes);
 
@@ -182,7 +185,8 @@ namespace routing {
 
     Router &Router::operator=(Router &&) noexcept = default;
 
-    std::optional<Route> Router::route(uint32_t from, std::span<const uint32_t> targets, const AllowEdge &allow_edge) {
+    std::optional<Route> Router::route(uint32_t from, std::span<const uint32_t> targets,
+                                      const AllowEdge &allow_edge, std::size_t max_expansions) {
         Impl &s = *impl_;
         if (std::ranges::find(targets, from) != targets.end()) {
             return Route{{from}, {}, 0.0}; // уже на месте
@@ -192,7 +196,7 @@ namespace routing {
         }
         uint32_t reached = kNone;
         const auto source = std::span<const uint32_t>(&from, 1);
-        const auto visitor = Impl::RouteVisitor{{}, &s, &reached};
+        const auto visitor = Impl::RouteVisitor{{}, &s, &reached, max_expansions ? &max_expansions : nullptr};
         if (allow_edge) {
             // Фильтруем рёбра во время поиска на существующем графе.
             const auto view = boost::make_filtered_graph(s.graph, FilterEdges{&s.graph, &allow_edge});
@@ -210,6 +214,12 @@ namespace routing {
         }
         s.reset();
         return result;
+    }
+
+    double Router::path_seconds(std::span<const uint32_t> edges) const {
+        double seconds = 0;
+        for (auto edge : edges) seconds += impl_->edge_seconds.at(edge);
+        return seconds;
     }
 
     std::optional<Approach> Router::approach(

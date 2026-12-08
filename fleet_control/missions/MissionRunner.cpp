@@ -1,6 +1,7 @@
 #include "MissionRunner.hpp"
 #include "fleet/Availability.hpp"
 #include "alarms/AlarmEngine.hpp"
+#include "move_tail.hpp"
 #include "traffic/Deadlock.hpp"
 #include "traffic/GroupPassage.hpp"
 #include "missions/DecisionCapture.hpp"
@@ -121,6 +122,16 @@ fms1::Action to_action(const json& item) {
         }
     }
     return action;
+}
+
+bool can_replan_actions(const json& actions) {
+    // Control кладёт действия только на конечный узел. Dispatch сверяет
+    // это с фактическим заказом перед изменением его horizon.
+    return std::ranges::all_of(actions, [](const json& action) {
+        const auto type = action.find("actionType");
+        return type != action.end() && type->is_string() &&
+               fms::move_tail::is_load_action(type->get_ref<const std::string&>());
+    });
 }
 
 // Исходный маршрут и объезд используют одинаковые координаты, скорость и цель.
@@ -1569,7 +1580,7 @@ void MissionRunner::observe_extension(
 bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
                                      const Graph& graph) const {
     if (plan.traffic_version != graph.version || plan.status_instance != mission_stream_instance_ ||
-        step >= mission.steps.size() || !mission.steps[step].actions.empty() ||
+        step >= mission.steps.size() || !can_replan_actions(mission.steps[step].actions) ||
         step >= plan.progress.size() || step >= plan.step_attempts.size() ||
         plan.step_attempts[step] != 1) return false;
 
@@ -2480,6 +2491,14 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     wanted.edges.push_back(edge->second);
                 }
 
+                const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
+                const auto& actions = mission->steps.at(step).actions;
+                const bool stage_first_base = current.edges.empty(); // Add защитил старт.
+                const bool recheck_departure = step == 0 && stage_first_base && candidate.step_attempt == 1 &&
+                    !actions.empty() && can_replan_actions(actions);
+                // Сначала обычный state с подтверждением order в стартовой точке.
+                if (recheck_departure && !at_boundary) continue;
+
                 capture.begin(mission->id, *graph, maps_.default_speed(), [&](json& f) {
                     f = {{"mission", mission->id}, {"step", step}, {"attempt", candidate.step_attempt},
                          {"revision", progress.revision()}, {"at_ms", now}, {"remaining", remaining},
@@ -2493,12 +2512,11 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     capture.observe([&](json& f) { f["can_wait"][std::to_string(node)] = ok; });
                     return ok;
                 };
-                const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
                 // Пока подтверждается новый заказ, частичный подъезд может увести за развилку.
                 // Ждём только там, где после подтверждения сможем проверить замену хвоста.
                 const bool wait_for_step_confirmation =
                     step > 0 && progress.released_nodes() == 1 && !at_boundary &&
-                    mission->steps.at(step).actions.empty() &&
+                    can_replan_actions(actions) &&
                     step < plan.step_attempts.size() && plan.step_attempts[step] == 1;
                 auto* detour_router = at_boundary ? maps_.router(mission->map_id) : nullptr;
                 const auto waiting = detour_waits_.find(mission->id);
@@ -2512,8 +2530,6 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     },
                     std::chrono::steady_clock::now(),
                     waiting == detour_waits_.end() ? nullptr : &waiting->second};
-                // Add уже защитил старт. Первая команда движения выбирает подход.
-                const bool stage_first_base = current.edges.empty();
                 const auto same_direction = [&](std::span<const std::uint32_t> path, std::size_t i) {
                     if (!i || i + 1 >= path.size()) return false;
                     const bool ok = follow_stop(candidate, *graph, path[i - 1], path[i], path[i + 1]);
@@ -2526,7 +2542,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 auto allowed = traffic_gate_.plan_extension(
                     *graph, occupants, held, wanted, can_wait, detour_router,
                     &timing, wait_for_step_confirmation, &timed->grant_window, stage_first_base,
-                    [&](auto i) { return same_direction(wanted.nodes, i); });
+                    [&](auto i) { return same_direction(wanted.nodes, i); }, recheck_departure);
 
                 const auto choose_group = [&] {
                     if (!passages) passages.emplace(traffic_passages(active));
@@ -2556,6 +2572,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 }
                 capture.observe([&](json& f) {
                     f["stage_first_base"] = stage_first_base;
+                    f["recheck_departure"] = recheck_departure;
                     f["stage_junction"] = true;
                     if (entry_group) {
                         if (entry_group->shared.any()) f["group_checked_prefix"] = entry_group->edge_limit;

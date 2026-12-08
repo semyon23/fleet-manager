@@ -154,10 +154,10 @@ GateResult FixedRouteGate::plan_extension(
     const DetourTiming* timing,
     bool wait_for_step_confirmation,
     const GrantWindow* grant_window, bool stage_first_base,
-    const std::function<bool(std::size_t)>& following_stop) const {
+    const std::function<bool(std::size_t)>& following_stop, bool recheck_departure) const {
     auto result = check_impl(graph, occupants, routes, wanted,
         RecoveryBounds{graph.map_id, graph.version, true, {}},
-        &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window);
+        &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window, recheck_departure);
     if ((!stage_first_base && !following_stop) || !grant_window || result.wait) return result;
 
     // free_nodes учитывает первый занятый узел или ребро даже тогда, когда
@@ -179,14 +179,23 @@ GateResult FixedRouteGate::plan_extension(
         }
     }
     if (!stage_first_base || !held->edges.empty()) return result;
-    const auto& path = result.detour ? result.detour->nodes : wanted.nodes;
-    if (const auto end = grant_window->approach_end(path)) {
-        const auto stop = GrantWindow::last_usable_stop(std::min(*end, clear - 1),
-            [&](std::size_t i) { return can_wait(path[i]); });
-        result.released_nodes = 1 + stop;
-        result.granted = stop > 0;
-        result.first_approach = true;
-        if (!result.granted && result.reason.empty()) result.reason = "no safe stop before the first junction";
+    const auto stage_approach = [&](GateResult& choice, std::size_t free_count) {
+        const auto& path = choice.detour ? choice.detour->nodes : wanted.nodes;
+        if (const auto end = grant_window->approach_end(path)) {
+            const auto stop = GrantWindow::last_usable_stop(std::min(*end, free_count - 1),
+                [&](std::size_t i) { return can_wait(path[i]); });
+            choice.released_nodes = 1 + stop;
+            choice.granted = stop > 0;
+            choice.first_approach = true;
+            if (!choice.granted && choice.reason.empty()) choice.reason = "no safe stop before the first junction";
+        }
+    };
+    stage_approach(result, clear);
+    if (!result.granted && result.shorter_departure) {
+        // Быстрый путь может не оставить места дождаться проезда.
+        // Исходный маршрут уже проверен по всему пути.
+        result = {true, {}, wanted.nodes.size()};
+        stage_approach(result, result.released_nodes);
     }
     return result;
 }
@@ -201,7 +210,8 @@ GateResult FixedRouteGate::check_impl(
     routing::Router* detour_router,
     const DetourTiming* timing,
     bool wait_for_step_confirmation,
-    const GrantWindow* grant_window) const {
+    const GrantWindow* grant_window,
+    bool recheck_departure) const {
 
     if (!recovery.complete || recovery.map != graph.map_id ||
         recovery.version != graph.version) {
@@ -415,6 +425,14 @@ GateResult FixedRouteGate::check_impl(
         const auto outside_corridor = [&](std::uint32_t node) {
             return (!grant_window || !grant_window->inside_corridor(node)) && (*can_wait)(node);
         };
+        const auto free = [&](std::uint32_t edge, std::uint32_t to) {
+            const auto lane = guard.owner(resources.lane_resource(edge));
+            const auto node = guard.owner(resources.node_resource(to));
+            return (!lane || *lane == robot) && (!node || *node == robot);
+        };
+        // Ищем путь до той же физической точки прибытия.
+        const auto goal = wanted.nodes.back();
+        const auto start = old.nodes.back();
         // Сначала ищем первый занятый ресурс по ходу движения. Если путь
         // открыт до цели, промежуточная точка ожидания не требуется.
         for (auto i = old_size; i < wanted.nodes.size(); ++i) {
@@ -453,14 +471,6 @@ GateResult FixedRouteGate::check_impl(
 
             // Сравниваем найденный подъезд с доступным объездом.
             if (detour_router && old.reached + 1 == old_size) {
-                const auto free = [&](std::uint32_t edge, std::uint32_t to) {
-                    const auto lane = guard.owner(resources.lane_resource(edge));
-                    const auto node = guard.owner(resources.node_resource(to));
-                    return (!lane || *lane == robot) && (!node || *node == robot);
-                };
-                // Ищем свободный путь до той же физической точки прибытия.
-                const auto goal = wanted.nodes.back();
-                const auto start = old.nodes.back();
                 const auto wait_here = [&](const DetourWait& wait) {
                     return GateResult{false, wait.reason, old_size, std::nullopt, wait, wait.blocker};
                 };
@@ -531,6 +541,23 @@ GateResult FixedRouteGate::check_impl(
                 }
             }
             return {i > old_size, std::move(reason), i, {}, {}, blocker->first, free_nodes};
+        }
+        if (recheck_departure && detour_router && old_size == 1 && start != goal) {
+            // С момента назначения мог открыться короткий путь. Поиск имеет
+            // бюджет, а исходный путь уже проверен и остаётся доступен.
+            constexpr std::size_t max_expansions = 4'000;
+            const auto seconds = detour_router->path_seconds(wanted.edges);
+            auto shorter = detour_router->route(start, std::span(&goal, 1), free, max_expansions);
+            if (shorter && !shorter->edges.empty() && shorter->seconds + 0.001 < seconds &&
+                !guard.extend(robot, 1, shorter->nodes, shorter->edges)) {
+                return {
+                    .granted = true,
+                    .reason = std::format("shorter departure {:.2f}s (previous {:.2f}s)", shorter->seconds, seconds),
+                    .released_nodes = old_size + shorter->edges.size(),
+                    .detour = std::move(shorter),
+                    .shorter_departure = true
+                };
+            }
         }
         return {true, {}, wanted.nodes.size()};
     }

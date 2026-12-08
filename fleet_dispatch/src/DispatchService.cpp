@@ -500,7 +500,8 @@ asio::awaitable<grpc::Status> DispatchService::extend_mission(const dv1::ExtendM
                                "step " + request.move_node_id() + " is not the current move step (current: " + step.id() + ")"};
     }
 
-    const auto& progress = mission.status().steps(mission.current_index()).move();
+    const auto& step_status = mission.status().steps(mission.current_index());
+    const auto& progress = step_status.move();
     const std::uint32_t last = progress.revision();
     const std::uint32_t released = mission.released_nodes();
     const std::uint32_t wanted = request.has_released_nodes() ? request.released_nodes() : released;
@@ -557,7 +558,10 @@ asio::awaitable<grpc::Status> DispatchService::extend_mission(const dv1::ExtendM
     fms::v1::MoveStep next;
     std::string tail_request;
     if (replacing) {
-        if (auto error = prepare_move_tail(step.move(), request.replace_tail(), wanted, next);
+        // Control восстанавливает ID по первой попытке этого шага. На повторной
+        // попытке сохраняем прежний допуск только для маршрутов без действий.
+        const auto order_id = step_status.attempts() == 1 ? mission.current_order_id() : std::string{};
+        if (auto error = prepare_move_tail(step.move(), request.replace_tail(), wanted, next, order_id);
             !error.empty())
             co_return grpc::Status{grpc::StatusCode::INVALID_ARGUMENT, error};
         if (!session->can_replace_tail())

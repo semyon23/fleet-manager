@@ -1,9 +1,7 @@
 #include "../include/OrderBuilder.hpp"
+#include "move_tail.hpp"
 #include "vda5050.hpp"
-#include <algorithm>
-#include <cmath>
 #include <google/protobuf/util/json_util.h>
-#include <google/protobuf/util/message_differencer.h>
 
 namespace {
 
@@ -61,7 +59,7 @@ std::vector<vda5050::Action> to_vda(const google::protobuf::RepeatedPtrField<fms
                                     const std::string& id_prefix) {
     std::vector<vda5050::Action> out;
     for (int i = 0; i < actions.size(); ++i) {
-        out.push_back(to_vda(actions[i], id_prefix + "-" + std::to_string(i)));
+        out.push_back(to_vda(actions[i], fms::move_tail::generated_action_id(id_prefix, i)));
     }
     return out;
 }
@@ -152,53 +150,15 @@ std::string validate_action_step(const fms::v1::ActionStep& step) {
 
 std::string prepare_move_tail(const fms::v1::MoveStep& current,
                               const fms::dispatch::v1::RouteTail& tail,
-                              std::uint32_t wanted, fms::v1::MoveStep& result) {
+                              std::uint32_t wanted, fms::v1::MoveStep& result,
+                              std::string_view order_id) {
     if (auto error = validate_move_step(current); !error.empty()) return error;
     const auto total = static_cast<std::uint32_t>(current.nodes_size());
     const auto released = current.has_released_nodes() ? current.released_nodes() : total;
-    if (tail.from_index() < released - 1 || tail.from_index() >= total ||
-        tail.edges_size() != tail.nodes_size() || wanted < released) {
-        return "tail: invalid anchor, edges or released count";
-    }
-
-    const auto has_actions = [](const auto& element) { return !element.actions().empty(); };
-    if (std::ranges::any_of(current.nodes(), has_actions) ||
-        std::ranges::any_of(current.edges(), has_actions) ||
-        std::ranges::any_of(tail.nodes(), has_actions) ||
-        std::ranges::any_of(tail.edges(), has_actions)) {
-        return "tail: replacement requires a move without actions";
-    }
-
-    const int anchor = static_cast<int>(tail.from_index());
-    const auto& map = current.nodes(anchor).map_id();
-    for (const auto& node : tail.nodes()) {
-        if (node.map_id() != map || !std::isfinite(node.x()) || !std::isfinite(node.y()) ||
-            !std::isfinite(node.theta()) || !std::isfinite(node.allowed_deviation_xy()) ||
-            node.allowed_deviation_xy() < 0 || !std::isfinite(node.allowed_deviation_theta()) ||
-            node.allowed_deviation_theta() < 0) {
-            return "tail: invalid node geometry or map";
-        }
-    }
-    for (const auto& edge : tail.edges()) {
-        if (edge.has_maximum_speed() &&
-            (!std::isfinite(edge.maximum_speed()) || edge.maximum_speed() <= 0)) {
-            return "tail: invalid edge speed";
-        }
-        if (!std::isfinite(edge.orientation())) return "tail: invalid edge orientation";
-    }
-
-    auto next = current;
-    // Узел стыка и все рёбра до него уже входят в прежний маршрут.
-    next.mutable_nodes()->DeleteSubrange(anchor + 1, current.nodes_size() - anchor - 1);
-    next.mutable_edges()->DeleteSubrange(anchor, current.edges_size() - anchor);
-    next.mutable_nodes()->MergeFrom(tail.nodes());
-    next.mutable_edges()->MergeFrom(tail.edges());
-    next.set_released_nodes(wanted);
+    fms::v1::MoveStep next;
+    if (auto error = fms::move_tail::rebuild(current, tail, released, wanted, order_id, next);
+        !error.empty()) return error;
     if (auto error = validate_move_step(next); !error.empty()) return error;
-    if (!google::protobuf::util::MessageDifferencer::Equals(
-            current.nodes(current.nodes_size() - 1), next.nodes(next.nodes_size() - 1))) {
-        return "tail: destination must stay the same";
-    }
     result.Swap(&next);
     return {};
 }
@@ -214,7 +174,7 @@ vda5050::Order build_move_order(const std::string& order_id, const fms::v1::Move
     for (int i = 0; i < step.nodes_size(); ++i) {
         // узлы: sequenceId 0, 2, 4, ...
         order.nodes.push_back(to_vda(step.nodes(i), 2 * i, i < released_count,
-                                     order_id + "-n" + std::to_string(i)));
+                                     fms::move_tail::node_action_prefix(order_id, i)));
     }
     for (int i = 0; i < step.edges_size(); ++i) {
         // ребро i между узлами i и i+1: sequenceId 1, 3, 5, ...; released, если released его конечный узел
@@ -248,6 +208,6 @@ vda5050::Order build_action_order(const std::string& order_id, const fms::v1::Ac
     vda5050::Order order;
     order.order_id = order_id;
     order.order_update_id = 0;
-    order.nodes.push_back(to_vda(here, 0, true, order_id + "-n0"));
+    order.nodes.push_back(to_vda(here, 0, true, fms::move_tail::node_action_prefix(order_id, 0)));
     return order;
 }

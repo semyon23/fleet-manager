@@ -1,8 +1,8 @@
 #include "missions/ExecutionRecovery.hpp"
 #include "missions/RecoveryAssessment.hpp"
 #include "fleet/Availability.hpp"
+#include "move_tail.hpp"
 #include <algorithm>
-#include <cmath>
 #include <iterator>
 #include <map>
 #include <google/protobuf/util/message_differencer.h>
@@ -55,39 +55,6 @@ bool compatible_progress(const fms1::MoveProgress& p, const fms1::MoveStep& move
            p.last_node_index() < p.released_nodes() &&
            p.last_node_id() == move.nodes(static_cast<int>(p.last_node_index())).node_id() &&
            p.confirmed_revision() <= p.revision() && p.revision() <= grant.revision;
-}
-
-bool replay_tail(fms1::MoveStep& move, const dp::RouteTail& tail, const Graph& graph,
-                 std::size_t issued, std::size_t reached) {
-    const auto total = static_cast<std::size_t>(move.nodes_size());
-    if (issued >= total || tail.from_index() < issued - 1 || tail.from_index() >= total ||
-        tail.nodes_size() != tail.edges_size() || reached != issued - 1) return false;
-
-    const auto has_actions = [](const auto& item) { return !item.actions().empty(); };
-    if (std::ranges::any_of(move.nodes(), has_actions) || std::ranges::any_of(move.edges(), has_actions))
-        return false;
-    for (const auto& node : tail.nodes()) {
-        if (has_actions(node) || !std::isfinite(node.theta()) ||
-            !std::isfinite(node.allowed_deviation_xy()) || node.allowed_deviation_xy() < 0 ||
-            !std::isfinite(node.allowed_deviation_theta()) || node.allowed_deviation_theta() < 0)
-            return false;
-    }
-    for (const auto& edge : tail.edges()) {
-        if (has_actions(edge) || !std::isfinite(edge.orientation()) ||
-            (edge.has_maximum_speed() && (!std::isfinite(edge.maximum_speed()) || edge.maximum_speed() <= 0)))
-            return false;
-    }
-
-    // Узел стыка и выданные рёбра остаются на исходных индексах.
-    const auto goal = move.nodes(move.nodes_size() - 1);
-    const int anchor = static_cast<int>(tail.from_index());
-    move.mutable_nodes()->DeleteSubrange(anchor + 1, move.nodes_size() - anchor - 1);
-    move.mutable_edges()->DeleteSubrange(anchor, move.edges_size() - anchor);
-    move.mutable_nodes()->MergeFrom(tail.nodes());
-    move.mutable_edges()->MergeFrom(tail.edges());
-    traffic::ProtectedRoute geometry;
-    return MessageDifferencer::Equals(goal, move.nodes(move.nodes_size() - 1)) &&
-           set_prefix(geometry, move, graph, move.nodes_size());
 }
 
 bool matches_route(const Authority& a, const fms1::Mission& effective, const fms1::MissionStatus& status) {
@@ -206,8 +173,16 @@ std::optional<Authority> read_authority(const Mission& mission, const Graph& gra
                     const auto issued = g.released_by_revision.back();
                     const auto released = req.has_released_nodes() ? req.released_nodes() : issued;
                     if (req.has_replace_tail()) {
-                        auto replacement = *route;
-                        if (!replay_tail(replacement, req.replace_tail(), graph, issued, reached)) return {};
+                        if (!issued || issued >= static_cast<std::uint32_t>(route->nodes_size()) ||
+                            reached != issued - 1) return {};
+                        fms1::MoveStep replacement;
+                        // Control меняет хвост на первой попытке шага. Применяем
+                        // ту же замену, что dispatch, включая исходный actionId.
+                        const auto order_id = original.mission_id() + "-" + sid;
+                        if (!fms::move_tail::rebuild(*route, req.replace_tail(), issued, released,
+                                                     order_id, replacement).empty()) return {};
+                        traffic::ProtectedRoute geometry;
+                        if (!set_prefix(geometry, replacement, graph, replacement.nodes_size())) return {};
                         route = &g.tails.emplace(rev, std::move(replacement)).first->second;
                     } else if (released <= issued) {
                         return {};

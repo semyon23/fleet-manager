@@ -179,8 +179,8 @@ message RouteTail {
   repeated fms.v1.RouteNode nodes = 2;   // новые узлы после route[from_index]; пусто — маршрут кончается на from_index
   repeated fms.v1.RouteEdge edges = 3;   // edges[0]: route[from_index] -> nodes[0], edges[i]: nodes[i-1] -> nodes[i];
   // размер = размер nodes
-  // Action'ы на конечном узле (pick, drop, startCharging) — в nodes последнего узла, как в MoveStep.
-  // Первая реализация сохраняет цель шага и принимает маршрут без действий.
+  // Замена содержит только геометрию. Невыданные pick/drop переносятся из прежней цели
+  // первой попытки шага с исходными actionId и параметрами.
 }
 
 message ExtendMissionResponse {

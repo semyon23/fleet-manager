@@ -42,6 +42,6 @@ foreach(PROTO_FILE ${PROTO_FILES})
     )
 endforeach()
 
-add_library(proto_lib STATIC ${ALL_GENERATED_SRCS})
+add_library(proto_lib STATIC ${ALL_GENERATED_SRCS} move_tail.cpp)
 target_link_libraries(proto_lib PUBLIC protobuf::libprotobuf gRPC::grpc++)
-target_include_directories(proto_lib PUBLIC ${GEN_PATH})
+target_include_directories(proto_lib PUBLIC ${GEN_PATH} ${CMAKE_CURRENT_SOURCE_DIR}/include)

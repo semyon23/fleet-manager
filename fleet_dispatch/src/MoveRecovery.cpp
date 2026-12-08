@@ -157,13 +157,14 @@ Result reconcile(const fms::database::v1::RobotSpec& robot, const Execution& hea
                                                              : original_move.nodes_size();
         fms::dispatch::v1::ExtendMissionRequest edit;
         fms::v1::MoveStep rebuilt;
+        const auto first_order_id = step.attempts() == 1 ? std::string_view(order_id) : std::string_view{};
         if (!edit.ParseFromString(tail->request_proto()) || !edit.has_replace_tail() ||
             edit.mission_id() != head.mission().mission_id() || edit.move_node_id() != step.node_id() ||
             edit.revision() != previous.move().revision() || !before_release ||
             previous.move().last_node_index() != before_release - 1 ||
             !prepare_move_tail(original_move, edit.replace_tail(),
                                edit.has_released_nodes() ? edit.released_nodes() : before_release,
-                               rebuilt).empty() ||
+                               rebuilt, first_order_id).empty() ||
             !Equal::Equals(current, rebuilt)) {
             return conflict("tail revision");
         }

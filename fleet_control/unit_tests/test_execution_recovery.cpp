@@ -224,6 +224,9 @@ TEST_CASE("Control recovers a replacement by the last applied revision", "[contr
     trip.snapshot["protectedBase"]["nodes"] = {0, 2};
     trip.snapshot["protectedBase"]["edges"] = {2};
 
+    bool with_load = false;
+    SECTION("an original pick is recovered under its initial action ID") { with_load = true; }
+    SECTION("an actionless replacement is still recovered") {}
     SECTION("an edge in the new horizon must connect its two nodes") {
         tail.mutable_edges(1)->set_edge_id("CB");
         trip.journal[1].set_request_proto(edit.SerializeAsString());
@@ -238,6 +241,26 @@ TEST_CASE("Control recovers a replacement by the last applied revision", "[contr
         trip.journal[1].set_recovery_json(trip.snapshot.dump());
         CHECK_FALSE(trip.authority());
         return;
+    }
+    t::Action expected_pick;
+    if (with_load) {
+        // Add — старый, с автоматически созданным ID. Extend хранит только геометрию.
+        trip.mission.steps[0].actions.push_back({{"actionType", "pick"}});
+        expected_pick.set_action_type("pick");
+        expected_pick.set_blocking_type(t::BLOCKING_TYPE_HARD);
+        *trip.add.mutable_mission()->mutable_nodes(0)->mutable_move()->mutable_nodes(1)->add_actions() = expected_pick;
+        executed = trip.add.mission();
+        trip.cp.set_accepted_add(trip.add.SerializeAsString());
+        trip.journal[0].set_request_proto(trip.add.SerializeAsString());
+        auto saved = nlohmann::json::parse(trip.journal[0].recovery_json());
+        saved["mission"] = mission_json(trip.mission);
+        trip.journal[0].set_recovery_json(saved.dump());
+        expected_pick.set_action_id("trip-s0-n1-0");
+        auto* action = step.add_actions();
+        action->set_action_id(expected_pick.action_id());
+        action->set_action_type("pick");
+        action->set_node_id("C");
+        action->set_status(t::ACTION_STATUS_WAITING);
     }
     trip.journal[1].set_request_proto(edit.SerializeAsString());
     trip.journal[1].set_recovery_json(trip.snapshot.dump());
@@ -256,12 +279,20 @@ TEST_CASE("Control recovers a replacement by the last applied revision", "[contr
     move->mutable_nodes()->MergeFrom(tail.nodes());
     move->mutable_edges()->Clear();
     move->mutable_edges()->MergeFrom(tail.edges());
+    if (with_load) *move->mutable_nodes(2)->add_actions() = expected_pick;
     move->set_released_nodes(2);
     p.set_total_nodes(3);
     p.set_released_nodes(2);
     p.set_revision(1);
     trip.cp.set_grant_update(1);
     CHECK(execution_recovery::matches_execution(*pending, trip.cp));
+    if (with_load) {
+        // Вычислить новый ID из позиции C было бы ошибкой сверки.
+        auto* pick = move->mutable_nodes(2)->mutable_actions(0);
+        pick->set_action_id("trip-s0-n2-0");
+        CHECK_FALSE(execution_recovery::matches_execution(*pending, trip.cp));
+        *pick = expected_pick;
+    }
     CHECK_FALSE(execution_recovery::resumable_step(*pending, executed, status));
 
     p.set_confirmed_revision(1);
@@ -300,6 +331,7 @@ TEST_CASE("Control recovers a replacement by the last applied revision", "[contr
     status.clear_current_node_id();
     status.set_state(t::MISSION_STATE_COMPLETED);
     step.set_state(t::STEP_STATE_COMPLETED);
+    if (with_load) step.mutable_actions(0)->set_status(t::ACTION_STATUS_FINISHED);
     trip.robot.mutable_observed_order()->set_update_id(2);
     trip.robot.mutable_observed_order()->set_node_sequence(4);
     const auto final = trip.decide();

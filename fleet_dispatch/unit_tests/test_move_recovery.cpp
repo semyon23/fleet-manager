@@ -74,6 +74,107 @@ TEST_CASE("A move can replace only its unissued tail", "[replace-tail]") {
     CHECK_FALSE(update.nodes[2].released);
 }
 
+TEST_CASE("Changing a route preserves its terminal load action", "[replace-tail][load-tail]") {
+    TailChange change;
+    auto tail = change.request.replace_tail();
+    auto& action = *change.before.mutable_nodes(2)->add_actions();
+    action.set_action_type("pick");
+    action.set_blocking_type(fms::v1::BLOCKING_TYPE_HARD);
+    auto* load = action.add_parameters();
+    load->set_key("loadId");
+    load->mutable_value()->set_string_value("pallet-42");
+
+    bool valid = true;
+    std::string order_id = "m-s";
+    SECTION("an old generated ID stays the same when the node index changes") {}
+    SECTION("an explicit drop ID stays the same") {
+        action.set_action_id("unload-42");
+        action.set_action_type("drop");
+    }
+    SECTION("the request cannot put a different action at the destination") {
+        *tail.mutable_nodes(1)->add_actions() = action;
+        tail.mutable_nodes(1)->mutable_actions(0)->set_action_type("drop");
+        valid = false;
+    }
+    SECTION("the step cannot have another action on an intermediate node") {
+        *change.before.mutable_nodes(1)->add_actions() = action;
+        valid = false;
+    }
+    SECTION("the step cannot have an action on an edge") {
+        *change.before.mutable_edges(1)->add_actions() = action;
+        valid = false;
+    }
+    SECTION("a released destination cannot be moved to a new index") {
+        change.before.set_released_nodes(3);
+        tail.set_from_index(2);
+        valid = false;
+    }
+    SECTION("a different destination pose is rejected") {
+        tail.mutable_nodes(1)->set_x(2);
+        valid = false;
+    }
+    SECTION("an arbitrary terminal action cannot use this replacement") {
+        action.set_action_type("startCharging");
+        valid = false;
+    }
+    SECTION("a retried step cannot replace its terminal action") {
+        order_id.clear();
+        valid = false;
+    }
+
+    auto result = change.before;
+    const auto error = prepare_move_tail(change.before, tail, 3, result, order_id);
+    if (!valid) {
+        CHECK_FALSE(error.empty());
+        CHECK(result.SerializeAsString() == change.before.SerializeAsString());
+        return;
+    }
+
+    REQUIRE(error.empty());
+    const auto first = build_move_order(order_id, change.before);
+    const auto update = build_move_update(order_id, 1, result, 2);
+    CHECK(vda5050::json(update.nodes.front()) == vda5050::json(first.nodes[1]));
+    CHECK(update.nodes.back().node_id == "C");
+    CHECK(update.nodes.back().sequence_id == 6);
+    CHECK(update.nodes[1].actions.empty());
+    CHECK_FALSE(update.nodes.back().released);
+    REQUIRE(update.nodes.back().actions.size() == 1);
+    CHECK(vda5050::json(update.nodes.back().actions[0]) == vda5050::json(first.nodes.back().actions[0]));
+
+    // Если короткий путь снова доступен, второе обновление сохраняет тот же ID.
+    fms::dispatch::v1::RouteTail shorter;
+    shorter.set_from_index(1);
+    *shorter.add_nodes() = tail.nodes(1);
+    shorter.add_edges()->set_edge_id("BC");
+    fms::v1::MoveStep waiting;
+    REQUIRE(prepare_move_tail(change.before, tail, 2, waiting, order_id).empty());
+    fms::v1::MoveStep next;
+    REQUIRE(prepare_move_tail(waiting, shorter, 3, next, order_id).empty());
+    const auto arrival = build_move_update(order_id, 2, next, 2);
+    CHECK(arrival.nodes.back().released);
+    CHECK(arrival.nodes.back().sequence_id == 4);
+    REQUIRE(arrival.nodes.back().actions.size() == 1);
+    CHECK(vda5050::json(arrival.nodes.back().actions[0]) == vda5050::json(first.nodes.back().actions[0]));
+
+    // Прибытие само по себе не закрывает шаг с грузом. Tracker первого
+    // заказа должен принять исходный ID из state после изменения пути.
+    OrderTracker tracker(first, OrderTracker::Clock::now());
+    tracker.update_sent(2, next.nodes_size());
+    vda5050::State state;
+    state.order_id = order_id;
+    state.order_update_id = 2;
+    state.last_node_id = "C";
+    state.last_node_sequence_id = arrival.nodes.back().sequence_id;
+    auto& observed = state.action_states.emplace_back();
+    observed.action_id = arrival.nodes.back().actions[0].action_id;
+    observed.action_status = vda5050::ActionStatus::Waiting;
+    tracker.on_state(state);
+    CHECK(tracker.phase() == OrderTracker::Phase::Accepted);
+    observed.action_status = vda5050::ActionStatus::Finished;
+    tracker.on_state(state);
+    CHECK(tracker.phase() == OrderTracker::Phase::Finished);
+}
+
 namespace {
 using namespace move_recovery;
 namespace db = fms::database::v1;
@@ -170,6 +271,7 @@ struct Example {
 
 TEST_CASE("Tail recovery distinguishes old and new robot routes", "[replace-tail][move-recovery]") {
     TailChange change;
+    bool with_load = false;
     bool old_revision = false;
     bool old_geometry = false;
     auto expected = move_recovery::Decision::Attach;
@@ -183,11 +285,23 @@ TEST_CASE("Tail recovery distinguishes old and new robot routes", "[replace-tail
         old_revision = true;
         expected = move_recovery::Decision::Conflict;
     }
+    SECTION("a checkpoint restores the same load action on the replaced horizon") {
+        with_load = true;
+    }
+    SECTION("before publication the original horizon still carries the same load action") {
+        with_load = old_revision = old_geometry = true;
+        expected = move_recovery::Decision::Wait;
+    }
+    if (with_load) {
+        auto* action = change.before.mutable_nodes(2)->add_actions();
+        action->set_action_type("drop");
+        action->set_blocking_type(fms::v1::BLOCKING_TYPE_HARD);
+    }
 
     Example x;
     fms::v1::MoveStep route;
     auto granted = change.request.has_released_nodes() ? change.request.released_nodes() : 2u;
-    REQUIRE(prepare_move_tail(change.before, change.request.replace_tail(), granted, route).empty());
+    REQUIRE(prepare_move_tail(change.before, change.request.replace_tail(), granted, route, "m-s").empty());
     *x.head.mutable_mission()->mutable_nodes(0)->mutable_move() = route;
     auto* step = x.head.mutable_status()->mutable_steps(0);
     step->clear_actions();
@@ -211,6 +325,19 @@ TEST_CASE("Tail recovery distinguishes old and new robot routes", "[replace-tail
     x.state.node_states.clear();
     x.state.edge_states.clear();
     x.state.action_states.clear();
+    if (with_load) {
+        auto* saved = step->add_actions();
+        saved->set_action_id("m-s-n2-0");
+        saved->set_action_type("drop");
+        saved->set_node_id("C");
+        saved->set_status(fms::v1::ACTION_STATUS_WAITING);
+        auto& observed = x.state.action_states.emplace_back();
+        observed.action_id = seen.nodes.back().actions.front().action_id;
+        observed.action_type = "drop";
+        observed.action_status = v::ActionStatus::Waiting;
+        // Снимки head и grant учитывают уже зарегистрированное действие первого order.
+        x.grant = x.head;
+    }
     for (std::size_t i = 2; i < seen.nodes.size(); ++i) {
         const auto& node = seen.nodes[i];
         const auto& edge = seen.edges[i - 1];
@@ -232,6 +359,10 @@ TEST_CASE("Tail recovery distinguishes old and new robot routes", "[replace-tail
         CHECK(restored->current_step().move().nodes(2).node_id() == "D");
         CHECK(restored->status().steps(0).move().confirmed_revision() == 1);
         CHECK(restored->tail_revision()->request_proto() == change.request.SerializeAsString());
+        if (with_load) {
+            REQUIRE(restored->status().steps(0).actions_size() == 1);
+            CHECK(restored->status().steps(0).actions(0).action_id() == "m-s-n2-0");
+        }
     }
 }
 
