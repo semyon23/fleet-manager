@@ -122,7 +122,7 @@ std::optional<routing::Route> AssignmentTraffic::route(
 
 std::optional<AssignmentTraffic::Assessment> AssignmentTraffic::assess(
     routing::Router& router, std::string_view robot, std::uint32_t from,
-    std::span<const std::uint32_t> targets) const {
+    std::span<const std::uint32_t> targets, bool clear_only) const {
     auto path = route(router, robot, from, targets);
     if (!path) return std::nullopt;
 
@@ -142,11 +142,11 @@ std::optional<AssignmentTraffic::Assessment> AssignmentTraffic::assess(
         }
     if (!blocked) {
         const auto seconds = path->seconds;
-        return Assessment{std::move(*path), seconds};
+        return Assessment{std::move(*path), seconds, true};
     }
 
     std::optional<double> estimate;
-    if (table_) {
+    if (!clear_only && table_) {
         if (const auto wait = forecast_->waiting_time(*table_, DetourTiming::now, id, path->edges))
             estimate = path->seconds + *wait / 1'000.0;
     }
@@ -156,8 +156,9 @@ std::optional<AssignmentTraffic::Assessment> AssignmentTraffic::assess(
     auto detour = router.route(from, std::span(&goal, 1), free);
     if (detour && (!estimate || detour->seconds < *estimate)) {
         const auto seconds = detour->seconds;
-        return Assessment{std::move(*detour), seconds};
+        return Assessment{std::move(*detour), seconds, true};
     }
+    if (clear_only) return std::nullopt;
     return Assessment{std::move(*path), estimate};
 }
 

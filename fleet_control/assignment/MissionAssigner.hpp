@@ -7,6 +7,8 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <functional>
+#include <string>
+#include <unordered_set>
 #include <boost/asio/experimental/channel.hpp>
 #include "fleet/AvailabilityTracker.hpp"
 #include "maps/MapStore.hpp"
@@ -45,6 +47,8 @@ private:
     MissionRunner& runner_;
     Signal wakeup_;                 // «что-то изменилось»: один сигнал на много событий
     asio::steady_timer timer_;      // страховочный проход раз в 5 с
+    // Один обгон при свободном подходе к первой цели даёт приоритет в следующий раз.
+    std::unordered_set<std::string> overtaken_ready_;
     bool stopped_ = false;
 };
 #endif //FLEETMANAGERSYSTEM_MISSIONASSIGNER_HPP

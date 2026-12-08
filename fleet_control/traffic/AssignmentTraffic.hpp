@@ -36,11 +36,13 @@ namespace traffic {
         struct Assessment {
             routing::Route route;
             std::optional<double> seconds; // Пусто, пока время освобождения неизвестно.
+            bool clear = false;           // Весь выбранный путь свободен по снимку.
         };
 
+        // clear_only ищет путь по текущим резервам без ожидания их освобождения.
         std::optional<Assessment> assess(
             routing::Router& router, std::string_view robot, std::uint32_t from,
-            std::span<const std::uint32_t> targets) const;
+            std::span<const std::uint32_t> targets, bool clear_only = false) const;
 
     private:
         RobotId register_robot(const std::string& robot);

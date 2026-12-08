@@ -1315,6 +1315,14 @@ TEST_CASE("Automatic assignment compares a free route with a short route and its
     CHECK(near->route.nodes == expected->nodes);
     CHECK(*near->seconds == expected_seconds);
     CHECK((*near->seconds < *far->seconds) == near_wins);
+    CHECK(near->clear == (expected == &bypass));
+    CHECK(far->clear);
+
+    const auto immediately = snapshot.assess(router, "A", 0, target, true);
+    REQUIRE(immediately);
+    CHECK(immediately->clear);
+    CHECK(immediately->route.nodes == bypass.nodes);
+    CHECK(immediately->seconds == 10.0);
 }
 
 TEST_CASE("A stopped robot can bypass a blocked continuation", "[solo-detour]") {
