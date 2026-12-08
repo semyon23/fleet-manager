@@ -75,6 +75,7 @@ public:
     struct InitialRoute {
         std::uint32_t map_version;
         routing::Route path;
+        bool traffic_detour = false;
     };
 
     // Передаём выбранный при назначении путь до первого шага в AddMission.
@@ -133,6 +134,7 @@ private:
         std::vector<std::uint32_t> step_attempts;
         std::vector<std::vector<std::string>> routes;   // узлы маршрута каждого шага (nodeId)
         std::vector<std::vector<std::string>> edges;    // рёбра маршрута каждого шага (edgeId), для UI
+        std::vector<bool> traffic_detours;              // шаги, где после остановки стоит проверить короткий путь
         std::vector<std::string> planned_nodes;
         std::vector<std::string> planned_edges;
         std::vector<double> seconds;                     // время каждого шага по графу
@@ -286,7 +288,8 @@ private:
     void reconcile(const fms::dispatch::v1::MissionSnapshot& snapshot);
 
     // Миссия для dispatch. nullopt и why — маршрута нет
-    std::optional<fms::v1::Mission> build(const Mission& mission, const std::string& start_node, std::string& why, const routing::Route* initial);
+    std::optional<fms::v1::Mission> build(const Mission& mission, const std::string& start_node, std::string& why,
+                                         const InitialRoute* initial);
     static void copy_status(Mission& mission, const fms::v1::MissionStatus& status);
     void apply(Mission& mission, const fms::v1::MissionStatus& status, std::uint64_t final_version = 0);   // статус из dispatch → документ
     void back_to_queue(Mission& mission, const std::string& why);

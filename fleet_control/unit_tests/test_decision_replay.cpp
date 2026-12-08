@@ -79,7 +79,7 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     auto actual = FixedRouteGate{}.plan_extension(graph, occupants, held, wanted, can_wait,
         frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(),
         &planner.grant_window, frame.value("stage_first_base", false), follow,
-        frame.value("recheck_departure", false));
+        frame.value("recheck_clear_tail", frame.value("recheck_departure", false)));
     const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
     REQUIRE(owner != held.end());
     const auto old = owner->nodes.size();

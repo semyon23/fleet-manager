@@ -65,7 +65,7 @@ namespace traffic {
         // Свободный префикс перед первым занятым ресурсом до выбора остановки.
         std::size_t free_nodes = 0;
         bool first_approach = false;  // Разрешение только на подъезд к первому перекрёстку.
-        bool shorter_departure = false; // Исходный путь проходим, найден более быстрый.
+        bool shorter_tail = false; // Исходный хвост проходим, найден более быстрый.
     };
 
     // All possibly issued step bases from one verified mission/attempt.
@@ -147,7 +147,7 @@ namespace traffic {
         // Подъезд может закончиться внутри коридора перед занятым узлом,
         // если timing подтверждает выезд владельца через другую ветку.
         // stage_first_base ограничивает первую выдачу движения по выбранному пути.
-        // recheck_departure ищет более быстрый путь до той же цели перед первым выездом.
+        // recheck_clear_tail позволяет сравнить два проходимых пути на подтверждённой границе.
         GateResult plan_extension(
             const Graph& graph,
             std::span<const TrafficOccupant> occupants,
@@ -161,7 +161,7 @@ namespace traffic {
             bool stage_first_base = false,
             // Проверка попутной остановки за пересечением по абсолютному индексу в wanted.
             const std::function<bool(std::size_t)>& following_stop = {},
-            bool recheck_departure = false) const;
+            bool recheck_clear_tail = false) const;
 
     private:
         GateResult check_impl(
@@ -175,7 +175,7 @@ namespace traffic {
             const DetourTiming* timing = nullptr,
             bool wait_for_step_confirmation = false,
             const GrantWindow* grant_window = nullptr,
-            bool recheck_departure = false) const;
+            bool recheck_clear_tail = false) const;
     };
 
 } // namespace traffic

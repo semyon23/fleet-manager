@@ -384,3 +384,37 @@ TEST_CASE("A detour becomes the displayed route after robot confirmation", "[sol
     CHECK(nodes == std::vector<std::string>{"A", "B", "D", "C"});
     CHECK(edges == std::vector<std::string>{"AB", "BD", "DC"});
 }
+
+TEST_CASE("A second detour keeps the travelled prefix and the goal", "[remaining-detour]") {
+    auto previous = progress(2, 2, 3);
+    previous.set_total_nodes(6);
+    previous.set_last_node_index(2);
+    previous.set_last_node_id("B");
+    previous.set_waiting_for_release(true);
+
+    auto saved = request();
+    saved.set_revision(3);
+    auto* tail = saved.mutable_replace_tail();
+    tail->set_from_index(2);
+    tail->add_nodes()->set_node_id("D");
+    tail->add_nodes()->set_node_id("C");
+    tail->add_edges()->set_edge_id("BD");
+    tail->add_edges()->set_edge_id("DC");
+    ExtensionCommand command(saved, previous);
+
+    std::vector<std::string> nodes{"A", "P", "B", "X", "Y", "C"};
+    std::vector<std::string> edges{"AP", "PB", "BX", "XY", "YC"};
+    auto applied = progress(3, 2, 4);
+    applied.set_last_node_index(2);
+    applied.set_last_node_id("B");
+    command.observe(applied);
+
+    // ACK dispatch ещё не означает, что робот принял изменённую геометрию.
+    CHECK_FALSE(command.install_tail(applied, nodes, edges));
+    CHECK(nodes == std::vector<std::string>{"A", "P", "B", "X", "Y", "C"});
+    applied.set_confirmed_revision(3);
+    command.observe(applied);
+    REQUIRE(command.install_tail(applied, nodes, edges));
+    CHECK(nodes == std::vector<std::string>{"A", "P", "B", "D", "C"});
+    CHECK(edges == std::vector<std::string>{"AP", "PB", "BD", "DC"});
+}

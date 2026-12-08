@@ -154,10 +154,10 @@ GateResult FixedRouteGate::plan_extension(
     const DetourTiming* timing,
     bool wait_for_step_confirmation,
     const GrantWindow* grant_window, bool stage_first_base,
-    const std::function<bool(std::size_t)>& following_stop, bool recheck_departure) const {
+    const std::function<bool(std::size_t)>& following_stop, bool recheck_clear_tail) const {
     auto result = check_impl(graph, occupants, routes, wanted,
         RecoveryBounds{graph.map_id, graph.version, true, {}},
-        &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window, recheck_departure);
+        &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window, recheck_clear_tail);
     if ((!stage_first_base && !following_stop) || !grant_window || result.wait) return result;
 
     // free_nodes учитывает первый занятый узел или ребро даже тогда, когда
@@ -191,7 +191,7 @@ GateResult FixedRouteGate::plan_extension(
         }
     };
     stage_approach(result, clear);
-    if (!result.granted && result.shorter_departure) {
+    if (!result.granted && result.shorter_tail) {
         // Быстрый путь может не оставить места дождаться проезда.
         // Исходный маршрут уже проверен по всему пути.
         result = {true, {}, wanted.nodes.size()};
@@ -211,7 +211,7 @@ GateResult FixedRouteGate::check_impl(
     const DetourTiming* timing,
     bool wait_for_step_confirmation,
     const GrantWindow* grant_window,
-    bool recheck_departure) const {
+    bool recheck_clear_tail) const {
 
     if (!recovery.complete || recovery.map != graph.map_id ||
         recovery.version != graph.version) {
@@ -542,20 +542,22 @@ GateResult FixedRouteGate::check_impl(
             }
             return {i > old_size, std::move(reason), i, {}, {}, blocker->first, free_nodes};
         }
-        if (recheck_departure && detour_router && old_size == 1 && start != goal) {
-            // С момента назначения мог открыться короткий путь. Поиск имеет
-            // бюджет, а исходный путь уже проверен и остаётся доступен.
+        if (recheck_clear_tail && detour_router && old.reached + 1 == old_size && start != goal) {
+            // Сравниваем только остаток от стыка. Выданные рёбра уже проехали.
+            // Исходный хвост проверен, поэтому поиск можно ограничить по работе.
             constexpr std::size_t max_expansions = 4'000;
-            const auto seconds = detour_router->path_seconds(wanted.edges);
+            const auto remaining = std::span(wanted.edges).subspan(old_size - 1);
+            const auto seconds = detour_router->path_seconds(remaining);
             auto shorter = detour_router->route(start, std::span(&goal, 1), free, max_expansions);
             if (shorter && !shorter->edges.empty() && shorter->seconds + 0.001 < seconds &&
                 !guard.extend(robot, 1, shorter->nodes, shorter->edges)) {
                 return {
                     .granted = true,
-                    .reason = std::format("shorter departure {:.2f}s (previous {:.2f}s)", shorter->seconds, seconds),
+                    .reason = std::format("shorter {} {:.2f}s (previous {:.2f}s)",
+                                          old_size == 1 ? "departure" : "tail", shorter->seconds, seconds),
                     .released_nodes = old_size + shorter->edges.size(),
                     .detour = std::move(shorter),
-                    .shorter_departure = true
+                    .shorter_tail = true
                 };
             }
         }

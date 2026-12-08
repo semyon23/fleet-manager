@@ -117,12 +117,68 @@ TEST_CASE("A clear shortcut can replace an older detour before departure", "[dep
         CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 1, 4});
         CHECK(result.detour->edges == std::vector<std::uint32_t>{0, 1});
         CHECK(result.released_nodes == (stage ? 2 : 3));
-        CHECK(result.shorter_departure == original_clear);
+        CHECK(result.shorter_tail == original_clear);
     } else {
         CHECK_FALSE(result.detour);
         CHECK(result.released_nodes == (stage ? 3 : wanted.nodes.size()));
     }
     CHECK(result.first_approach == stage);
+}
+
+TEST_CASE("A stopped robot can shorten only the remaining part of a detour", "[remaining-detour]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"B"}, {"X"}, {"Y"}, {"D"}, {"C"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i) g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"AB", 0, 1, 80}, {"BX", 1, 2, 6}, {"XY", 2, 3, 6}, {"YC", 3, 5, 6},
+               {"BD", 1, 4, 3}, {"DC", 4, 5, 4}};
+    // A–B уже пройден и защищён. Сравниваем 18 с через X и 7 с через D.
+    std::vector<ProtectedRoute> held{{"lead", "lead/s0", "test", 1, {0, 1}, {0}, 1}};
+    auto wanted = held.front();
+    wanted.nodes.insert(wanted.nodes.end(), {2, 3, 5});
+    wanted.edges.insert(wanted.edges.end(), {1, 2, 3});
+    std::vector<TrafficOccupant> robots{{"lead", "test", "B", true, true}};
+    bool recheck = true;
+    bool shortcut = true;
+
+    SECTION("the shortcut has opened") {}
+    SECTION("the shortcut still belongs to another robot") {
+        robots.push_back({"peer", "test", "D", true, false});
+        shortcut = false;
+    }
+    SECTION("the order is still moving through A to B") {
+        held[0].reached = wanted.reached = 0;
+        robots[0].node = "A";
+        robots[0].stationary = false;
+        shortcut = false;
+    }
+    SECTION("the existing remainder is already faster") {
+        // D выгоднее только если ошибочно включить в сравнение пройденные 80 с.
+        g.edges[4].cost = 20;
+        shortcut = false;
+    }
+    SECTION("an ordinary grant keeps its route") {
+        recheck = shortcut = false;
+    }
+
+    routing::Router router(g, 1.0);
+    const auto grant = FixedRouteGate{}.plan_extension(g, robots, held, wanted,
+        [](std::uint32_t) { return true; }, &router, nullptr, false, nullptr, false, {}, recheck);
+    REQUIRE(grant.granted);
+    if (shortcut) {
+        REQUIRE(grant.detour);
+        CHECK(grant.detour->nodes == std::vector<std::uint32_t>{1, 4, 5});
+        CHECK(grant.detour->edges == std::vector<std::uint32_t>{4, 5});
+        CHECK(grant.detour->seconds == 7.0);
+        CHECK(grant.shorter_tail);
+        CHECK(grant.released_nodes == 4); // Счётчик включает узлы A и B.
+    } else {
+        CHECK_FALSE(grant.detour);
+        CHECK(grant.released_nodes == 5);
+    }
+    CHECK(held.front().nodes == std::vector<std::uint32_t>{0, 1});
+    CHECK(held.front().edges == std::vector<std::uint32_t>{0});
 }
 
 TEST_CASE("Grant priority grows only with actual waiting at the same boundary", "[grant-priority]") {

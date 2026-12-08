@@ -279,7 +279,7 @@ asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string st
             }
     }
     std::string why;
-    std::optional<fms1::Mission> built = build(*mission, start_node, why, initial ? &initial->path : nullptr);
+    std::optional<fms1::Mission> built = build(*mission, start_node, why, initial ? &*initial : nullptr);
     if (!built) {
         sending_.erase(mission_id);
         finish(*mission, "FAILED", MissionError{"NO_ROUTE", why});
@@ -424,7 +424,8 @@ asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string st
     }
 }
 
-std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const std::string& start_node, std::string& why, const routing::Route* initial) {
+std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const std::string& start_node,
+                                                 std::string& why, const InitialRoute* initial) {
     const Graph* graph = maps_.find(mission.map_id);
     routing::Router* router = maps_.router(mission.map_id);
     if (!graph) {
@@ -453,7 +454,8 @@ std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const 
         }
 
         std::optional<routing::Route> calculated;
-        const auto* route = i == 0 ? initial : nullptr;
+        const auto* assigned = i == 0 ? initial : nullptr;
+        const auto* route = assigned ? &assigned->path : nullptr;
         if (!route) {
             calculated = router->route(*from, graph->arrival_nodes(*node));
             if (calculated) route = &*calculated;
@@ -491,6 +493,7 @@ std::optional<fms1::Mission> MissionRunner::build(const Mission& mission, const 
 
         plan.routes.push_back(std::move(ids));
         plan.edges.push_back(std::move(edge_ids));
+        plan.traffic_detours.push_back(assigned && assigned->traffic_detour);
         plan.seconds.push_back(route->seconds);
 
         // Пока трафик не подключён, control разрешает весь шаг.
@@ -533,6 +536,7 @@ void MissionRunner::update_plan(Plan& plan, const fms1::MissionStatus& status,
                 progress.revision() >= extension->request().revision()) {
                 // До подтверждения Live Map показывает предыдущий путь.
                 if (!extension->install_tail(progress, plan.routes[i], plan.edges[i])) break;
+                plan.traffic_detours[i] = true;
                 plan.tail_write.reset();
             }
 
@@ -1093,6 +1097,7 @@ asio::awaitable<void> MissionRunner::restore(std::string mission_id, Job job, st
         // Сохраняем существующий способ оценки времени для c1b.
         // Геометрия ниже остаётся именно из dispatch.
         double seconds = 0;
+        bool traffic_detour = false;
         if (graph && router) {
             auto from = graph->find_node(ids.front());
             auto to = graph->find_node(ids.back());
@@ -1101,6 +1106,9 @@ asio::awaitable<void> MissionRunner::restore(std::string mission_id, Job job, st
                 std::vector<uint32_t> targets = {*to};
                 if (auto route = router->route(*from, targets)) {
                     seconds = route->seconds;
+                    // При восстановлении уже рассчитан маршрут по пустой карте.
+                    traffic_detour = !std::ranges::equal(route->edges, edge_ids, std::ranges::equal_to{},
+                        [&](std::uint32_t index) -> const std::string& { return graph->edges.at(index).id; });
                 }
             }
         }
@@ -1113,6 +1121,7 @@ asio::awaitable<void> MissionRunner::restore(std::string mission_id, Job job, st
 
         plan.routes.push_back(std::move(ids));
         plan.edges.push_back(std::move(edge_ids));
+        plan.traffic_detours.push_back(traffic_detour);
         plan.seconds.push_back(seconds);
         plan.progress.push_back(std::move(progress));
     }
@@ -2498,6 +2507,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     !actions.empty() && can_replan_actions(actions);
                 // Сначала обычный state с подтверждением order в стартовой точке.
                 if (recheck_departure && !at_boundary) continue;
+                bool recheck_clear_tail = recheck_departure ||
+                    (at_boundary && !stage_first_base && plan.traffic_detours[step]);
 
                 capture.begin(mission->id, *graph, maps_.default_speed(), [&](json& f) {
                     f = {{"mission", mission->id}, {"step", step}, {"attempt", candidate.step_attempt},
@@ -2539,10 +2550,39 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     return ok;
                 };
                 const auto grants_when_checked = grants;
-                auto allowed = traffic_gate_.plan_extension(
-                    *graph, occupants, held, wanted, can_wait, detour_router,
-                    &timing, wait_for_step_confirmation, &timed->grant_window, stage_first_base,
-                    [&](auto i) { return same_direction(wanted.nodes, i); }, recheck_departure);
+                const auto check_route = [&] {
+                    return traffic_gate_.plan_extension(
+                        *graph, occupants, held, wanted, can_wait, detour_router,
+                        &timing, wait_for_step_confirmation, &timed->grant_window, stage_first_base,
+                        [&](auto i) { return same_direction(wanted.nodes, i); }, recheck_clear_tail);
+                };
+                auto allowed = check_route();
+                if (allowed.shorter_tail && !stage_first_base) {
+                    // Свободный короткий путь должен дать допустимый участок
+                    // движения. Иначе на этом же снимке проверяем прежний хвост.
+                    const auto& route = *allowed.detour;
+                    const auto& window = timed->grant_window;
+                    const auto clear = allowed.released_nodes - old_size;
+                    const auto opposing_edge = [&](std::size_t i) {
+                        return opposing_lane(opposing, graph->map_id, graph->nodes[route.nodes[i]].id,
+                                             graph->nodes[route.nodes[i + 1]].id, mission->robot_id).shared;
+                    };
+                    const auto can_stop = [&](std::size_t i) {
+                        return traffic::GrantWindow::opposing_stop_allowed(i, route.edges.size(), false, opposing_edge) &&
+                               stop_admitted(*mission, plan, step, route.nodes[i], i + 1 == route.nodes.size(), false);
+                    };
+                    const auto safe_stop = [&](std::size_t i) {
+                        return (i + 1 == route.nodes.size() || can_wait(route.nodes[i])) && can_stop(i);
+                    };
+                    const auto end = window.junction_end(std::span(current.nodes).subspan(current.reached),
+                                                        route.nodes, clear, true, safe_stop);
+                    const auto grant = end ? *end : window.limit(std::span(route.nodes).first(clear + 1),
+                        std::span(route.edges).first(clear), remaining, can_wait, can_stop);
+                    if (!grant) {
+                        recheck_clear_tail = false;
+                        allowed = check_route();
+                    }
+                }
 
                 const auto choose_group = [&] {
                     if (!passages) passages.emplace(traffic_passages(active));
@@ -2573,6 +2613,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 capture.observe([&](json& f) {
                     f["stage_first_base"] = stage_first_base;
                     f["recheck_departure"] = recheck_departure;
+                    f["recheck_clear_tail"] = recheck_clear_tail;
                     f["stage_junction"] = true;
                     if (entry_group) {
                         if (entry_group->shared.any()) f["group_checked_prefix"] = entry_group->edge_limit;

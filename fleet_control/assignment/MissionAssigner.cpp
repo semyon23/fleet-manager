@@ -139,12 +139,13 @@ void MissionAssigner::assign() {
         size_t wait_robot = 0;
         bool unknown_wait = false;
         traffic::AssignmentTraffic* traffic = nullptr;
+        std::vector<double> nominal_times;
 
         if (!free_nodes.empty()) {
-            const auto times = router->times_to(targets, free_nodes, free_nodes.size(), kInf);
+            nominal_times = router->times_to(targets, free_nodes, free_nodes.size(), kInf);
             std::vector<std::pair<double, size_t>> ranked;
-            for (size_t i = 0; i < times.size(); ++i) {
-                if (times[i] < kInf) ranked.emplace_back(times[i], i);
+            for (size_t i = 0; i < nominal_times.size(); ++i) {
+                if (nominal_times[i] < kInf) ranked.emplace_back(nominal_times[i], i);
             }
             std::ranges::sort(ranked);
 
@@ -257,7 +258,9 @@ void MissionAssigner::assign() {
             if (best_route) {
                 // Следующие назначения этого прохода уже увидят нашу зависимость.
                 traffic->note_intent(mission->robot_id, *best_route, 1);
-                initial.emplace(MissionRunner::InitialRoute{graph->version, std::move(*best_route)});
+                // Используем уже найденное время по пустой карте.
+                const bool traffic_detour = best_route->seconds > nominal_times[best_free] + 0.001;
+                initial.emplace(MissionRunner::InitialRoute{graph->version, std::move(*best_route), traffic_detour});
             }
             runner_.start_mission(*mission, start_node, scoped, std::move(initial));
             if (scoped) return;
