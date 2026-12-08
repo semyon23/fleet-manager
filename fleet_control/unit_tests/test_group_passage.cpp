@@ -49,3 +49,54 @@ TEST_CASE("Following compares both orders through a merge", "[following-passage]
     CHECK(first_following_approach(window, {far, near}, ranks) == 1);
     CHECK(first_following_approach(window, {near, far}, ranks) == 0);
 }
+
+// Две машины едут к одной станции за пределами ближайшей выдачи.
+// Тот, кто может освободить чужую цель, получает проверенный выход первым.
+TEST_CASE("A group can clear a passage before reaching a shared station", "[group-progress]") {
+    Graph graph;
+    graph.nodes.resize(15);
+    const GrantWindow window(graph, 1.0);
+    constexpr std::array visitor{0U, 2U, 3U, 4U, 5U, 6U, 7U};
+    constexpr std::array park{1U, 2U, 3U, 4U, 5U, 6U, 7U};
+    constexpr std::array inbound{8U, 3U, 2U, 0U};
+    constexpr std::array cross{9U, 4U, 3U, 8U, 10U};
+    std::array requests{
+        StoppedPassage{park, {12, 300'000}, GrantWindow::PassageEdges{0b1111}, true},
+        StoppedPassage{visitor, {1, 10}, GrantWindow::PassageEdges{0b1111}, true},
+        StoppedPassage{inbound, {1, 0}, GrantWindow::PassageEdges{0b111}, true},
+        StoppedPassage{cross, {1, 0}, GrantWindow::PassageEdges{0b0010}, false},
+    };
+
+    // Станция 7 пока закрыта. После общей полосы можно остановиться на узле 6.
+    auto stop = [](std::size_t robot, std::size_t i) { return robot < 2 && i == 5; };
+    const auto selected = first_stopped_exit(window, requests, stop);
+    REQUIRE(selected.has_value());
+    CHECK(selected->member == 1);
+    CHECK(selected->edges == 5);
+
+    std::swap(requests[0], requests[1]);
+    const auto reversed = first_stopped_exit(window, requests, stop);
+    REQUIRE(reversed.has_value());
+    CHECK(reversed->member == 0);
+
+    requests[0].ready = false;
+    const auto only_confirmed = first_stopped_exit(window, requests, stop);
+    REQUIRE(only_confirmed.has_value());
+    CHECK(only_confirmed->member == 1);
+
+    const auto blocked = [](std::size_t, std::size_t) { return false; };
+    CHECK_FALSE(first_stopped_exit(window, requests, blocked));
+}
+
+// Отказ первой точки сам по себе не закрывает ближайший проезд.
+// Отдельный встречный участок за выходом остаётся в horizon.
+TEST_CASE("A passage ends before a second independent conflict", "[group-progress]") {
+    Graph graph;
+    graph.nodes.resize(18);
+    const GrantWindow window(graph, 1.0);
+    constexpr std::array path{0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U};
+    const GrantWindow::PassageEdges shared{0b10000011};
+    CHECK(window.shared_exit(path, 8, shared, [](auto i) { return i == 6; }) == 6);
+    CHECK(window.shared_exit(path, 8, shared, [](auto i) { return i == 8; }) == 0);
+    CHECK(window.shared_exit(path, 4, shared, [](auto i) { return i == 6; }) == 0);
+}

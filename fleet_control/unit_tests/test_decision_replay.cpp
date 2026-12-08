@@ -79,25 +79,37 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     auto actual = FixedRouteGate{}.plan_extension(graph, occupants, held, wanted, can_wait,
         frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(),
         &planner.grant_window, frame.value("stage_first_base", false), follow);
+    const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
+    REQUIRE(owner != held.end());
+    const auto old = owner->nodes.size();
+    REQUIRE(old > 0);
     const bool opposing_entry = frame.value("opposing_entry", false);
+    const auto group = frame.find("group_stop");
+    const bool clearance = group != frame.end() && group->value("clearance", false);
+    const auto checked_prefix = frame.value("group_checked_prefix", std::size_t{0});
     if (opposing_entry) {
         REQUIRE((actual.first_approach && !actual.granted && !actual.wait && !actual.detour));
         REQUIRE(frame.at("group_stop").at("first").get<bool>());
         actual = FixedRouteGate{}.check(graph, occupants, held, wanted);
         REQUIRE(actual.granted);
+    } else if (checked_prefix) {
+        REQUIRE(clearance);
+        REQUIRE_FALSE(actual.granted);
+        auto prefix = wanted;
+        REQUIRE(checked_prefix <= prefix.nodes.size() - old);
+        prefix.nodes.resize(old + checked_prefix);
+        prefix.edges.resize(prefix.nodes.size() - 1);
+        actual = FixedRouteGate{}.check(graph, occupants, held, prefix);
+        REQUIRE(actual.granted);
     }
     REQUIRE(replay::gate_record(actual, tick).dump() == frame.at("gate").dump());
 
-    const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
-    REQUIRE(owner != held.end());
-    const auto old = owner->nodes.size();
-    REQUIRE(old > 0);
     const bool has_window = actual.granted && actual.released_nodes > old;
     REQUIRE(has_window == frame.contains("window_edges"));
     if (!has_window) return;
     const auto nodes = actual.detour ? std::span(actual.detour->nodes) : std::span(wanted.nodes).subspan(old - 1);
     const auto edges = actual.detour ? std::span(actual.detour->edges) : std::span(wanted.edges).subspan(old - 1);
-    const bool at_entry = opposing_entry ||
+    const bool at_entry = opposing_entry || clearance ||
         (frame.value("stage_junction", false) && planner.grant_window.is_junction(nodes[1]));
     const auto free_nodes = at_entry && !actual.detour ? actual.free_nodes : 0;
     const auto clear = std::max(actual.released_nodes, free_nodes) - old;
@@ -111,20 +123,27 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     const auto stop = [&](std::size_t i) {
         const bool clears = frame.at("clears_future").get<bool>() && i == clear;
         bool first = false;
-        if (const auto group = frame.find("group_stop"); group != frame.end()) {
+        if (group != frame.end()) {
             first = group->at("first").get<bool>();
             const auto limit = group->at("edge_limit").get<std::size_t>();
-            if (i > limit || (first && !at_entry && i != limit)) return false;
+            if (i > limit || (first && (!at_entry || clearance) && i != limit)) return false;
         }
         return (first || GrantWindow::opposing_stop_allowed(i, edges.size(), clears, shared)) &&
                frame.at("parking").at(std::to_string(i)).get<bool>();
     };
-    // У старых кадров остаются правила той версии, на которой их записали.
-    auto boundary = frame.value("stage_junction", false) ? planner.grant_window.junction_end(
-        std::span(owner->nodes).subspan(owner->reached), nodes, clear, true, [&](auto i) {
-            return (i + 1 == nodes.size() || can_wait(nodes[i]) ||
-                    (!actual.first_approach && !actual.detour && same_direction(nodes, i))) && stop(i);
-        }, GrantWindow::PassageEdges{frame.value("shared_edges", frame.value("winner_edges", 0ULL))}) : std::nullopt;
+    const auto safe_stop = [&](std::size_t i) {
+        return (i + 1 == nodes.size() || can_wait(nodes[i]) ||
+                (!actual.first_approach && !actual.detour && same_direction(nodes, i))) && stop(i);
+    };
+    std::optional<std::size_t> boundary;
+    if (clearance) {
+        const auto exit = group->at("edge_limit").get<std::size_t>();
+        boundary = exit <= clear && safe_stop(exit) ? exit : 0;
+    } else if (frame.value("stage_junction", false)) {
+        boundary = planner.grant_window.junction_end(std::span(owner->nodes).subspan(owner->reached),
+            nodes, clear, true, safe_stop,
+            GrantWindow::PassageEdges{frame.value("shared_edges", frame.value("winner_edges", 0ULL))});
+    }
     if (frame.value("staged_before_group", false)) {
         REQUIRE(boundary == 0);
         REQUIRE_FALSE(frame.at("group_stop").at("first").get<bool>());

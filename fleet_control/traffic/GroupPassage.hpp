@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -87,6 +88,48 @@ inline std::optional<std::size_t> first_stopped_pair(std::span<const PassageTimi
         }
     }
     return first_passage(pair);
+}
+
+struct StoppedPassage {
+    std::span<const std::uint32_t> nodes;
+    GrantRank rank;
+    GrantWindow::PassageEdges shared;
+    bool ready;
+};
+
+struct PassageExit {
+    std::size_t member;
+    std::size_t edges;
+};
+
+// Когда нет проезда до цели шага, ищем первый ход, который освобождает
+// ближайший общий участок. Выдачу и пригодность остановки проверяет can_stop.
+inline std::optional<PassageExit> first_stopped_exit(const GrantWindow& window,
+    std::span<const StoppedPassage> group,
+    const std::function<bool(std::size_t, std::size_t)>& can_stop) {
+    std::optional<PassageExit> first;
+    std::tuple<std::size_t, GrantRank> best{};
+    for (std::size_t i = 0; i < group.size(); ++i) {
+        const auto& member = group[i];
+        if (!member.ready || member.nodes.size() < 2) continue;
+        const auto end = window.shared_exit(member.nodes, member.nodes.size() - 1,
+            member.shared, [&](auto at) { return can_stop(i, at); });
+        if (!end) continue;
+
+        // Ставим вперёд того, кто освобождает свой узел для других заявок.
+        // Новый конец выдачи должен оставить этот путь открытым.
+        const auto released = std::ranges::count_if(group, [&](const auto& peer) {
+            return &peer != &member &&
+                std::ranges::find(peer.nodes, member.nodes.front()) != peer.nodes.end() &&
+                std::ranges::find(peer.nodes, member.nodes[end]) == peer.nodes.end();
+        });
+        const auto score = std::tuple{static_cast<std::size_t>(released), member.rank};
+        if (!first || score > best) {
+            first = PassageExit{i, end};
+            best = score;
+        }
+    }
+    return first;
 }
 
 struct JunctionBid {

@@ -104,6 +104,7 @@ std::optional<std::size_t> GrantWindow::junction_end(std::span<const std::uint32
 
 std::size_t GrantWindow::shared_exit(std::span<const std::uint32_t> path, std::size_t clear,
     const PassageEdges& shared, const std::function<bool(std::size_t)>& safe_exit) const {
+    if (path.empty() || clear >= path.size()) throw std::invalid_argument("invalid passage");
     if (shared.none() || !clear) return 0;
     // Первая пригодная точка за одним непрерывным общим участком.
     const auto bound = std::min(clear, intersection_lookahead);
@@ -115,9 +116,8 @@ std::size_t GrantWindow::shared_exit(std::span<const std::uint32_t> path, std::s
     }
     while (edge < bound && shared[edge]) ++edge;
     for (auto i = edge + 1; i <= bound; ++i) {
-        if (shared[i - 1]) return 0;             // Начался другой общий участок.
-        if (is_junction(path[i])) continue;
-        return !shared[i] && safe_exit(i) ? i : 0;
+        if (shared[i - 1] || shared[i]) return 0; // До следующего общего участка нужен свой выход.
+        if (!is_junction(path[i]) && safe_exit(i)) return i;
     }
     return 0;
 }

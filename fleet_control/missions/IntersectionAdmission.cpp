@@ -94,7 +94,8 @@ bool MissionRunner::at_opposing_entry(const OpposingRequests& requests, const Mi
 
 std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
     const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,
-    const OpposingRequests& opposing, std::span<const traffic::TrafficOccupant> occupants,
+    const OpposingRequests& opposing, const traffic::TrafficPassages& passages,
+    std::span<const traffic::TrafficOccupant> occupants,
     std::span<const traffic::ProtectedRoute> held, std::int64_t now) {
     struct Member {
         GrantCandidate candidate;
@@ -168,21 +169,28 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
 
     std::vector<traffic::PassageTiming> timings;
     timings.reserve(group.size());
+    std::vector<traffic::StoppedPassage> stopped;
+    stopped.reserve(group.size());
     for (auto& member : group) {
         const auto& entry = member.candidate;
-        if (member.path.size() - 1 > traffic::GrantWindow::intersection_lookahead) return std::nullopt;
+        const auto count = std::min(member.path.size() - 1, traffic::GrantWindow::intersection_lookahead);
         member.nodes.push_back(traffic_routes_.at(entry.mission->robot_id).nodes.back());
-        for (const auto& id : std::span(entry.plan->edges[entry.step]).subspan(member.anchor)) {
+        for (const auto& id : std::span(entry.plan->edges[entry.step]).subspan(member.anchor, count)) {
             const auto edge = graph.edge_index.find(id);
             if (edge == graph.edge_index.end()) return std::nullopt;
             member.edges.push_back(edge->second);
             member.nodes.push_back(graph.edges[edge->second].to);
         }
-        if (member.nodes.size() != member.path.size() ||
-            !std::ranges::equal(member.nodes, member.path,
+        if (!std::ranges::equal(member.nodes, member.path.first(count + 1),
                 [&](auto node, const auto& id) { return graph.nodes[node].id == id; })) return std::nullopt;
     }
 
+    const auto proposed = [&](const Member& member, std::size_t count) {
+        auto base = traffic_routes_.at(member.candidate.mission->robot_id);
+        base.edges.insert(base.edges.end(), member.edges.begin(), member.edges.begin() + count);
+        base.nodes.insert(base.nodes.end(), member.nodes.begin() + 1, member.nodes.begin() + count + 1);
+        return base;
+    };
     for (const auto& member : group) {
         const auto& entry = member.candidate;
         const auto& mission = *entry.mission;
@@ -195,6 +203,16 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
         const auto* robot = traffic_availability_->live_status(mission.robot_id, mission_stream_instance_);
         if (!robot || robot->paused() || robot->safety().emergency_stop() != fms::v1::EMERGENCY_STOP_NONE ||
             robot->safety().field_violation()) return std::nullopt;
+
+        traffic::GrantWindow::PassageEdges opposing_edges;
+        for (std::size_t i = 0; i < opposing_edges.size() && i + 1 < member.path.size(); ++i)
+            opposing_edges.set(i, opposing_lane(opposing, graph.map_id,
+                member.path[i], member.path[i + 1], mission.robot_id).shared);
+        const bool at_stop = !future && base.reached == base.edges.size() &&
+            entry.plan->progress[current].waiting_for_release() &&
+            stopped_on_node(*robot, graph, member.path.front()) &&
+            ready_to_cross(mission, *entry.plan, current, graph, base);
+        stopped.push_back({member.nodes, entry.rank, opposing_edges, at_stop});
 
         traffic::Time approach = 0;
         if (base.reached < base.edges.size()) {
@@ -237,15 +255,12 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
         }
         if (shared >= member.edges.size()) return std::nullopt;
 
-        auto wanted = base;
-        wanted.edges.insert(wanted.edges.end(), member.edges.begin(), member.edges.end());
-        wanted.nodes.insert(wanted.nodes.end(), member.nodes.begin() + 1, member.nodes.end());
         const auto stop = member.nodes.back();
         // Для стоящей пары конечная точка на встречном ребре не освобождает полосу.
         // После прохода соседа здесь можно будет закончить обычной выдачей.
-        const bool parks_in_lane = group.size() == 2 && opposing_lane(opposing, graph.map_id,
-            member.path[member.path.size() - 2], member.path.back(), mission.robot_id).shared;
-        const bool can_go_first = !parks_in_lane && traffic_gate_.check(graph, occupants, held, wanted).granted &&
+        const bool parks_in_lane = group.size() == 2 && opposing_edges[member.edges.size() - 1];
+        const bool can_go_first = member.nodes.size() == member.path.size() && !parks_in_lane &&
+            traffic_gate_.check(graph, occupants, held, proposed(member, member.edges.size())).granted &&
             stop_admitted(mission, *entry.plan, entry.step, stop, true, false) &&
             !traffic::parking_blocks_exit(*router, stop, parked, departures) &&
             std::ranges::none_of(departures, [stop](const auto& route) { return route.goal == stop; });
@@ -257,18 +272,45 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
                            entry.rank, can_go_first});
     }
 
-    const auto first = timings.size() == 2 ? traffic::first_stopped_pair(std::span(timings).first<2>())
-                                           : traffic::first_passage(timings);
+    auto first = timings.size() == 2 ? traffic::first_stopped_pair(std::span(timings).first<2>())
+                                     : traffic::first_passage(timings);
+    std::size_t exit_edges = 0;
+    if (!first) {
+        // Занятая цель или выезд после действия не отменяют безопасный
+        // проезд до промежуточного узла, который освобождает общую полосу.
+        std::vector<bool> occupied(group.size());
+        const auto exit = traffic::first_stopped_exit(window, stopped, [&](std::size_t i, std::size_t end) {
+            if (occupied[i]) return false;
+            const auto& member = group[i];
+            const auto& entry = member.candidate;
+            const auto& mission = *entry.mission;
+            const bool finishes = end + 1 == member.path.size();
+            const auto node = member.path[end];
+            if (!finishes && !passages.can_wait(graph.map_id, node, mission.robot_id) &&
+                !passages.can_wait_following(graph.map_id, node, mission.robot_id,
+                    {member.path[end - 1], member.path[end + 1]})) return false;
+            // Если префикс занят, более длинный путь по той же дороге тоже занят.
+            occupied[i] = !traffic_gate_.check(graph, occupants, held, proposed(member, end)).granted;
+            return !occupied[i] &&
+                stop_admitted(mission, *entry.plan, entry.step, member.nodes[end], finishes, false);
+        });
+        if (exit) {
+            first = exit->member;
+            exit_edges = exit->edges;
+        }
+    }
     if (!first) return std::nullopt;
     const auto& winner = group[*first];
+    const auto granted = exit_edges ? exit_edges : winner.edges.size();
     const auto& self = *std::ranges::find_if(group, [&](const Member& member) {
         return member.candidate.mission == candidate.mission;
     });
-    if (&self == &winner) return GroupPassage{true, self.edges.size(), winner.candidate.mission->robot_id};
+    if (&self == &winner) return GroupPassage{true, granted, winner.candidate.mission->robot_id,
+        exit_edges ? stopped[*first].shared : traffic::GrantWindow::PassageEdges{}};
 
     // Уступающий может подъехать до точки перед первым общим узлом.
     // Действующие проверки дальше выберут, можно ли на этой точке ждать.
-    const auto conflict = std::ranges::find_first_of(self.nodes, winner.nodes);
+    const auto conflict = std::ranges::find_first_of(self.nodes, std::span(winner.nodes).first(granted + 1));
     if (conflict == self.nodes.end()) return std::nullopt;
     const auto index = static_cast<std::size_t>(conflict - self.nodes.begin());
     return GroupPassage{false, index == 0 ? 0 : index - 1, winner.candidate.mission->robot_id};

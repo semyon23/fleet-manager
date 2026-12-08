@@ -63,6 +63,11 @@ public:
         std::span<const std::uint32_t> path, std::size_t clear, bool ends_step,
         const std::function<bool(std::size_t)>& safe_stop, const PassageEdges& shared = {}) const;
 
+    // Первая пригодная остановка за ближайшим общим участком.
+    // Результат — число рёбер от начала path, 0 оставляет прежнюю base.
+    std::size_t shared_exit(std::span<const std::uint32_t> path, std::size_t clear,
+        const PassageEdges& shared, const std::function<bool(std::size_t)>& safe_exit) const;
+
     struct FollowingPassage {
         std::size_t end;
         PassageEdges edges;
@@ -122,9 +127,6 @@ public:
                       const std::function<bool(std::size_t)>& can_stop = {}) const;
 
 private:
-    std::size_t shared_exit(std::span<const std::uint32_t> path, std::size_t clear,
-        const PassageEdges& shared, const std::function<bool(std::size_t)>& safe_exit) const;
-
     static constexpr Time target = 15'000;
     std::vector<Time> durations_;
     std::vector<std::vector<std::uint32_t>> outgoing_;

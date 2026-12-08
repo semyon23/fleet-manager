@@ -246,10 +246,12 @@ private:
         bool first;
         std::size_t edge_limit;
         std::string_view lead_robot;
+        traffic::GrantWindow::PassageEdges shared{}; // Если выбран ближайший выход, а не цель шага.
     };
     std::optional<GroupPassage> opposing_group(
         const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,
-        const OpposingRequests& opposing, std::span<const traffic::TrafficOccupant> occupants,
+        const OpposingRequests& opposing, const traffic::TrafficPassages& passages,
+        std::span<const traffic::TrafficOccupant> occupants,
         std::span<const traffic::ProtectedRoute> held, std::int64_t now);
     bool clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,
                                  const GrantCandidate& peer, std::span<const std::uint32_t> edges,

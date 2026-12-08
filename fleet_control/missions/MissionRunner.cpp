@@ -2528,16 +2528,26 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     &timing, wait_for_step_confirmation, &timed->grant_window, stage_first_base,
                     [&](auto i) { return same_direction(wanted.nodes, i); });
 
+                const auto choose_group = [&] {
+                    if (!passages) passages.emplace(traffic_passages(active));
+                    return opposing_group(*graph, *timed, candidate, opposing, *passages, occupants, held, now);
+                };
+                const auto unreleased = std::span(plan.routes[step]).subspan(old_size - 1);
                 std::optional<GroupPassage> entry_group;
-                if (allowed.first_approach && !allowed.granted && !allowed.detour && !allowed.wait &&
+                if (!allowed.granted && !allowed.detour && !allowed.wait &&
                     !wait_for_step_confirmation && progress.waiting_for_release() &&
-                    at_opposing_entry(opposing, *mission, plan.routes[step]) &&
+                    at_opposing_entry(opposing, *mission, unreleased) &&
                     ready_to_cross(*mission, plan, step, *graph, current)) {
-                    // До первого перекрёстка нет места для остановки: ближайший узел
-                    // уже входит во встречную полосу. Нужен победитель со свободным выходом.
-                    const auto group = opposing_group(*graph, *timed, candidate, opposing, occupants, held, now);
-                    if (group && group->first) {
-                        const auto physical = traffic_gate_.check(*graph, occupants, held, wanted);
+                    // Дальний блокер может скрыть доступный выезд за общей полосой.
+                    // При ближайшем выходе проверяем только выбранный префикс.
+                    const auto group = choose_group();
+                    if (group && group->first && (group->shared.any() || allowed.first_approach)) {
+                        auto route = wanted;
+                        if (group->shared.any()) {
+                            route.nodes.resize(old_size + group->edge_limit);
+                            route.edges.resize(route.nodes.size() - 1);
+                        }
+                        const auto physical = traffic_gate_.check(*graph, occupants, held, route);
                         if (physical.granted) {
                             entry_group = group;
                             allowed = physical;
@@ -2547,7 +2557,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 capture.observe([&](json& f) {
                     f["stage_first_base"] = stage_first_base;
                     f["stage_junction"] = true;
-                    if (entry_group) f["opposing_entry"] = true;
+                    if (entry_group) {
+                        if (entry_group->shared.any()) f["group_checked_prefix"] = entry_group->edge_limit;
+                        else f["opposing_entry"] = true;
+                    }
                     f["router"] = detour_router != nullptr;
                     f["confirm"] = wait_for_step_confirmation;
                     // Снять прежний дедлайн до замены записи в detour_waits_.
@@ -2619,7 +2632,12 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     ? std::span<const std::uint32_t>(detour->edges)
                     : std::span<const std::uint32_t>(wanted.edges).subspan(old_size - 1);
                 const auto& window = timed->grant_window;
-                const bool at_entry = entry_group.has_value() || window.is_junction(next_nodes[1]);
+                const bool ordinary_entry = entry_group.has_value() || window.is_junction(next_nodes[1]);
+                auto group = entry_group;
+                if (!group && !allowed.first_approach && !detour && (!needs_uncontested_path || ordinary_entry))
+                    group = choose_group();
+                const bool group_exit = group && group->first && group->shared.any();
+                const bool at_entry = ordinary_entry || group_exit;
                 // За X может быть несколько точек до следующего перекрёстка.
                 // Проверяем их до первого физически занятого ресурса.
                 const auto free_nodes = at_entry && !detour ? allowed.free_nodes : 0;
@@ -2628,9 +2646,6 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     return opposing_lane(opposing, graph->map_id, graph->nodes[next_nodes[edge]].id,
                                          graph->nodes[next_nodes[edge + 1]].id, mission->robot_id);
                 };
-                auto group = entry_group;
-                if (!group && !allowed.first_approach && !detour && (!needs_uncontested_path || at_entry))
-                    group = opposing_group(*graph, *timed, candidate, opposing, occupants, held, now);
                 const auto distant_opponent = [&]() -> const GrantCandidate* {
                     // Сравниваем только полный проезд до цели от подтверждённой остановки.
                     if (allowed.first_approach || group || !at_boundary || detour || clear != next_edges.size() ||
@@ -2649,7 +2664,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     // Берём соседей из полного маршрута, даже когда свободный
                     // резерв заканчивается прямо перед занятым ребром.
                     if (group && (index > group->edge_limit ||
-                        (group->first && !at_entry && index != group->edge_limit))) return false;
+                        (group->first && (!at_entry || group_exit) && index != group->edge_limit))) return false;
                     const bool clears_first = distant_opponent && index == clear;
                     // Победитель получает весь проверенный проезд до выхода. Проигравшим
                     // оставляем только подход вне общего участка.
@@ -2670,10 +2685,18 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                             (!allowed.first_approach && !detour && same_direction(next_nodes, i))) && can_stop(i);
                 };
                 const auto issued = std::span(current.nodes).subspan(current.reached);
-                auto boundary = window.junction_end(issued, next_nodes, clear, true, safe_stop);
+                std::optional<std::size_t> boundary;
                 traffic::GrantWindow::PassageEdges shared;
                 std::size_t before_conflict = 0;
-                if (boundary == 0 && at_entry && issued.size() == 1 && !detour && !allowed.first_approach &&
+                if (group_exit) {
+                    // Решение группы относится к одной точке и к одному снимку резервов.
+                    const auto exit = group->edge_limit;
+                    boundary = exit <= clear && safe_stop(exit) ? exit : 0;
+                    if (*boundary) shared = group->shared;
+                } else {
+                    boundary = window.junction_end(issued, next_nodes, clear, true, safe_stop);
+                }
+                if (!group_exit && boundary == 0 && at_entry && issued.size() == 1 && !detour && !allowed.first_approach &&
                     progress.waiting_for_release() && ready_to_cross(*mission, plan, step, *graph, current)) {
                     if (group && group->first) {
                         for (std::size_t i = 0; i < std::min(shared.size(), next_edges.size()); ++i)
@@ -2712,7 +2735,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     if (shared.any()) f["shared_edges"] = shared.to_ullong();
                     if (before_conflict) f["staged_before_group"] = true;
                     if (group) f["group_stop"] = {{"first", group->first}, {"edge_limit", group->edge_limit},
-                                                   {"lead_robot", group->lead_robot}};
+                                                   {"lead_robot", group->lead_robot}, {"clearance", group_exit}};
                 });
                 capture.finish(*graph, next_nodes, opposing, mission->robot_id);
                 if (!grant_edges) {
