@@ -72,6 +72,7 @@ if(FMS_BUILD_TESTS)
     add_executable(fleet_control_unit
             unit_tests/test_router.cpp
             unit_tests/test_mission.cpp
+            unit_tests/test_ready_mission_selection.cpp
             unit_tests/test_alarm_rules.cpp
             unit_tests/test_robot_events.cpp
             unit_tests/test_route_parts.cpp
