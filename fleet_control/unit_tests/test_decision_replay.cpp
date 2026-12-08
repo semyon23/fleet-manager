@@ -59,11 +59,13 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
         wait = DetourWait{w.at("route").get<std::string>(), w.at("blocker").get<std::string>(),
             w.at("base").get<std::string>(), w.at("reached").get<std::size_t>(),
             tick + std::chrono::milliseconds(w.at("left_ms").get<std::int64_t>()), w.at("reason").get<std::string>()};
+        if (w.contains("blocker_order")) wait->blocker_order = w.at("blocker_order").get<DetourOrder>();
     }
     const auto observe = [&](const ProtectedRoute& peer) {
         const auto& o = frame.at("observations").at(peer.robot);
         DetourObservation value{o.at("fresh").get<bool>(), std::nullopt};
         if (!o.at("progress").is_null()) value.progress = o.at("progress").get<ForecastProgress>();
+        if (o.contains("moving_order")) value.moving_order = o.at("moving_order").get<DetourOrder>();
         return value;
     };
     const auto can_wait = [&](std::uint32_t node) {
@@ -176,6 +178,21 @@ TEST_CASE("Replay keeps the last fraction of a traffic wait", "[decision-replay]
     CHECK(replay::wait_record(&w, tick).at("left_ms").get<int>() == 1);
     CHECK(replay::wait_record(&w, w.until).at("left_ms").get<int>() == 0);
     CHECK(replay::wait_record(nullptr, tick).is_null());
+}
+
+TEST_CASE("Replay records a confirmed order between fresh observations", "[decision-replay][detour-state-wait]") {
+    const Clock::time_point tick{};
+    const DetourOrder order{10, 4};
+    const DetourWait waiting{"A/1", "B", "B/1", 2, tick + std::chrono::seconds(3), "peer moving", order};
+    const auto saved = replay::wait_record(&waiting, tick);
+    CHECK(saved.at("blocker_order").get<DetourOrder>() == order);
+    CHECK(saved.at("left_ms").get<int>() == 3'000);
+
+    // Устаревший кадр сохраняет заказ для ожидания. Прогноз по нему не строится.
+    const auto between_states = replay::observation({false, std::nullopt, order});
+    CHECK_FALSE(between_states.at("fresh").get<bool>());
+    CHECK(between_states.at("progress").is_null());
+    CHECK(between_states.at("moving_order").get<DetourOrder>() == order);
 }
 
 TEST_CASE("Replay distinguishes a clear path from a denied stopping point", "[decision-replay]") {

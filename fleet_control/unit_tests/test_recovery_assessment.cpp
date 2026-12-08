@@ -123,7 +123,15 @@ TEST_CASE("The live robot must confirm the current MoveStep", "[recovery-assessm
     REQUIRE(matches());
     SECTION("foreign mission") { robot.set_mission_id("other"); }
     SECTION("old step or retry") { order->set_order_id("trip-s2-a2"); }
-    SECTION("old update") { order->set_update_id(0); }
+    SECTION("old update") {
+        order->set_update_id(0);
+        CHECK_FALSE(matches_order(robot, "trip", 2, 1));
+    }
+    SECTION("the state can reach a new node before the mission stream catches up") {
+        order->set_node_sequence(6);
+        robot.set_last_node_id("C");
+        CHECK(matches_order(robot, "trip", 2, 1));
+    }
     SECTION("repeated node at a different index") { order->set_node_sequence(0); }
     SECTION("odd sequence ID") { order->set_node_sequence(5); }
     SECTION("idle while a horizon remains") { order->set_idle(true); }

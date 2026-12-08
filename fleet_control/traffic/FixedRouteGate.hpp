@@ -43,6 +43,12 @@ namespace traffic {
         bool terminal_parking = false;  // Base включает последнюю физическую цель миссии.
     };
 
+    struct DetourOrder {
+        std::uint32_t map_version;
+        std::uint32_t revision;
+        bool operator==(const DetourOrder&) const = default;
+    };
+
     struct DetourWait {
         std::string route_key;
         std::string blocker;
@@ -50,6 +56,7 @@ namespace traffic {
         std::size_t blocker_reached;
         std::chrono::steady_clock::time_point until;
         std::string reason;  // Сравнение при выборе ожидания для журнала.
+        std::optional<DetourOrder> blocker_order{};
     };
 
     struct GateResult {
@@ -94,16 +101,19 @@ namespace traffic {
     };
 
     struct DetourObservation {
-        // Свежесть позволяет сохранить прежний срок ожидания.
-        // Для новой оценки progress требуется подтверждённое движение.
+        // Свежий кадр и progress нужны для нового прогноза освобождения.
+        // Подтверждённое движение по тому же заказу позволяет сохранить
+        // уже рассчитанное ожидание до следующего штатного state.
         bool fresh = false;
         std::optional<ForecastProgress> progress;
+        std::optional<DetourOrder> moving_order{};
     };
 
     struct DetourTiming {
         // Отсчёт SIPP начинается здесь, чтобы вместить давность кадра.
         static constexpr ForecastLimits limits{2'000, 500};
         static constexpr Time now = limits.max_sample_age;
+        static constexpr Time state_interval = 30'000;
 
         const TimedDetourPlanner& planner;
         std::function<DetourObservation(const ProtectedRoute&)> observe;

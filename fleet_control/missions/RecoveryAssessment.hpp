@@ -13,6 +13,10 @@ struct LocalEvidence {
 };
 using Local = std::map<std::string, LocalEvidence>;
 
+// Compare the accepted order and revision before checking step progress.
+bool matches_order(const fms::v1::RobotStatus& status, const std::string& mission,
+                   std::size_t step, std::uint32_t revision);
+
 // Compare a first-attempt MoveStep with an accepted state from live_status().
 bool matches_move(const fms::v1::RobotStatus& status, const std::string& mission,
                   std::size_t step, const fms::v1::MoveProgress& progress);

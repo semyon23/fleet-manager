@@ -1619,46 +1619,52 @@ traffic::DetourObservation MissionRunner::detour_observation(
     if (base.map != graph.map_id || base.version != graph.version ||
         base.reached >= base.edges.size()) return {};
     const auto* robot = traffic_availability_->live_status(base.robot, mission_stream_instance_);
-    if (!robot || !robot->localized() || !robot->has_pose() ||
-        robot->pose().map_id() != graph.map_id || robot->paused() ||
-        robot->safety().emergency_stop() != fms1::EMERGENCY_STOP_NONE ||
-        robot->safety().field_violation()) return {};
+    if (!robot || !robot->driving() || !robot->localized() || !robot->has_pose() ||
+        robot->pose().map_id() != graph.map_id) return {};
     const auto sample = millis(robot->last_state_at());
-    if (!sample || *sample > wall_now ||
-        *sample < wall_now - max_sample_age) return {};
-
-    // Торможение и разница во времени между потоками состояния робота и миссии
-    // могут временно скрыть ETA. Уже начатое ожидание сохраняет свой дедлайн.
-    const traffic::DetourObservation fresh{true, std::nullopt};
-    if (!robot->driving()) return fresh;
+    if (!sample || *sample > wall_now) return {};
+    const auto age = wall_now - *sample;
+    if (age > traffic::DetourTiming::state_interval) return {};
 
     const auto* mission = missions_.find(robot->mission_id());
     if (!mission || mission->robot_id != base.robot || mission->state != "RUNNING" ||
-        !mission->current_step || *mission->current_step < 0) return fresh;
+        !mission->current_step || *mission->current_step < 0) return {};
     const auto step = static_cast<std::size_t>(*mission->current_step);
     const auto found = plans_.find(mission->id);
     if (found == plans_.end() || found->second.status_instance != mission_stream_instance_ ||
         found->second.traffic_version != graph.version || step >= found->second.progress.size() ||
         base.key != mission->id + "/" + std::to_string(journal_attempt(mission->id)) +
-                    "/s" + std::to_string(step)) return fresh;
+                    "/s" + std::to_string(step)) return {};
 
     const auto& progress = found->second.progress[step];
-    if (progress.last_node_index() != base.reached || progress.revision() != progress.confirmed_revision() ||
-        progress.waiting_for_release() || progress.released_nodes() <= base.reached + 1 ||
-        !progress.update_rejected().empty() ||
-        !recovery_assessment::matches_move(*robot, mission->id, step, progress)) return fresh;
+    const auto sequence = robot->observed_order().node_sequence();
+    const auto reached = sequence / 2;
+    const auto revision = progress.confirmed_revision();
+    if (progress.revision() != revision || !progress.update_rejected().empty() ||
+        progress.released_nodes() > base.nodes.size() || progress.released_nodes() <= reached + 1 ||
+        sequence % 2 != 0 || reached < base.reached ||
+        robot->last_node_id() != graph.nodes[base.nodes[reached]].id ||
+        !recovery_assessment::matches_order(*robot, mission->id, step, revision)) return {};
+
+    traffic::DetourObservation observation{age <= max_sample_age, std::nullopt,
+                                           traffic::DetourOrder{graph.version, revision}};
+    // Уже принятый state подтверждает движение, пока поток миссий догоняет
+    // последний узел. Для расчёта ETA оба потока должны совпасть.
+    if (!observation.fresh || reached != base.reached ||
+        progress.last_node_index() != reached || progress.last_node_id() != robot->last_node_id() ||
+        progress.waiting_for_release()) return observation;
 
     // Новый прогноз требует подтверждённого движения по текущему заказу.
     const auto& pose = robot->pose();
-    const auto observed_at = max_sample_age - (wall_now - *sample);
-    auto estimate = forecast.progress_at(
+    const auto observed_at = max_sample_age - age;
+    observation.progress = forecast.progress_at(
         graph, std::span(base.edges).first(base.reached + 1), base.reached,
         {observed_at, pose.x(), pose.y(), pose.theta()}, kOnNodeTolerance);
-    if (estimate) {
+    if (observation.progress) {
         // Локально зарезервированный хвост может быть длиннее подтверждённого base.
-        estimate->confirmed_edges = progress.released_nodes() - base.reached - 1;
+        observation.progress->confirmed_edges = progress.released_nodes() - base.reached - 1;
     }
-    return {true, estimate};
+    return observation;
 }
 
 bool MissionRunner::detour_ready(const Mission& mission, const Plan& plan,

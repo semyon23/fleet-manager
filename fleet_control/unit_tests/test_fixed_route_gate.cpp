@@ -1447,7 +1447,7 @@ TEST_CASE("First release on a new step can wait for route comparison", "[traffic
     }
 }
 
-TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live-detour]") {
+TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live-detour][detour-state-wait]") {
     auto g = graph();
     // Короткий путь 0→1→3 за 2 с, объезд 0→2→3 за 10 с.
     // B занимает 1 и едет в 4. Ресурс 1 освободится после подтверждения 4.
@@ -1466,9 +1466,10 @@ TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live
     routing::Router router(g, 1.0);
     const TimedDetourPlanner planner(g, 1.0);
     std::optional<ForecastProgress> progress = ForecastProgress{DetourTiming::now, 0.125};
+    std::optional<DetourOrder> moving_order = DetourOrder{g.version, 4};
     bool fresh = true;
     DetourTiming timing{planner, [&](const ProtectedRoute&) {
-        return DetourObservation{fresh, progress};
+        return DetourObservation{fresh, progress, moving_order};
     }, {}};
     const auto plan = [&] {
         const std::vector held{a, b};
@@ -1483,41 +1484,79 @@ TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live
         CHECK(result.released_nodes == 3);
     };
 
-    SECTION("a fresh state without a usable ETA keeps the same bounded wait") {
+    SECTION("a gap between states keeps the original deadline and protects the busy node") {
         const auto waiting = plan();
         REQUIRE_FALSE(waiting.granted);
         REQUIRE(waiting.wait);
         CHECK(waiting.released_nodes == 1);
         CHECK(waiting.reason.ends_with("(SIPP waits for confirmed release)"));
+        CHECK(waiting.wait->blocker_order == moving_order);
         timing.waiting = &*waiting.wait;
-        // B доворачивает. Новый расчёт невозможен, хотя связь и резерв в порядке.
+        // Координаты уже стары для SIPP. Последний state подтверждал движение B
+        // по тому же заказу, а срок, выбранный при сравнении, ещё действует.
+        fresh = false;
         progress.reset();
         timing.tick += std::chrono::seconds(3);
         const auto held = plan();
         REQUIRE_FALSE(held.granted);
         REQUIRE(held.wait);
+        CHECK_FALSE(held.detour);
         CHECK(held.wait->until == waiting.wait->until);
+        CHECK(held.released_nodes == 1);
+        const std::array reserved{a, b};
+        CHECK_FALSE(FixedRouteGate{}.check(g, robots, reserved, wanted).granted);
 
+        // Только следующее подтверждение 4 освобождает узел 1.
         b.reached = 1;
         robots[1].node = "4";
+        moving_order.reset();
         const auto released = plan();
         REQUIRE(released.granted);
         CHECK_FALSE(released.detour);
+        CHECK_FALSE(released.wait);
         CHECK(released.released_nodes == 3);
     }
 
-    SECTION("expiration or stale telemetry ends the wait") {
+    SECTION("a changed order is compared again within the original time limit") {
         const auto waiting = plan();
         REQUIRE(waiting.wait);
         timing.waiting = &*waiting.wait;
-        SECTION("maximum useful wait exhausted, even with a new ETA") {
+        timing.tick += std::chrono::seconds(3);
+        moving_order = DetourOrder{g.version, 5};
+        // В новом state движение снова подтверждено. Короткий путь ещё выгоден,
+        // а у робота A остаётся прежний бюджет ожидания.
+        const auto recalculated = plan();
+        REQUIRE_FALSE(recalculated.granted);
+        REQUIRE(recalculated.wait);
+        CHECK(recalculated.wait->blocker_order == moving_order);
+        CHECK(recalculated.wait->until == waiting.wait->until);
+    }
+
+    SECTION("an exhausted deadline or unconfirmed motion ends the wait") {
+        const auto waiting = plan();
+        REQUIRE(waiting.wait);
+        timing.waiting = &*waiting.wait;
+        SECTION("maximum useful wait exhausted, even after an order change") {
+            moving_order = DetourOrder{g.version, 5};
             timing.tick = waiting.wait->until;
         }
-        SECTION("telemetry lost before the deadline") {
+        SECTION("fresh state reports a stop") {
+            progress.reset();
+            moving_order.reset();
+        }
+        SECTION("the old order no longer matches the reserved route") {
+            b.key = "B/1/s0";
+            progress.reset();
+            moving_order.reset();
+        }
+        SECTION("no matching state within the allowed interval") {
             fresh = false;
             progress.reset();
+            moving_order.reset();
         }
-        check_detour(plan());
+        const auto result = plan();
+        CHECK_FALSE(result.wait);
+        check_detour(result);
     }
 
     SECTION("long or unknown wait: the free detour is issued") {

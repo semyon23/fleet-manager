@@ -475,22 +475,38 @@ GateResult FixedRouteGate::check_impl(
                     return GateResult{false, wait.reason, old_size, std::nullopt, wait, wait.blocker};
                 };
                 const auto* wait = timing ? timing->waiting : nullptr;
+                if (wait && (wait->route_key != old.key ||
+                    (wait->blocker_order && wait->blocker_order->map_version != graph.version))) wait = nullptr;
                 const auto peer = wait ? by_robot.find(wait->blocker) : by_robot.end();
-                const bool same_wait = peer != by_robot.end() && wait->route_key == old.key &&
+                const bool same_base = peer != by_robot.end() &&
                     peer->second->key == wait->blocker_key && peer->second->reached == wait->blocker_reached;
-                const auto keep_waiting = [&] {
-                    return same_wait && timing->tick < wait->until && timing->observe(*peer->second).fresh;
+                // Срок относится к ожиданию этого шага. Новый заказ соседа
+                // может изменить выбор пути, но не возобновляет потраченный срок.
+                const bool expired = wait && (same_base || wait->blocker_order) && timing->tick >= wait->until;
+                std::optional<DetourObservation> current_motion;
+                const auto observe_peer = [&]() -> const DetourObservation& {
+                    if (!current_motion) current_motion = timing->observe(*peer->second);
+                    return *current_motion;
                 };
+                const auto keep_waiting = [&] {
+                    if (!same_base || expired) return false;
+                    const auto& observed = observe_peer();
+                    // При воспроизведении старого журнала номер заказа мог отсутствовать.
+                    return wait->blocker_order ? observed.moving_order == wait->blocker_order : observed.fresh;
+                };
+
+                // Пока перед роботом нет свободного подхода, прежнее решение
+                // можно сохранить до события без повторного поиска объезда.
+                if (wait && wait->blocker_order && i == old_size && keep_waiting()) return wait_here(*wait);
 
                 auto detour = detour_router->route(start, std::span(&goal, 1), free);
                 if (detour && !detour->edges.empty()) {
                     if (timing) {
-                        if (same_wait) {
-                            // Сохраняем выбор между кадрами. Дедлайн одного
-                            // и того же ожидания повторно не запускаем.
-                            if (keep_waiting()) return wait_here(*wait);
-                            reason += timing->tick >= wait->until
-                                ? " (wait deadline expired)" : " (peer motion unconfirmed)";
+                        if (keep_waiting()) return wait_here(*wait);
+                        if (expired) {
+                            reason += " (wait deadline expired)";
+                        } else if (same_base && (!wait->blocker_order || !observe_peer().moving_order)) {
+                            reason += " (peer motion unconfirmed)";
                         } else if (auto preferred = timed_detour(
                                        graph, occupants, by_robot, ids, robot, *detour, *timing)) {
                             auto& route = preferred->route;
@@ -503,8 +519,9 @@ GateResult FixedRouteGate::check_impl(
                             const auto holder = std::ranges::find_if(by_robot, [&](const auto& entry) {
                                 return ids.at(entry.first) == conflict->owner;
                             });
-                            if (holder != by_robot.end() && preferred->max_wait.count() > 0 &&
-                                timing->observe(*holder->second).fresh) {
+                            const auto holder_observation = holder == by_robot.end() || preferred->max_wait.count() <= 0
+                                ? DetourObservation{} : timing->observe(*holder->second);
+                            if (holder_observation.fresh) {
                                 const auto approach = std::span(wanted.edges).subspan(old_size - 1, i - old_size);
                                 // Подъезд полезен, если SIPP тоже идёт этим путём.
                                 // Выдаём только уже проверенную свободную часть до точки ожидания.
@@ -513,9 +530,11 @@ GateResult FixedRouteGate::check_impl(
                                     return {true, comparison + " (SIPP chooses the original approach)", i};
                                 }
                                 const auto& held = *holder->second;
+                                auto until = timing->tick + preferred->max_wait;
+                                if (wait && wait->blocker_order) until = std::min(until, wait->until);
                                 return wait_here({old.key, holder->first, held.key, held.reached,
-                                                  timing->tick + preferred->max_wait,
-                                                  comparison + " (SIPP waits for confirmed release)"});
+                                    until, comparison + " (SIPP waits for confirmed release)",
+                                    holder_observation.moving_order});
                             }
                         }
                     }

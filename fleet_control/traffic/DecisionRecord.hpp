@@ -9,6 +9,7 @@ namespace traffic {
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ProtectedRoute, robot, key, map, version, nodes, edges, reached, terminal_parking)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TrafficOccupant, robot, map, node, stationary, has_mission)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ForecastProgress, observed_at, remaining_fraction, incoming_remaining, confirmed_edges)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DetourOrder, map_version, revision)
 
 namespace replay {
 using nlohmann::json;
@@ -25,15 +26,19 @@ inline json map_record(const Graph& graph, double speed) {
 }
 
 inline json observation(const DetourObservation& o) {
-    return {{"fresh", o.fresh}, {"progress", o.progress ? json(*o.progress) : json(nullptr)}};
+    json record{{"fresh", o.fresh}, {"progress", o.progress ? json(*o.progress) : json(nullptr)}};
+    if (o.moving_order) record["moving_order"] = *o.moving_order;
+    return record;
 }
 
 inline json wait_record(const DetourWait* w, Clock::time_point tick) {
     if (!w) return nullptr;
     // Округление вверх сохраняет даже последнюю долю миллисекунды до дедлайна.
     const auto left = std::chrono::ceil<std::chrono::milliseconds>(w->until - tick);
-    return {{"route", w->route_key}, {"blocker", w->blocker}, {"base", w->blocker_key},
-            {"reached", w->blocker_reached}, {"left_ms", left.count()}, {"reason", w->reason}};
+    json record{{"route", w->route_key}, {"blocker", w->blocker}, {"base", w->blocker_key},
+                {"reached", w->blocker_reached}, {"left_ms", left.count()}, {"reason", w->reason}};
+    if (w->blocker_order) record["blocker_order"] = *w->blocker_order;
+    return record;
 }
 
 inline json gate_record(const GateResult& r, Clock::time_point tick) {

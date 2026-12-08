@@ -7,8 +7,8 @@ namespace recovery_assessment {
 using namespace traffic;
 using Inventory = fms::dispatch::v1::GetRecoveryInventoryResponse;
 
-bool matches_move(const fms::v1::RobotStatus& status, const std::string& mission,
-                  std::size_t step, const fms::v1::MoveProgress& progress) {
+bool matches_order(const fms::v1::RobotStatus& status, const std::string& mission,
+                   std::size_t step, std::uint32_t revision) {
     namespace fms1 = fms::v1;
     const auto& order = status.observed_order();
     return status.connection() == fms1::CONNECTION_STATE_ONLINE && status.has_observed_order() &&
@@ -18,8 +18,13 @@ bool matches_move(const fms::v1::RobotStatus& status, const std::string& mission
         std::ranges::none_of(status.errors(), [](const auto& error) {
             return error.level() == fms1::ERROR_LEVEL_FATAL || error.level() == fms1::ERROR_LEVEL_CRITICAL;
         }) && status.mission_id() == mission && !order.idle() &&
-        order.order_id() == mission + "-s" + std::to_string(step) &&
-        order.update_id() == progress.confirmed_revision() && order.node_sequence() % 2 == 0 &&
+        order.order_id() == mission + "-s" + std::to_string(step) && order.update_id() == revision;
+}
+
+bool matches_move(const fms::v1::RobotStatus& status, const std::string& mission,
+                  std::size_t step, const fms::v1::MoveProgress& progress) {
+    const auto& order = status.observed_order();
+    return matches_order(status, mission, step, progress.confirmed_revision()) && order.node_sequence() % 2 == 0 &&
         order.node_sequence() / 2 == progress.last_node_index() &&
         status.last_node_id() == progress.last_node_id();
 }
