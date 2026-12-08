@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <ranges>
 #include <utility>
 #include <google/protobuf/util/time_util.h>
 #include <spdlog/spdlog.h>
@@ -96,7 +97,8 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
     const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,
     const OpposingRequests& opposing, const traffic::TrafficPassages& passages,
     std::span<const traffic::TrafficOccupant> occupants,
-    std::span<const traffic::ProtectedRoute> held, std::int64_t now) {
+    std::span<const traffic::ProtectedRoute> held, std::int64_t now,
+    const routing::Route* detour, std::size_t detour_clear) {
     struct Member {
         GrantCandidate candidate;
         std::size_t anchor;
@@ -104,6 +106,13 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
         std::vector<std::uint32_t> edges;
         std::vector<std::uint32_t> nodes;
     };
+    std::vector<std::string> detour_path;
+    if (detour) {
+        if (detour->nodes.size() != detour->edges.size() + 1 || !detour_clear) return std::nullopt;
+        const auto count = std::min(detour->nodes.size(), traffic::GrantWindow::intersection_lookahead + 2);
+        for (auto node : std::span(detour->nodes).first(count))
+            detour_path.push_back(graph.nodes.at(node).id);
+    }
     std::vector<Member> group;
     group.reserve(traffic::max_passage_group);
     const auto add = [&](const GrantCandidate& entry) {
@@ -118,9 +127,11 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
             entry.plan->traffic_version != graph.version || extensions_.contains(entry.mission->id)) return false;
         const bool future = entry.step != static_cast<std::size_t>(*entry.mission->current_step);
         const auto anchor = future ? 0 : base.edges.size();
-        const auto& path = entry.plan->routes[entry.step];
-        if (anchor + 1 >= path.size() || path[anchor] != graph.nodes[base.nodes.back()].id) return false;
-        group.push_back({entry, anchor, std::span(path).subspan(anchor), {}, {}});
+        const bool changed = detour && entry.mission == candidate.mission;
+        const auto& path = changed ? detour_path : entry.plan->routes[entry.step];
+        const auto offset = changed ? 0 : anchor;
+        if (offset + 1 >= path.size() || path[offset] != graph.nodes[base.nodes.back()].id) return false;
+        group.push_back({entry, anchor, std::span(path).subspan(offset), {}, {}});
         return true;
     };
     if (!add(candidate)) return std::nullopt;
@@ -132,13 +143,14 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
         for (std::size_t j = 0; j + 1 < path.size() && j < traffic::GrantWindow::intersection_lookahead; ++j) {
             const auto [begin, end] = opposing.equal_range({graph.map_id, path[j + 1], path[j]});
             for (auto it = begin; it != end; ++it) {
-                if (it->second.mission != group[i].candidate.mission && !add(it->second))
-                    return std::nullopt;
+                if (it->second.mission == group[i].candidate.mission ||
+                    (detour && it->second.mission == candidate.mission)) continue;
+                if (!add(it->second)) return std::nullopt;
             }
         }
     }
     if (group.size() < 2) return std::nullopt;
-    if (group.size() == 2) {
+    if (group.size() == 2 && !detour) {
         // Пара уже на встречных входах. Будущие шаги и движущиеся роботы
         // по-прежнему проходят обычное сравнение времени подъезда.
         for (const auto& member : group) {
@@ -174,6 +186,12 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
     for (auto& member : group) {
         const auto& entry = member.candidate;
         const auto count = std::min(member.path.size() - 1, traffic::GrantWindow::intersection_lookahead);
+        if (detour && entry.mission == candidate.mission) {
+            const auto checked = std::min(count, detour_clear);
+            member.nodes.assign(detour->nodes.begin(), detour->nodes.begin() + checked + 1);
+            member.edges.assign(detour->edges.begin(), detour->edges.begin() + checked);
+            continue;
+        }
         member.nodes.push_back(traffic_routes_.at(entry.mission->robot_id).nodes.back());
         for (const auto& id : std::span(entry.plan->edges[entry.step]).subspan(member.anchor, count)) {
             const auto edge = graph.edge_index.find(id);
@@ -205,14 +223,24 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
             robot->safety().field_violation()) return std::nullopt;
 
         traffic::GrantWindow::PassageEdges opposing_edges;
-        for (std::size_t i = 0; i < opposing_edges.size() && i + 1 < member.path.size(); ++i)
-            opposing_edges.set(i, opposing_lane(opposing, graph.map_id,
-                member.path[i], member.path[i + 1], mission.robot_id).shared);
+        if (detour && entry.mission != candidate.mission)
+            opposing_edges = traffic::opposing_passage_edges(member.path, detour_path);
+        for (std::size_t i = 0; i < opposing_edges.size() && i + 1 < member.path.size(); ++i) {
+            if (opposing_edges[i]) continue;
+            const auto [begin, end] = opposing.equal_range({graph.map_id, member.path[i + 1], member.path[i]});
+            opposing_edges.set(i, std::ranges::any_of(std::ranges::subrange(begin, end), [&](const auto& request) {
+                return request.second.mission->robot_id != mission.robot_id &&
+                    (!detour || request.second.mission != candidate.mission);
+            }));
+        }
         const bool at_stop = !future && base.reached == base.edges.size() &&
             entry.plan->progress[current].waiting_for_release() &&
             stopped_on_node(*robot, graph, member.path.front()) &&
             ready_to_cross(mission, *entry.plan, current, graph, base);
         stopped.push_back({member.nodes, entry.rank, opposing_edges, at_stop});
+        // При замене хвоста порядком управляет ближайший проверенный выход.
+        // Подъезжающий участвует в группе, но получает проезд с подтверждённого входа.
+        if (detour) continue;
 
         traffic::Time approach = 0;
         if (base.reached < base.edges.size()) {
@@ -286,9 +314,15 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
             const auto& mission = *entry.mission;
             const bool finishes = end + 1 == member.path.size();
             const auto node = member.path[end];
+            const bool replacing = detour && entry.mission == candidate.mission;
+            // Ближайший выход должен освобождать проезд и для заявки,
+            // чей объезд ещё не записан в действующий план.
+            if (detour && std::ranges::any_of(group, [&](const Member& other) {
+                    return &other != &member && std::ranges::find(other.nodes, member.nodes[end]) != other.nodes.end();
+                })) return false;
             if (!finishes && !passages.can_wait(graph.map_id, node, mission.robot_id) &&
-                !passages.can_wait_following(graph.map_id, node, mission.robot_id,
-                    {member.path[end - 1], member.path[end + 1]})) return false;
+                (replacing || !passages.can_wait_following(graph.map_id, node, mission.robot_id,
+                    {member.path[end - 1], member.path[end + 1]}))) return false;
             // Если префикс занят, более длинный путь по той же дороге тоже занят.
             occupied[i] = !traffic_gate_.check(graph, occupants, held, proposed(member, end)).granted;
             return !occupied[i] &&
@@ -313,7 +347,10 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
     const auto conflict = std::ranges::find_first_of(self.nodes, std::span(winner.nodes).first(granted + 1));
     if (conflict == self.nodes.end()) return std::nullopt;
     const auto index = static_cast<std::size_t>(conflict - self.nodes.begin());
-    return GroupPassage{false, index == 0 ? 0 : index - 1, winner.candidate.mission->robot_id};
+    GroupPassage result{false, index == 0 ? 0 : index - 1, winner.candidate.mission->robot_id};
+    if (detour)
+        result.peer = GroupPassage::PeerGrant{winner.candidate, proposed(winner, granted), stopped[*first].shared};
+    return result;
 }
 
 bool MissionRunner::clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,

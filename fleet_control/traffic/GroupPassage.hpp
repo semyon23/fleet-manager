@@ -10,6 +10,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -96,6 +97,22 @@ struct StoppedPassage {
     GrantWindow::PassageEdges shared;
     bool ready;
 };
+
+// Сопоставляем фактические подходы. Встречная заявка учитывает тот же
+// ограниченный горизонт, что и индекс заявок в MissionRunner.
+inline GrantWindow::PassageEdges opposing_passage_edges(
+    std::span<const std::string> path, std::span<const std::string> peer) {
+    GrantWindow::PassageEdges shared;
+    for (std::size_t i = 0; i + 1 < path.size() && i < shared.size(); ++i) {
+        for (std::size_t j = 0; j + 1 < peer.size() && j < GrantWindow::intersection_lookahead; ++j) {
+            if (path[i] == peer[j + 1] && path[i + 1] == peer[j]) {
+                shared.set(i);
+                break;
+            }
+        }
+    }
+    return shared;
+}
 
 struct PassageExit {
     std::size_t member;

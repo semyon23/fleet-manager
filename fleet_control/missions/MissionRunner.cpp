@@ -1522,7 +1522,7 @@ bool MissionRunner::queue_extension(
 bool MissionRunner::queue_detour(const Mission& mission, const Plan& plan, std::size_t step,
                                  const Graph& graph, traffic::ProtectedRoute base,
                                  const routing::Route& route, std::size_t grant_edges,
-                                 traffic::GrantDecision decision) {
+                                 traffic::GrantDecision decision, const traffic::GrantWindow::PassageEdges& shared) {
     const auto old_size = base.nodes.size();
     dpv1::ExtendMissionRequest request;
     request.set_mission_id(mission.id);
@@ -1542,7 +1542,7 @@ bool MissionRunner::queue_detour(const Mission& mission, const Plan& plan, std::
             base.edges.push_back(edge);
         }
     }
-    return queue_extension(std::move(request), std::move(base), decision);
+    return queue_extension(std::move(request), std::move(base), decision, shared);
 }
 
 std::optional<ExtensionCommand::State>
@@ -2562,8 +2562,34 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         &timing, wait_for_step_confirmation, &timed->grant_window, stage_first_base,
                         [&](auto i) { return same_direction(wanted.nodes, i); }, recheck_clear_tail);
                 };
+                const auto choose_group = [&](const routing::Route* detour = nullptr, std::size_t clear = 0) {
+                    if (!passages) passages.emplace(traffic_passages(active));
+                    return opposing_group(*graph, *timed, candidate, opposing, *passages, occupants, held, now,
+                                          detour, clear);
+                };
+                const auto choose_detour_group = [&](const traffic::GateResult& choice) -> std::optional<GroupPassage> {
+                    if (!choice.detour || !choice.granted || choice.released_nodes <= old_size) return std::nullopt;
+                    const auto& path = *choice.detour;
+                    const auto clear = choice.released_nodes - old_size;
+                    // Смотрим и ребро за пределом свободного префикса. Конец
+                    // выдачи не должен стать упором для встречного робота.
+                    const auto count = std::min({path.edges.size(), clear + 1,
+                                                 traffic::GrantWindow::intersection_lookahead});
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const auto lane = opposing_lane(opposing, graph->map_id, graph->nodes[path.nodes[i]].id,
+                                                       graph->nodes[path.nodes[i + 1]].id, mission->robot_id);
+                        if (!lane.shared) continue;
+                        if (auto group = choose_group(&path, clear)) return group;
+                        // Пока нет первого с проверенным выходом, можно двигаться
+                        // лишь до точки перед встречным участком.
+                        return GroupPassage{false, i == 0 ? 0 : i - 1, {}};
+                    }
+                    return std::nullopt;
+                };
                 auto allowed = check_route();
-                if (allowed.shorter_tail && !stage_first_base) {
+                auto detour_group = choose_detour_group(allowed);
+                if (allowed.shorter_tail && !stage_first_base &&
+                    (!detour_group || (!detour_group->first && !detour_group->peer))) {
                     // Свободный короткий путь должен дать допустимый участок
                     // движения. Иначе на этом же снимке проверяем прежний хвост.
                     const auto& route = *allowed.detour;
@@ -2574,7 +2600,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                                              graph->nodes[route.nodes[i + 1]].id, mission->robot_id).shared;
                     };
                     const auto can_stop = [&](std::size_t i) {
-                        return traffic::GrantWindow::opposing_stop_allowed(i, route.edges.size(), false, opposing_edge) &&
+                        return (!detour_group || i <= detour_group->edge_limit) &&
+                               traffic::GrantWindow::opposing_stop_allowed(i, route.edges.size(), false, opposing_edge) &&
                                stop_admitted(*mission, plan, step, route.nodes[i], i + 1 == route.nodes.size(), false);
                     };
                     const auto safe_stop = [&](std::size_t i) {
@@ -2587,13 +2614,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     if (!grant) {
                         recheck_clear_tail = false;
                         allowed = check_route();
+                        detour_group = choose_detour_group(allowed);
                     }
                 }
 
-                const auto choose_group = [&] {
-                    if (!passages) passages.emplace(traffic_passages(active));
-                    return opposing_group(*graph, *timed, candidate, opposing, *passages, occupants, held, now);
-                };
                 const auto unreleased = std::span(plan.routes[step]).subspan(old_size - 1);
                 std::optional<GroupPassage> entry_group;
                 if (!allowed.granted && !allowed.detour && !allowed.wait &&
@@ -2697,7 +2721,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     : std::span<const std::uint32_t>(wanted.edges).subspan(old_size - 1);
                 const auto& window = timed->grant_window;
                 const bool ordinary_entry = entry_group.has_value() || window.is_junction(next_nodes[1]);
-                auto group = entry_group;
+                auto group = detour ? std::move(detour_group) : entry_group;
                 if (!group && !allowed.first_approach && !detour && (!needs_uncontested_path || ordinary_entry))
                     group = choose_group();
                 const bool group_exit = group && group->first && group->shared.any();
@@ -2818,10 +2842,42 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                                                    {"lead_robot", group->lead_robot}, {"clearance", group_exit}};
                 });
                 capture.finish(*graph, next_nodes, opposing, mission->robot_id);
+                if (group && (group->peer || (detour && group_exit && grant_edges))) {
+                    // Сравнили два пути на одном снимке. Сразу защищаем выход
+                    // выбранного робота до обработки остальных заявок.
+                    auto* peer = group->peer ? &*group->peer : nullptr;
+                    const auto& first = peer ? peer->candidate : candidate;
+                    const auto stop = peer ? peer->route.nodes.back() : next_nodes[grant_edges];
+                    const auto decision = traffic::grant_decision(
+                        peer ? traffic::GrantKind::Extension : traffic::GrantKind::Detour,
+                        planning_started, first.rank.wait_ms, first.step_attempt, first.plan->grant_block.sample());
+                    bool queued;
+                    if (peer) {
+                        dpv1::ExtendMissionRequest request;
+                        request.set_mission_id(first.mission->id);
+                        request.set_move_node_id(std::format("s{}", first.step));
+                        request.set_revision(first.plan->progress[first.step].revision() + 1);
+                        request.set_released_nodes(static_cast<std::uint32_t>(peer->route.nodes.size()));
+                        queued = queue_extension(std::move(request), std::move(peer->route), decision, peer->shared);
+                    } else {
+                        queued = queue_detour(*mission, plan, step, *graph, current, *detour, grant_edges,
+                                              decision, shared);
+                    }
+                    if (queued) {
+                        update_held(first.mission->robot_id);
+                        detour_waits_.erase(first.mission->id);
+                        if (!peer) passages.reset();
+                        spdlog::info("[traffic] opposing group: {} goes first to {} ({})",
+                                     first.mission->id, graph->nodes[stop].id, peer ? "current route" : "detour");
+                        if (++grants == kMaxGrantsPerTick) break;
+                        continue;
+                    }
+                    if (!peer) continue;
+                }
                 if (!grant_edges) {
                     // Два подтверждённо остановившихся робота могут ждать друг
                     // друга из-за встречных заявок на пока свободный участок.
-                    if (!group && at_boundary) {
+                    if ((!group || group->lead_robot.empty()) && at_boundary) {
                         std::string_view blocker;
                         // Включаем ребро после последней допустимой точки.
                         for (std::size_t i = 0; i < std::min(next_edges.size(), clear + 1); ++i) {

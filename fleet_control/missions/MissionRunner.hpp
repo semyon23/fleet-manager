@@ -226,7 +226,7 @@ private:
                          std::size_t before_conflict = 0, bool rolling_junction = false);
     bool queue_detour(const Mission& mission, const Plan& plan, std::size_t step, const Graph& graph,
                       traffic::ProtectedRoute base, const routing::Route& route, std::size_t grant_edges,
-                      traffic::GrantDecision decision);
+                      traffic::GrantDecision decision, const traffic::GrantWindow::PassageEdges& shared = {});
     bool at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
                           const Graph& graph) const;
     traffic::DetourObservation detour_observation(
@@ -249,12 +249,21 @@ private:
         std::size_t edge_limit;
         std::string_view lead_robot;
         traffic::GrantWindow::PassageEdges shared{}; // Если выбран ближайший выход, а не цель шага.
+        // Если рассматривается объезд, победитель на основном маршруте должен
+        // получить выбранный выход по тому же снимку, где сравнили обе заявки.
+        struct PeerGrant {
+            GrantCandidate candidate;
+            traffic::ProtectedRoute route;
+            traffic::GrantWindow::PassageEdges shared;
+        };
+        std::optional<PeerGrant> peer{};
     };
     std::optional<GroupPassage> opposing_group(
         const Graph& graph, const traffic::TimedDetourPlanner& planner, const GrantCandidate& candidate,
         const OpposingRequests& opposing, const traffic::TrafficPassages& passages,
         std::span<const traffic::TrafficOccupant> occupants,
-        std::span<const traffic::ProtectedRoute> held, std::int64_t now);
+        std::span<const traffic::ProtectedRoute> held, std::int64_t now,
+        const routing::Route* detour = nullptr, std::size_t detour_clear = 0);
     bool clears_before_next_step(const Graph& graph, const traffic::TimedDetourPlanner& planner,
                                  const GrantCandidate& peer, std::span<const std::uint32_t> edges,
                                  std::int64_t now) const;

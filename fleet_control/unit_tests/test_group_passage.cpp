@@ -1,4 +1,5 @@
 #include "traffic/GroupPassage.hpp"
+#include "traffic/FixedRouteGate.hpp"
 
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -99,4 +100,92 @@ TEST_CASE("A passage ends before a second independent conflict", "[group-progres
     CHECK(window.shared_exit(path, 8, shared, [](auto i) { return i == 6; }) == 6);
     CHECK(window.shared_exit(path, 8, shared, [](auto i) { return i == 8; }) == 0);
     CHECK(window.shared_exit(path, 4, shared, [](auto i) { return i == 6; }) == 0);
+}
+
+TEST_CASE("A detour and the current route compete for the same passage", "[alternate-group-passage]") {
+    Graph graph;
+    graph.map_id = "test";
+    graph.version = 1;
+    graph.nodes = {{"A"}, {"J"}, {"B"}, {"D"}, {"G"}, {"P"}, {"R"}, {"S"}, {"Q"}};
+    for (std::uint32_t i = 0; i < graph.nodes.size(); ++i)
+        graph.node_index.emplace(graph.nodes[i].id, i);
+    // A–S–G закрыт. Объезд через J и B пересекается со встречным P–B–J–A.
+    graph.edges = {{"AJ",0,1,1}, {"JB",1,2,1}, {"BD",2,3,1}, {"DG",3,4,1},
+                   {"PB",5,2,1}, {"BJ",2,1,1}, {"JA",1,0,1}, {"AR",0,6,1},
+                   {"AS",0,7,1}, {"SG",7,4,1}, {"JQ",1,8,1}};
+    const GrantWindow window(graph, 1.0);
+    const FixedRouteGate gate;
+    const std::array<TrafficOccupant, 3> fleet{{
+        {"detour", "test", "A", true, true}, {"main", "test", "P", true, true},
+        {"parked", "test", "S", true, false},
+    }};
+    const ProtectedRoute base_a{"detour", "a/s0", "test", 1, {0}, {}, 0};
+    const ProtectedRoute base_b{"main", "b/s0", "test", 1, {5}, {}, 0};
+    const ProtectedRoute direct{"detour", "a/s0", "test", 1, {0, 7, 4}, {8, 9}, 0};
+    const ProtectedRoute alternate{"detour", "a/s0", "test", 1, {0, 1, 2, 3, 4}, {0, 1, 2, 3}, 0};
+    const ProtectedRoute main{"main", "b/s0", "test", 1, {5, 2, 1, 0, 6}, {4, 5, 6, 7}, 0};
+    const std::array alternate_ids{std::string("A"), std::string("J"), std::string("B"),
+                                   std::string("D"), std::string("G")};
+    const std::array main_ids{std::string("P"), std::string("B"), std::string("J"),
+                              std::string("A"), std::string("R")};
+    const auto alternate_mask = opposing_passage_edges(alternate_ids, main_ids);
+    const auto main_mask = opposing_passage_edges(main_ids, alternate_ids);
+    const std::array group{
+        StoppedPassage{alternate.nodes, {2, 30'000}, alternate_mask, true},
+        StoppedPassage{main.nodes, {3, 0}, main_mask, true},
+    };
+    const std::array routes{&alternate, &main};
+    std::array held{base_a, base_b};
+    REQUIRE_FALSE(gate.check(graph, fleet, held, direct).granted);
+    REQUIRE_FALSE(gate.check(graph, fleet, held, main).granted); // A пока занят.
+    REQUIRE(gate.check(graph, fleet, held, alternate).granted);
+
+    const auto prefix = [&](std::size_t member, std::size_t edges) {
+        auto route = *routes[member];
+        route.nodes.resize(edges + 1);
+        route.edges.resize(edges);
+        return route;
+    };
+    auto occupants = std::vector(fleet.begin(), fleet.end());
+    const auto choose = [&] {
+        return first_stopped_exit(window, group, [&](std::size_t member, std::size_t edges) {
+            return gate.check(graph, occupants, held, prefix(member, edges)).granted;
+        });
+    };
+
+    SECTION("the detour receives only the exit from the shared passage") {
+        const auto first = choose();
+        REQUIRE(first);
+        REQUIRE(first->member == 0);
+        REQUIRE(first->edges == 3); // A–J–B–D. G остаётся в horizon.
+        held[0] = prefix(first->member, first->edges);
+        CHECK_FALSE(gate.check(graph, occupants, held, main).granted);
+
+        held[0].reached = first->edges; // Подтверждён выезд в D.
+        occupants[0].node = "D";
+        CHECK(gate.check(graph, occupants, held, main).granted);
+    }
+
+    SECTION("an occupied exit keeps both robots outside the passage") {
+        occupants.push_back({"at-exit", "test", "D", true, false});
+        CHECK_FALSE(choose());
+    }
+
+    SECTION("the current route goes first if it has a free branch") {
+        occupants.push_back({"at-exit", "test", "D", true, false});
+        // Сосед может выехать через J–Q. Проезжать через занятый A ему не нужно.
+        const ProtectedRoute branch{"main", "b/s0", "test", 1, {5, 2, 1, 8}, {4, 5, 10}, 0};
+        const std::array branch_ids{std::string("P"), std::string("B"), std::string("J"), std::string("Q")};
+        const std::array choices{
+            StoppedPassage{alternate.nodes, {2, 30'000}, opposing_passage_edges(alternate_ids, branch_ids), true},
+            StoppedPassage{branch.nodes, {1, 0}, opposing_passage_edges(branch_ids, alternate_ids), true},
+        };
+        const auto first = first_stopped_exit(window, choices, [&](std::size_t member, std::size_t edges) {
+            if (member == 0) return gate.check(graph, occupants, held, prefix(member, edges)).granted;
+            return edges == branch.edges.size() && gate.check(graph, occupants, held, branch).granted;
+        });
+        REQUIRE(first);
+        CHECK(first->member == 1);
+        CHECK(first->edges == branch.edges.size());
+    }
 }
