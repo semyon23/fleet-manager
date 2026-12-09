@@ -1,9 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "assignment/ReadyMissionPair.hpp"
 #include "assignment/ReadyMissionSelection.hpp"
 #include "traffic/AssignmentTraffic.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -19,6 +22,12 @@ Mission job(std::string id, std::string pickup, std::int64_t created_at) {
 }
 
 struct Estimate {
+    std::optional<double> seconds;
+    bool clear = true;
+};
+
+struct PairEstimate {
+    std::size_t robot_index;
     std::optional<double> seconds;
     bool clear = true;
 };
@@ -164,4 +173,122 @@ TEST_CASE("Only an overtake with an open approach earns the next turn", "[ready-
     CHECK(released.candidate->clear);
     CHECK(released.candidate->seconds == 12.0);
     CHECK_FALSE(released.counted_overtake);
+}
+
+TEST_CASE("Close robot releases share a fixed assignment deadline", "[ready-mission-pair]") {
+    using namespace std::chrono_literals;
+    const assignment::ReadyPairClock::time_point first{};
+    const auto deadline = assignment::ready_pair_deadline(first, first, true);
+    REQUIRE(deadline);
+    CHECK(*deadline == first + 500ms);
+    // Интервал между возможностями назначения из заезда v10.
+    CHECK(assignment::ready_pair_deadline(first, first + 408ms, true) == deadline);
+    CHECK_FALSE(assignment::ready_pair_deadline(first, first + 500ms, true));
+    CHECK_FALSE(assignment::ready_pair_deadline(first, first, false));
+}
+
+TEST_CASE("Two idle robots take the oldest job and a local pickup together", "[ready-mission-pair]") {
+    auto old = job("8", "n065", 1'000);
+    auto intermediate = job("10", "n059", 1'010);
+    auto local_a = job("11", "n067", 1'011);
+    auto local_b = job("12", "n061", 1'012);
+    std::array queue{&old, &intermediate, &local_a, &local_b};
+    // Свободные подходы из кадра v10 для AMR 03 и AMR 06. Пустая
+    // оценка означает, что весь путь к погрузке сейчас занят.
+    const std::array<std::array<std::optional<double>, 4>, 2> approaches{{
+        {33.223, std::nullopt, 0.0, std::nullopt},
+        {52.913, std::nullopt, std::nullopt, 0.0},
+    }};
+    const auto evaluate = [&](const Mission& mission, std::size_t robot, double limit)
+        -> std::optional<PairEstimate> {
+        const auto offset = static_cast<std::size_t>(std::find(queue.begin(), queue.end(), &mission) - queue.begin());
+        const auto seconds = approaches[robot][offset];
+        if (!seconds || *seconds >= limit) return std::nullopt;
+        return PairEstimate{robot, seconds};
+    };
+    const auto protected_job = [&](const Mission& mission) { return &mission == &old; };
+    const auto cohort = assignment::ready_pair_cohort(queue);
+    const auto pair = assignment::select_ready_pair(cohort, {0, 1}, evaluate, protected_job);
+    REQUIRE(pair);
+    CHECK(pair->first.robot_index == 0);
+    CHECK(pair->second_robot == 1);
+    REQUIRE(pair->second_offset == 3);
+    CHECK(cohort[pair->second_offset]->id == "12");
+    CHECK(old.state == "QUEUED");
+
+    const auto rechecked = assignment::select_ready_partner(cohort.subspan(1), 1, evaluate, protected_job);
+    REQUIRE(rechecked);
+    CHECK(rechecked->offset == 2);
+    CHECK_FALSE(rechecked->overtaken); // У №10 и №11 сейчас нет свободного подхода.
+
+    const auto blocked_after_first = assignment::select_ready_partner(cohort.subspan(1), 1,
+        [&](const Mission& mission, std::size_t robot, double limit) -> std::optional<PairEstimate> {
+            if (&mission == &local_b) return std::nullopt;
+            return evaluate(mission, robot, limit);
+        }, protected_job);
+    CHECK_FALSE(blocked_after_first);
+}
+
+TEST_CASE("A protected ready job keeps the second place in a pair", "[ready-mission-pair]") {
+    auto first = job("first", "P", 1'000);
+    auto older = job("older", "Q", 1'010);
+    auto local = job("local", "R", 1'011);
+    std::array queue{&first, &older, &local};
+    bool older_clear = true;
+    bool local_clear = true;
+    std::size_t expected = 1;
+
+    SECTION("a free protected approach keeps priority") {}
+    SECTION("a blocked protected approach leaves room for the local job") {
+        older_clear = false;
+        expected = 2;
+    }
+    SECTION("no second clear approach leaves assignment to the ordinary loop") {
+        older_clear = local_clear = false;
+        expected = 0;
+    }
+
+    const auto pair = assignment::select_ready_pair(assignment::ready_pair_cohort(queue), {0, 1},
+        [&](const Mission& mission, std::size_t robot, double limit) -> std::optional<PairEstimate> {
+            if ((robot == 0) != (&mission == &first)) return std::nullopt;
+            const double seconds = &mission == &local ? 0.0 : 10.0;
+            if (seconds >= limit) return std::nullopt;
+            // Даже известное ожидание здесь не считается свободным подъездом.
+            const bool clear = &mission == &first || (&mission == &older ? older_clear : local_clear);
+            return PairEstimate{robot, seconds, clear};
+        }, [&](const Mission& mission) { return &mission == &older; });
+    if (expected == 0) {
+        CHECK_FALSE(pair);
+    } else {
+        REQUIRE(pair);
+        CHECK(pair->second_offset == expected);
+    }
+}
+
+TEST_CASE("Joint assignment keeps the bounds of the ready queue", "[ready-mission-pair]") {
+    std::array<Mission, assignment::kReadyMissionWindow + 1> jobs;
+    std::array<Mission*, assignment::kReadyMissionWindow + 1> queue{};
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        jobs[i] = job("job" + std::to_string(i), "P", 1'000);
+        queue[i] = &jobs[i];
+    }
+    std::size_t expected = assignment::kReadyMissionWindow;
+    SECTION("the search uses the existing queue limit") {}
+    SECTION("a priority change ends the cohort") {
+        jobs[0].priority = 2;
+        expected = 1;
+    }
+    SECTION("a different map ends the cohort") {
+        jobs[1].map_id = "other";
+        expected = 1;
+    }
+    SECTION("a requested robot keeps its place") {
+        jobs[1].requested_robot_id = "A";
+        expected = 1;
+    }
+    SECTION("a later batch keeps its place") {
+        jobs[1].created_at_ms += assignment::kReadyMissionAgeGapMs + 1;
+        expected = 1;
+    }
+    CHECK(assignment::ready_pair_cohort(queue).size() == expected);
 }

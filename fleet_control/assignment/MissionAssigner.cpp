@@ -1,4 +1,5 @@
 #include "MissionAssigner.hpp"
+#include "ReadyMissionPair.hpp"
 #include "ReadyMissionSelection.hpp"
 
 #include <algorithm>
@@ -66,37 +67,47 @@ void MissionAssigner::wake() {
 }
 
 asio::awaitable<void> MissionAssigner::loop() {
+    std::optional<Clock::time_point> pair_deadline;
     while (!stopped_) {
-        timer_.expires_after(kSafetyPeriod);
-        // Что раньше: сигнал «что-то изменилось» или 5 с. Вторую операцию || отменяет сам
+        timer_.expires_at(pair_deadline.value_or(Clock::now() + kSafetyPeriod));
+        // Событие может собрать пару раньше срока, а страховочный проход остаётся.
         co_await (wakeup_.async_receive(asio::as_tuple(asio::use_awaitable)) ||
                   timer_.async_wait(asio::as_tuple(asio::use_awaitable)));
         if (!stopped_) {
-            assign();
+            pair_deadline = assign();
         }
     }
 }
 
 
-void MissionAssigner::assign() {
+auto MissionAssigner::assign() -> std::optional<Clock::time_point> {
     const bool scoped = !runner_.traffic_ready();
     if (!maps_.loaded() || !missions_.loaded() || (scoped && !runner_.recovery_assignment_ready())) {
-        return;
+        return std::nullopt;
     }
     std::erase_if(overtaken_ready_, [this](const std::string& id) {
         const auto* mission = missions_.find(id);
         return !mission || mission->state != "QUEUED";
     });
     auto queue = missions_.queue();
-    if (queue.empty()) return;
 
+    const auto now = Clock::now();
     const auto busy = missions_.busy_robots();
     std::vector<AvailabilityTracker::IdleRobot> free;
-    for (auto& robot : availability_.idle_robots()) {
-        if (!busy.contains(robot.robot_id)) {
-            free.push_back(std::move(robot));
-        }
+    auto idle = availability_.idle_robots();
+    free.reserve(idle.size());
+    decltype(free_since_) observed;
+    observed.reserve(idle.size());
+    for (auto& robot : idle) {
+        if (busy.contains(robot.robot_id)) continue;
+        auto previous = free_since_.extract(robot.robot_id);
+        if (previous.empty()) observed.emplace(robot.robot_id, now);
+        else observed.insert(std::move(previous));
+        free.push_back(std::move(robot));
     }
+    free_since_.swap(observed);
+    if (queue.empty()) return std::nullopt;
+
     std::vector<MissionRunner::SoonFree> soon;
     if (!scoped) soon = runner_.soon_free();
 
@@ -110,10 +121,43 @@ void MissionAssigner::assign() {
     };
 
     std::map<std::string, traffic::AssignmentTraffic> traffic_by_map;
+    const auto assign_idle = [&](Mission& mission, Candidate candidate, const Graph& graph) {
+        overtaken_ready_.erase(mission.id);
+        mission.state = "ASSIGNED";
+        mission.assigned_at_ms = now_ms();
+        const auto& robot = free[candidate.robot_index];
+        const auto start_node = robot.last_node_id;
+        mission.robot_id = robot.robot_id;
+        free_since_.erase(robot.robot_id);
+        free.erase(free.begin() + static_cast<std::ptrdiff_t>(candidate.robot_index));
+
+        const auto reason = candidate.seconds ? std::format("{:.1f} s to the first step", *candidate.seconds)
+                                             : std::string("traffic wait is unknown");
+        spdlog::info("[assigner] mission {} → robot {} ({})", mission.id, mission.robot_id, reason);
+        missions_.changed(mission, reason);
+        std::optional<MissionRunner::InitialRoute> initial;
+        if (candidate.route) {
+            auto& path = *candidate.route;
+            traffic_by_map.at(mission.map_id).note_intent(mission.robot_id, path, 1);
+            const bool detour = path.seconds > candidate.nominal_seconds + 0.001;
+            initial.emplace(MissionRunner::InitialRoute{graph.version, std::move(path), detour});
+        }
+        runner_.start_mission(mission, start_node, scoped, std::move(initial));
+    };
+
+    std::unordered_set<std::string> working_maps;
+    if (!scoped && !free.empty() && queue.size() >= 2) {
+        for (const auto* mission : missions_.active()) {
+            if (mission->state == "RUNNING" && !mission->robot_id.empty()) working_maps.insert(mission->map_id);
+        }
+    }
+    std::unordered_set<std::string> checked_maps;
+    std::unordered_set<std::string> deferred_maps;
+    std::optional<Clock::time_point> next_deadline;
     for (auto cursor = queue.begin(); cursor != queue.end(); ++cursor) {
         if (free.empty() && soon.empty()) break;
         auto& oldest = **cursor;
-        if (scoped && !MissionRunner::recovery_move(oldest)) continue;
+        if ((scoped && !MissionRunner::recovery_move(oldest)) || deferred_maps.contains(oldest.map_id)) continue;
 
         const auto* graph = maps_.find(oldest.map_id);
         if (!graph) {
@@ -133,7 +177,8 @@ void MissionAssigner::assign() {
 
         // Один снимок на карту. Примеряем задачи, пока ни один робот ещё
         // не закреплён за этим выбором. ETA победителя ограничивает поиск.
-        const auto evaluate = [&](const Mission& mission, double limit, bool clear_only) -> std::optional<Candidate> {
+        const auto evaluate = [&](const Mission& mission, double limit, bool clear_only,
+                                  std::optional<std::size_t> only = std::nullopt) -> std::optional<Candidate> {
             if (mission.steps.empty()) return {};
             const auto first = graph->find_node(mission.steps.front().node_id);
             if (!first) return {};
@@ -146,7 +191,7 @@ void MissionAssigner::assign() {
             std::vector<std::size_t> free_candidates;
             std::vector<std::uint32_t> free_nodes;
             for (std::size_t i = 0; i < free.size(); ++i) {
-                if (!suits(free[i])) continue;
+                if ((only && i != *only) || !suits(free[i])) continue;
                 if (const auto node = graph->find_node(free[i].last_node_id)) {
                     free_candidates.push_back(i);
                     free_nodes.push_back(*node);
@@ -234,6 +279,52 @@ void MissionAssigner::assign() {
         };
 
         std::span<Mission* const> remaining(cursor, queue.end());
+        const auto cohort = assignment::ready_pair_cohort(remaining);
+        if (!scoped && soon.empty() && checked_maps.insert(oldest.map_id).second && cohort.size() >= 2) {
+            std::vector<std::size_t> on_map;
+            for (std::size_t i = 0; i < free.size() && on_map.size() < 3; ++i) {
+                if (free[i].map_id == oldest.map_id) on_map.push_back(i);
+            }
+            const auto open_approach = [&](const Mission& mission, std::size_t robot, double limit) {
+                return evaluate(mission, limit, true, robot);
+            };
+            const auto protected_job = [&](const Mission& mission) {
+                return overtaken_ready_.contains(mission.id);
+            };
+
+            if (on_map.size() == 1) {
+                const auto deadline = assignment::ready_pair_deadline(
+                    free_since_.at(free[on_map[0]].robot_id), Clock::now(), working_maps.contains(oldest.map_id));
+                if (deadline && open_approach(oldest, on_map[0], kInf)) {
+                    deferred_maps.insert(oldest.map_id);
+                    next_deadline = next_deadline ? std::min(*next_deadline, *deadline) : *deadline;
+                    continue;
+                }
+            } else if (on_map.size() == 2) {
+                auto pair = assignment::select_ready_pair(cohort, {on_map[0], on_map[1]},
+                                                          open_approach, protected_job);
+                if (pair) {
+                    const auto first_id = oldest.id;
+                    auto second_robot = pair->second_robot;
+                    if (pair->first.robot_index < second_robot) --second_robot;
+                    assign_idle(oldest, std::move(pair->first), *graph);
+
+                    // Сначала зафиксировали выбор старшей. Повторно проверяем
+                    // вторую заявку с учётом уже записанного намерения первого.
+                    const auto tail = cohort.subspan(1);
+                    auto second = assignment::select_ready_partner(tail, second_robot, open_approach, protected_job);
+                    if (second && 1 + second->offset == pair->second_offset) {
+                        if (second->overtaken) overtaken_ready_.insert(tail[*second->overtaken]->id);
+                        const auto selected = cursor + 1 + static_cast<std::ptrdiff_t>(second->offset);
+                        spdlog::info("[assigner] joint assignment {} and {}", first_id, (*selected)->id);
+                        assign_idle(**selected, std::move(second->candidate), *graph);
+                        std::rotate(cursor + 1, selected, selected + 1);
+                        ++cursor;
+                    }
+                    continue;
+                }
+            }
+        }
         if (scoped || free.empty()) remaining = remaining.first(1);
         const bool protect_oldest = overtaken_ready_.contains(oldest.id);
         auto [offset, candidate, counted_overtake] =
@@ -253,39 +344,23 @@ void MissionAssigner::assign() {
         }
 
         auto& mission = **cursor;
+        if (!candidate->after_current) {
+            assign_idle(mission, std::move(*candidate), *graph);
+            if (scoped) return std::nullopt;
+            continue;
+        }
         overtaken_ready_.erase(mission.id);
         mission.state = "ASSIGNED";
         mission.assigned_at_ms = now_ms();
         const auto index = static_cast<std::ptrdiff_t>(candidate->robot_index);
-        if (candidate->after_current) {
-            const auto& robot = soon[candidate->robot_index];
-            const double remaining_seconds = robot.remaining_seconds;
-            mission.robot_id = robot.robot_id;
-            const auto reason = std::format("after its current mission, {:.1f} s to the first step", *candidate->seconds);
-            spdlog::info("[assigner] mission {} → robot {} ({})", mission.id, mission.robot_id, reason);
-            soon.erase(soon.begin() + index);
-            missions_.changed(mission, reason);
-            runner_.set_next(mission, remaining_seconds);
-            continue;
-        }
-
-        const auto& robot = free[candidate->robot_index];
-        const auto start_node = robot.last_node_id;
+        const auto& robot = soon[candidate->robot_index];
+        const double remaining_seconds = robot.remaining_seconds;
         mission.robot_id = robot.robot_id;
-        free.erase(free.begin() + index);
-        const auto reason = candidate->seconds ? std::format("{:.1f} s to the first step", *candidate->seconds)
-                                               : std::string("traffic wait is unknown");
+        const auto reason = std::format("after its current mission, {:.1f} s to the first step", *candidate->seconds);
         spdlog::info("[assigner] mission {} → robot {} ({})", mission.id, mission.robot_id, reason);
+        soon.erase(soon.begin() + index);
         missions_.changed(mission, reason);
-        std::optional<MissionRunner::InitialRoute> initial;
-        if (candidate->route) {
-            // Следующее назначение увидит зависимость от выбранного маршрута.
-            auto& path = *candidate->route;
-            traffic_by_map.at(mission.map_id).note_intent(mission.robot_id, path, 1);
-            const bool detour = path.seconds > candidate->nominal_seconds + 0.001;
-            initial.emplace(MissionRunner::InitialRoute{graph->version, std::move(path), detour});
-        }
-        runner_.start_mission(mission, start_node, scoped, std::move(initial));
-        if (scoped) return;
+        runner_.set_next(mission, remaining_seconds);
     }
+    return next_deadline;
 }

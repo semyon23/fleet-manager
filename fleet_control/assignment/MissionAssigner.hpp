@@ -6,8 +6,11 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <chrono>
 #include <functional>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <boost/asio/experimental/channel.hpp>
 #include "fleet/AvailabilityTracker.hpp"
@@ -33,7 +36,8 @@ public:
 
 
 private:
-    void assign();
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> assign();
     asio::awaitable<void> loop();
 
     using Signal = asio::experimental::channel<void(boost::system::error_code)>;
@@ -47,6 +51,8 @@ private:
     MissionRunner& runner_;
     Signal wakeup_;                 // «что-то изменилось»: один сигнал на много событий
     asio::steady_timer timer_;      // страховочный проход раз в 5 с
+    // Момент, когда IDLE и закрытие прежней миссии вместе позволили назначать.
+    std::unordered_map<std::string, Clock::time_point> free_since_;
     // Один обгон при свободном подходе к первой цели даёт приоритет в следующий раз.
     std::unordered_set<std::string> overtaken_ready_;
     bool stopped_ = false;
