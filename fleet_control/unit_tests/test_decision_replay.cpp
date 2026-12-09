@@ -60,6 +60,7 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
             w.at("base").get<std::string>(), w.at("reached").get<std::size_t>(),
             tick + std::chrono::milliseconds(w.at("left_ms").get<std::int64_t>()), w.at("reason").get<std::string>()};
         if (w.contains("blocker_order")) wait->blocker_order = w.at("blocker_order").get<DetourOrder>();
+        if (w.contains("timed_path")) w.at("timed_path").get_to(wait->timed_path);
     }
     const auto observe = [&](const ProtectedRoute& peer) {
         const auto& o = frame.at("observations").at(peer.robot);
@@ -71,7 +72,19 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
     const auto can_wait = [&](std::uint32_t node) {
         return frame.at("can_wait").at(std::to_string(node)).get<bool>();
     };
-    const DetourTiming timing{planner, observe, tick, wait ? &*wait : nullptr};
+    // В старых кадрах проверка встречной очереди ещё не выполнялась.
+    std::function<bool(std::span<const std::uint32_t>)> ready_opposing;
+    if (const auto recorded = frame.find("ready_opposing"); recorded != frame.end()) {
+        ready_opposing = [recorded](std::span<const std::uint32_t> path) {
+            const json nodes = std::vector(path.begin(), path.end());
+            const auto match = std::ranges::find_if(*recorded, [&](const auto& row) {
+                return row.at("path") == nodes;
+            });
+            REQUIRE(match != recorded->end());
+            return match->at("queued").get<bool>();
+        };
+    }
+    const DetourTiming timing{planner, observe, tick, wait ? &*wait : nullptr, std::move(ready_opposing)};
     const auto same_direction = [&](std::span<const std::uint32_t> path, std::size_t i) {
         if (!i || i + 1 >= path.size()) return false;
         return frame.at("following_stops").at(std::format("{}/{}/{}", path[i - 1], path[i], path[i + 1])).get<bool>();
@@ -193,6 +206,13 @@ TEST_CASE("Replay records a confirmed order between fresh observations", "[decis
     CHECK_FALSE(between_states.at("fresh").get<bool>());
     CHECK(between_states.at("progress").is_null());
     CHECK(between_states.at("moving_order").get<DetourOrder>() == order);
+}
+
+TEST_CASE("Replay keeps the SIPP path associated with a saved wait", "[decision-replay][ready-opposing-detour]") {
+    const Clock::time_point tick{};
+    const DetourWait wait{"A/1", "B", "B/1", 0, tick + std::chrono::seconds(3),
+                          "peer moving", DetourOrder{1, 2}, {0, 1, 3}};
+    CHECK(replay::wait_record(&wait, tick).at("timed_path").get<std::vector<std::uint32_t>>() == wait.timed_path);
 }
 
 TEST_CASE("Replay distinguishes a clear path from a denied stopping point", "[decision-replay]") {

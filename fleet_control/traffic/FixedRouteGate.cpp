@@ -494,16 +494,24 @@ GateResult FixedRouteGate::check_impl(
                     // При воспроизведении старого журнала номер заказа мог отсутствовать.
                     return wait->blocker_order ? observed.moving_order == wait->blocker_order : observed.fresh;
                 };
+                const auto opposed = [&](std::span<const std::uint32_t> path) {
+                    return timing && timing->ready_opposing && !path.empty() && timing->ready_opposing(path);
+                };
+                constexpr auto queue_reason = " (ready opposing request on the SIPP route)";
+                const bool waiting_path_opposed = wait && opposed(wait->timed_path);
 
-                // Пока перед роботом нет свободного подхода, прежнее решение
-                // можно сохранить до события без повторного поиска объезда.
-                if (wait && wait->blocker_order && i == old_size && keep_waiting()) return wait_here(*wait);
+                // Готовая встречная заявка может изменить прогноз раньше, чем
+                // сдвинется владелец текущей base. Перепроверяем доступный объезд.
+                if (wait && wait->blocker_order && i == old_size && !waiting_path_opposed && keep_waiting())
+                    return wait_here(*wait);
 
                 auto detour = detour_router->route(start, std::span(&goal, 1), free);
                 if (detour && !detour->edges.empty()) {
                     if (timing) {
-                        if (keep_waiting()) return wait_here(*wait);
-                        if (expired) {
+                        if (keep_waiting()) {
+                            if (!waiting_path_opposed || opposed(detour->nodes)) return wait_here(*wait);
+                            reason += queue_reason;
+                        } else if (expired) {
                             reason += " (wait deadline expired)";
                         } else if (same_base && (!wait->blocker_order || !observe_peer().moving_order)) {
                             reason += " (peer motion unconfirmed)";
@@ -529,12 +537,21 @@ GateResult FixedRouteGate::check_impl(
                                     std::equal(approach.begin(), approach.end(), route.edges.begin())) {
                                     return {true, comparison + " (SIPP chooses the original approach)", i};
                                 }
-                                const auto& held = *holder->second;
-                                auto until = timing->tick + preferred->max_wait;
-                                if (wait && wait->blocker_order) until = std::min(until, wait->until);
-                                return wait_here({old.key, holder->first, held.key, held.reached,
-                                    until, comparison + " (SIPP waits for confirmed release)",
-                                    holder_observation.moving_order});
+                                // Прогноз описывает выход владельца base. Если
+                                // следом ждёт встречный, используем свободный
+                                // объезд, который проходит мимо его очереди.
+                                if (opposed(route.nodes) && !opposed(detour->nodes)) {
+                                    reason += std::format(" (SIPP arrival {:.2f}s)", route.seconds);
+                                    reason += queue_reason;
+                                } else {
+                                    const auto& held = *holder->second;
+                                    auto until = timing->tick + preferred->max_wait;
+                                    if (wait && wait->blocker_order) until = std::min(until, wait->until);
+                                    return wait_here({old.key, holder->first, held.key, held.reached,
+                                        until, comparison + " (SIPP waits for confirmed release)",
+                                        holder_observation.moving_order,
+                                        timing->ready_opposing ? std::move(route.nodes) : std::vector<std::uint32_t>{}});
+                                }
                             }
                         }
                     }

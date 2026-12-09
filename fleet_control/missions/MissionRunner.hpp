@@ -238,12 +238,17 @@ private:
     traffic::TrafficPassages traffic_passages(std::span<Mission* const> active) const;
     bool ready_to_cross(const Mission& mission, const Plan& plan, std::size_t step,
                         const Graph& graph, const traffic::ProtectedRoute& base) const;
+    bool stopped_for_passage(const Mission& mission, const Plan& plan, std::size_t step,
+                             const Graph& graph, const traffic::ProtectedRoute& base,
+                             const fms::v1::RobotStatus& robot) const;
     OpposingRequests opposing_requests(std::span<Mission* const> active,
                                        std::span<const GrantCandidate> ordered);
     static OpposingLane opposing_lane(const OpposingRequests& requests, std::string_view map,
                                       std::string_view from, std::string_view to, std::string_view robot);
     static bool at_opposing_entry(const OpposingRequests& requests, const Mission& mission,
                                   std::span<const std::string> path);
+    bool has_ready_opposing(const Graph& graph, const Mission& mission, const OpposingRequests& requests,
+                            std::span<const std::uint32_t> path, std::int64_t now) const;
     struct GroupPassage {
         bool first;
         std::size_t edge_limit;

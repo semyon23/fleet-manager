@@ -29,6 +29,14 @@ bool MissionRunner::ready_to_cross(const Mission& mission, const Plan& plan, std
     return progress.waiting_for_release() || robot->driving() || stopped_on_node(*robot, graph, progress.last_node_id());
 }
 
+bool MissionRunner::stopped_for_passage(const Mission& mission, const Plan& plan, std::size_t step,
+                                        const Graph& graph, const traffic::ProtectedRoute& base,
+                                        const fms::v1::RobotStatus& robot) const {
+    return base.reached == base.edges.size() && plan.progress[step].waiting_for_release() &&
+        stopped_on_node(robot, graph, graph.nodes[base.nodes.back()].id) &&
+        ready_to_cross(mission, plan, step, graph, base);
+}
+
 MissionRunner::OpposingRequests MissionRunner::opposing_requests(
     std::span<Mission* const> active, std::span<const GrantCandidate> ordered) {
     OpposingRequests requests;
@@ -88,8 +96,41 @@ MissionRunner::OpposingLane MissionRunner::opposing_lane(
 bool MissionRunner::at_opposing_entry(const OpposingRequests& requests, const Mission& mission,
                                       std::span<const std::string> path) {
     // Следующий узел уже общий, если встречным является въезд в него или выезд из него.
-    for (std::size_t i = 0; i + 1 < path.size() && i < 2; ++i)
+    for (std::size_t i = 0; i + 1 < path.size() && i < traffic::opposing_entry_edges; ++i)
         if (opposing_lane(requests, mission.map_id, path[i], path[i + 1], mission.robot_id).shared) return true;
+    return false;
+}
+
+bool MissionRunner::has_ready_opposing(const Graph& graph, const Mission& mission, const OpposingRequests& requests,
+                                       std::span<const std::uint32_t> path, std::int64_t now) const {
+    // Используем индекс выдачи и тот же горизонт проезда. Встречное ребро
+    // должно быть одним из первых двух от уже достигнутой границы соседа.
+    for (std::size_t i = 0; i + 1 < path.size() && i < traffic::GrantWindow::intersection_lookahead; ++i) {
+        const auto& from = graph.nodes[path[i]].id;
+        const auto& to = graph.nodes[path[i + 1]].id;
+        const auto [begin, end] = requests.equal_range({graph.map_id, to, from});
+        for (auto it = begin; it != end; ++it) {
+            const auto& peer = it->second;
+            const auto& other = *peer.mission;
+            if (other.robot_id == mission.robot_id || other.current_step != static_cast<int>(peer.step) ||
+                extensions_.contains(other.id) || peer.plan->traffic_version != graph.version) continue;
+
+            const auto& base = traffic_routes_.at(other.robot_id);
+            const auto tail = std::span(peer.plan->routes[peer.step]);
+            const auto anchor = base.edges.size();
+            if (base.map != graph.map_id || base.version != graph.version || base.nodes.empty() ||
+                anchor >= tail.size() || tail[anchor] != graph.nodes[base.nodes.back()].id ||
+                !traffic::reverse_at_entry(tail.subspan(anchor), from, to)) continue;
+
+            const auto* robot = traffic_availability_->live_status(other.robot_id, mission_stream_instance_);
+            if (!robot || robot->paused() || robot->safety().emergency_stop() != fms::v1::EMERGENCY_STOP_NONE ||
+                robot->safety().field_violation()) continue;
+            const auto sample = google::protobuf::util::TimeUtil::TimestampToMilliseconds(robot->last_state_at());
+            // Подтверждённая остановка действует в пределах штатного интервала state.
+            if (sample <= now && now - sample <= traffic::DetourTiming::state_interval &&
+                stopped_for_passage(other, *peer.plan, peer.step, graph, base, *robot)) return true;
+        }
+    }
     return false;
 }
 
@@ -233,10 +274,7 @@ std::optional<MissionRunner::GroupPassage> MissionRunner::opposing_group(
                     (!detour || request.second.mission != candidate.mission);
             }));
         }
-        const bool at_stop = !future && base.reached == base.edges.size() &&
-            entry.plan->progress[current].waiting_for_release() &&
-            stopped_on_node(*robot, graph, member.path.front()) &&
-            ready_to_cross(mission, *entry.plan, current, graph, base);
+        const bool at_stop = !future && stopped_for_passage(mission, *entry.plan, current, graph, base, *robot);
         stopped.push_back({member.nodes, entry.rank, opposing_edges, at_stop});
         // При замене хвоста порядком управляет ближайший проверенный выход.
         // Подъезжающий участвует в группе, но получает проезд с подтверждённого входа.

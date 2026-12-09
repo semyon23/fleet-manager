@@ -2552,7 +2552,15 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         return o;
                     },
                     std::chrono::steady_clock::now(),
-                    waiting == detour_waits_.end() ? nullptr : &waiting->second};
+                    waiting == detour_waits_.end() ? nullptr : &waiting->second,
+                    [&](std::span<const std::uint32_t> path) {
+                        const bool queued = has_ready_opposing(*graph, *mission, opposing, path, now);
+                        capture.observe([&](json& f) {
+                            f["ready_opposing"].push_back({{"path", std::vector(path.begin(), path.end())},
+                                                           {"queued", queued}});
+                        });
+                        return queued;
+                    }};
                 const auto same_direction = [&](std::span<const std::uint32_t> path, std::size_t i) {
                     if (!i || i + 1 >= path.size()) return false;
                     const bool ok = follow_stop(candidate, *graph, path[i - 1], path[i], path[i + 1]);

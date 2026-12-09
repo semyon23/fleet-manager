@@ -38,6 +38,7 @@ inline json wait_record(const DetourWait* w, Clock::time_point tick) {
     json record{{"route", w->route_key}, {"blocker", w->blocker}, {"base", w->blocker_key},
                 {"reached", w->blocker_reached}, {"left_ms", left.count()}, {"reason", w->reason}};
     if (w->blocker_order) record["blocker_order"] = *w->blocker_order;
+    if (!w->timed_path.empty()) record["timed_path"] = w->timed_path;
     return record;
 }
 

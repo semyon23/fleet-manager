@@ -57,6 +57,8 @@ namespace traffic {
         std::chrono::steady_clock::time_point until;
         std::string reason;  // Сравнение при выборе ожидания для журнала.
         std::optional<DetourOrder> blocker_order{};
+        // Путь SIPP, по которому мы решили ждать. Может отличаться от horizon.
+        std::vector<std::uint32_t> timed_path{};
     };
 
     struct GateResult {
@@ -119,6 +121,8 @@ namespace traffic {
         std::function<DetourObservation(const ProtectedRoute&)> observe;
         std::chrono::steady_clock::time_point tick;
         const DetourWait* waiting = nullptr;
+        // Есть ли на этом пути встречная заявка, уже готовая у общего въезда.
+        std::function<bool(std::span<const std::uint32_t>)> ready_opposing{};
     };
 
     // Один поток. Нет освобождения по ETA и нет геометрии роботов.

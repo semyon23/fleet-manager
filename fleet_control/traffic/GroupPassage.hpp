@@ -26,6 +26,16 @@ struct PassageTiming {
 };
 
 inline constexpr std::size_t max_passage_group = 6;
+inline constexpr std::size_t opposing_entry_edges = 2;
+
+// Встречный въезд или следующее ребро уже относятся к этому проезду.
+inline bool reverse_at_entry(std::span<const std::string> path,
+                             std::string_view from, std::string_view to) {
+    const auto entry = path.first(std::min(path.size(), opposing_entry_edges + 1));
+    return std::ranges::adjacent_find(entry, [&](const auto& a, const auto& b) {
+        return a == to && b == from;
+    }) != entry.end();
+}
 
 // Сравниваем порядки проезда одной группы. Возвращаем только голову очереди:
 // последующие разрешения рассчитываются по новому состоянию и резервам.

@@ -1574,6 +1574,103 @@ TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live
     }
 }
 
+TEST_CASE("SIPP checks the ready opposing queue before committing to a wait", "[ready-opposing-detour]") {
+    auto g = graph();
+    for (const auto id : {"5", "6", "7"}) {
+        g.node_index.emplace(id, g.nodes.size());
+        g.nodes.push_back({id});
+    }
+    // A: 0→1→3 за 2 с или 0→2→3 за 10 с. B скоро освободит 1.
+    // C стоит перед 5→3→1→6, где 3→1 идёт навстречу короткому пути.
+    g.edges = {{"01", 0, 1, 1}, {"13", 1, 3, 1}, {"02", 0, 2, 5}, {"23", 2, 3, 5},
+               {"14", 1, 4, 2}, {"53", 5, 3, 3}, {"31", 3, 1, 8}, {"16", 1, 6, 4},
+               {"75", 7, 5, 1}, {"72", 7, 2, 1}, {"20", 2, 0, 5}};
+    const auto a = route("A", 0);
+    auto b = route("B", 1);
+    b.nodes = {1, 4};
+    b.edges = {4};
+    auto c = route("C", 5);
+    auto wanted = a;
+    wanted.nodes = {0, 1, 3};
+    wanted.edges = {0, 1};
+    auto robots = occupants();
+    robots[1].stationary = false;
+    robots.push_back({"C", "test", "5", true, true});
+    std::vector<std::string> opposing{"5", "3", "1", "6"};
+    const std::vector<std::string> second_opposing{"7", "2", "0"};
+    bool ready = true;
+    bool second_ready = false;
+    bool fresh = true;
+
+    routing::Router router(g, 1.0);
+    const TimedDetourPlanner planner(g, 1.0);
+    DetourTiming timing{planner, [&](const ProtectedRoute& held) -> DetourObservation {
+        if (held.robot != "B") return {};
+        std::optional<ForecastProgress> motion;
+        if (fresh) motion = ForecastProgress{DetourTiming::now, 1.0};
+        return {fresh, motion, DetourOrder{g.version, 1}};
+    }, {}, nullptr, [&](std::span<const std::uint32_t> path) {
+        for (std::size_t i = 0; i + 1 < path.size(); ++i) {
+            const auto& from = g.nodes[path[i]].id;
+            const auto& to = g.nodes[path[i + 1]].id;
+            if ((ready && reverse_at_entry(opposing, from, to)) ||
+                (second_ready && reverse_at_entry(second_opposing, from, to))) return true;
+        }
+        return false;
+    }};
+
+    const auto plan = [&] {
+        std::vector held{a, b, c};
+        if (second_ready) held.push_back(route("D", 7));
+        return FixedRouteGate{}.plan_extension(g, robots, held, wanted,
+            [](std::uint32_t) { return true; }, &router, &timing);
+    };
+    const auto check_detour = [](const GateResult& chosen) {
+        REQUIRE(chosen.granted);
+        REQUIRE(chosen.detour);
+        CHECK_FALSE(chosen.wait);
+        CHECK(chosen.detour->nodes == std::vector<std::uint32_t>{0, 2, 3});
+        CHECK(chosen.reason.find("ready opposing request") != std::string::npos);
+    };
+
+    SECTION("a ready opposing request makes the open detour preferable") {
+        check_detour(plan());
+    }
+    SECTION("a ready request also invalidates a saved wait without new motion telemetry") {
+        ready = false;
+        const auto first = plan();
+        REQUIRE(first.wait);
+        CHECK(first.wait->timed_path == wanted.nodes);
+        timing.waiting = &*first.wait;
+        timing.tick += std::chrono::seconds(1);
+        fresh = false;
+        ready = true;
+        check_detour(plan());
+    }
+    SECTION("a claim farther from its entry preserves the wait") {
+        c.nodes = {7};
+        robots.back().node = "7";
+        opposing.insert(opposing.begin(), "7");
+        CHECK(plan().wait);
+    }
+    SECTION("an unconfirmed claim preserves the wait") {
+        ready = false;
+        CHECK(plan().wait);
+    }
+    SECTION("a ready claim on both paths preserves the wait") {
+        second_ready = true;
+        robots.push_back({"D", "test", "7", true, true});
+        CHECK(plan().wait);
+    }
+    SECTION("a physically blocked detour gives no permission to move") {
+        robots.push_back({"parked", "test", "2", true, false});
+        const auto blocked = plan();
+        CHECK_FALSE(blocked.granted);
+        CHECK_FALSE(blocked.detour);
+        CHECK(blocked.released_nodes == 1);
+    }
+}
+
 TEST_CASE("A stopped robot can take a detour before the ordinary approach", "[preemptive-detour]") {
     Graph g;
     g.map_id = "test";
