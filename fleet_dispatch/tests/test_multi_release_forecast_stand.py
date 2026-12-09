@@ -70,21 +70,23 @@ def test_sipp_waits_for_a_future_junction(tmp_path):
         assert departed < issued
 
 
-def add_free_robot(s):
+def add_free_robot(s, *, robot="E", serial=103, at="E"):
     cfg = yaml.safe_load((s.tmp / "simulator.yaml").read_text())
-    cfg["mqtt"]["client_id"] = "forecast-third"
-    cfg["robots"][0]["serial_number"] = "103"
-    path = s.tmp / "simulator-third.yaml"
+    label = "third" if serial == 103 else str(serial)
+    cfg["mqtt"]["client_id"] = f"forecast-{label}"
+    cfg["robots"][0]["serial_number"] = str(serial)
+    path = s.tmp / f"simulator-{label}.yaml"
     path.write_text(yaml.safe_dump(cfg))
     target = "/home/ubuntu/fleet-manager/robot_simulation/config/config.yaml"
-    s.launch("simulator-third", ["proot", "-b", f"{path}:{target}",
+    s.launch(f"simulator-{label}", ["proot", "-b", f"{path}:{target}",
                                  s.build / "robot_simulation/robot_simulation"],
              PROOT_NO_SECCOMP="1")
-    reply = s.http("POST", "/api/fms/robots", dict(id="E", manufacturer="ktc", serialNumber="amr103"))
+    reply = s.http("POST", "/api/fms/robots",
+                   dict(id=robot, manufacturer="ktc", serialNumber=f"amr{serial}"))
     assert reply[0] == 201, reply
-    wait(lambda: (r := s.status("E")) and r.connection == fms.CONNECTION_STATE_ONLINE,
-         "third robot online", 25)
-    s.place("E", "E")
+    wait(lambda: (r := s.status(robot)) and r.connection == fms.CONNECTION_STATE_ONLINE,
+         f"{robot} online", 25)
+    s.place(robot, at)
 
 
 @pytest.mark.parametrize("moving", [True, False], ids=["delayed-shortcut", "clear-shortcut"])

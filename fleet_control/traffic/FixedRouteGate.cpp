@@ -125,6 +125,21 @@ std::size_t FixedRouteGate::following_approach(
     });
 }
 
+bool FixedRouteGate::detour_approach_clear(
+    const Graph& graph, std::span<const TrafficOccupant> occupants,
+    std::span<const ProtectedRoute> routes, const ProtectedRoute& current,
+    const routing::Route& detour, std::size_t edges, const CanWait& can_wait) const {
+    if (!edges || edges >= detour.edges.size() || detour.nodes.size() != detour.edges.size() + 1 ||
+        current.nodes.empty() || current.reached != current.nodes.size() - 1 ||
+        current.nodes.back() != detour.nodes.front()) return false;
+
+    // В проверку входят сохранённая base и только рёбра до новой остановки.
+    auto wanted = current;
+    wanted.nodes.insert(wanted.nodes.end(), detour.nodes.begin() + 1, detour.nodes.begin() + edges + 1);
+    wanted.edges.insert(wanted.edges.end(), detour.edges.begin(), detour.edges.begin() + edges);
+    return check(graph, occupants, routes, wanted).granted && can_wait(wanted.nodes.back());
+}
+
 GateResult FixedRouteGate::check(
     const Graph& graph,
     std::span<const TrafficOccupant> occupants,

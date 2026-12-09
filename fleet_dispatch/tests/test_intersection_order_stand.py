@@ -1,11 +1,13 @@
 """Choose who crosses first using two real orders and confirmed robot state."""
 
+import json
 import os
 from contextlib import ExitStack
+from urllib.request import urlopen
 
 import pytest
 
-from test_deadlock_stand import released
+from test_deadlock_stand import create, released
 from test_move_restart_stand import wait
 from test_multi_release_forecast_stand import add_free_robot
 from test_sipp_detour_stand import SippStand
@@ -44,14 +46,17 @@ def layout(*, separate_junction=False):
 
 def detour_layout():
     # Старый второй шаг A идёт через E–Q–Y до Z. Объезд через L–X обходит Y.
-    # Y — ближайшая остановка D за X, до T больше 40 м от границы C.
+    # C — точка перед первым перекрёстком X, поэтому первая base D заканчивается в C.
     points = {"I": (19, 34), "A": (21, 34), "L": (8, 31), "Z": (22, 3),
-              "S": (1, 8), "C": (18, 8), "H": (18, 12), "X": (22, 8),
+              "S": (1, 8), "C": (18, 8), "X": (22, 8),
               "Y": (27, 8), "T": (60, 8), "E": (24, 35), "Q": (26, 14),
               "R": (29, 14), "U": (33, 4)}
-    roads = ("IA", "AE", "EQ", "QY", "QR", "YZ", "AL", "LX", "XZ",
-             "SC", "CX", "CH", "XY", "YT", "YU")
-    return map_layout(points, roads, 1240, 740)
+    roads = ("IA", "AE", "EQ", "QY", "QR", "YZ", "XZ",
+             "SC", "CX", "XY", "YT", "YU")
+    layout = map_layout(points, roads, 1240, 740)
+    # Односторонний подъезд позволяет A ждать на L, пока X физически занят.
+    layout["edges"].extend(dict(id=edge, **{"from": edge[0], "to": edge[1]}) for edge in ("AL", "LX"))
+    return layout
 
 
 def connected_layout():
@@ -151,26 +156,58 @@ def test_intersection_exit_after_detour(third_needs_exit, tmp_path):
         stand = SippStand(stack, tmp_path)
         stand.prepare(lead_start="I", peer_start="S", layout=detour_layout())
         add_free_robot(stand)
+        # Удерживаем X до подтверждения подъезда A по объезду.
+        # На свободной карте D может продлить base сразу после начала движения.
+        add_free_robot(stand, robot="F", serial=104, at="X")
+
+        def blocker_at_x():
+            with urlopen(f"http://{stand.dbhttpaddr}/api/fms/robots/F", timeout=3) as reply:
+                robot = json.load(reply)
+            status = robot.get("status") or {}
+            return status.get("lastNodeId") == "X" and status.get("driving") is False
+
+        wait(blocker_at_x, "fleet records F stopped on X")
         if third_needs_exit:
             stand.wire.sub.clear()
             rc, _ = stand.wire.client.subscribe("amr/v3/ktc/amr103/#", qos=1)
             assert rc == 0 and stand.wire.sub.wait(5)
-            # E ещё едет к Q. Y ему нужен дальше, но в выданный base не входит.
-            stand.trip(THIRD, "E", "U")
+            # У E отдельный текущий шаг до Q. Y нужен в следующем шаге.
+            create(stand, THIRD, "E", "Q", "U")
             index = wait(lambda: crossing_grant(stand.events(), THIRD, "Q"), "E got its approach to Q")
             _, order = stand.events()[index - 1]
             assert released(order) == ["E", "Q"]
-            assert [n["nodeId"] for n in order["nodes"] if not n["released"]] == ["Y", "U"]
 
-        stand.trip(NEAR, "D", "T")
-        # У D подтверждён только подъезд до C. У A есть время завершить короткий первый шаг.
-        stand.state("D", NEAR, lambda state: state["orderUpdateId"] == 1 and state["driving"]
-                    and state["lastNodeId"] == "S" and 5.0 < state["mobileRobotPosition"]["x"] < 7.5,
+        # У D проезд до Y — отдельный шаг. Пока T занят, остановка для D
+        # допустима только если она сохраняет проезд E через Y.
+        create(stand, NEAR, "D", "Y", "T")
+        near_approach = wait(lambda: crossing_grant(stand.events(), NEAR, "C"), "D receives its approach to C")
+        assert released(stand.events()[near_approach - 1][1]) == ["S", "C"]
+        stand.state("D", NEAR, lambda state: state["orderUpdateId"] == 1 and state["driving"],
                     "D is approaching C before the crossing")
-        code, result = stand.http("POST", "/api/fms/missions",
-                                  dict(id=FAR, name=FAR, requestedRobotId="A", mapId="map_1",
-                                       steps=[{"nodeId": "A"}, {"nodeId": "Z"}]))
-        assert code == 201, result
+        create(stand, FAR, "A", "A", "Z")
+
+        def original_order():
+            return next((msg for kind, msg in stand.events() if kind == "order"
+                         and msg["orderId"] == f"{FAR}-s1" and msg["orderUpdateId"] == 0), None)
+
+        original = wait(original_order, "A starts its second step while X is held")
+        assert [node["nodeId"] for node in original["nodes"]] == ["A", "E", "Q", "Y", "Z"]
+        far_approach = wait(lambda: crossing_grant(stand.events(), FAR, "L", step="s1"),
+                            "A receives its detour approach to L")
+        detour = stand.events()[far_approach - 1][1]
+        assert [node["nodeId"] for node in detour["nodes"]] == ["A", "L", "X", "Z"]
+        assert released(detour) == ["A", "L"]
+        stand.wire.state(stand.mark, lambda s: s["orderId"] == f"{FAR}-s1" and
+                         s["orderUpdateId"] == detour["orderUpdateId"], "A confirmed its detour approach")
+        assert crossing_grant(stand.events(), NEAR) is None
+        assert crossing_grant(stand.events(), FAR, step="s1") is None
+        if third_needs_exit:
+            assert crossing_grant(stand.events(), THIRD, "Y", step="s1") is None
+        # Пока T занят, Y остаётся единственным выходом D из X.
+        stand.place("F", "T")
+        if third_needs_exit:
+            reason = f"mission {NEAR}: waiting at Y would close the exit from Q to U for mission {THIRD}"
+            wait(lambda: reason in (tmp_path / "control.log").read_text(), "D preserves E's exit through Y")
 
         def first_through_x():
             events = stand.events()
@@ -179,16 +216,16 @@ def test_intersection_exit_after_detour(third_needs_exit, tmp_path):
 
         first, winner = wait(first_through_x, "first released X after A has to detour", 25)
         events = stand.events()
-        original = next((msg for kind, msg in events[:first] if kind == "order"
-                         and msg["orderId"] == f"{FAR}-s1" and msg["orderUpdateId"] == 0), None)
-        assert original is not None, "A must start its second step before X is released"
-        assert [node["nodeId"] for node in original["nodes"]] == ["A", "E", "Q", "Y", "Z"]
         if third_needs_exit:
-            assert crossing_grant(events[:first], THIRD, "Y") is None
             assert winner == FAR
+            exit_order, exit_node = f"{FAR}-s1", "Z"
         else:
             assert winner == NEAR
             assert released(events[first - 1][1]) == ["C", "X", "Y"]
+            exit_order, exit_node = f"{NEAR}-s0", "Y"
+        stand.wire.state(stand.mark, lambda s: s["orderId"] == exit_order and s["lastNodeId"] == exit_node,
+                         f"{winner} clears X", timeout=60)
+        stand.place("F", "I")
 
         missions = (NEAR, FAR, THIRD) if third_needs_exit else (NEAR, FAR)
         wait(lambda: all(stand.sealed(mid) for mid in missions), "original missions completed", 110)
@@ -197,17 +234,14 @@ def test_intersection_exit_after_detour(third_needs_exit, tmp_path):
         far_grant = crossing_grant(events, FAR, step="s1")
         near_grant = crossing_grant(events, NEAR)
         assert far_grant is not None and near_grant is not None
-        # Сверяем полный объезд по первому обновлению. Выдача до X и до Z
-        # может прийти одной командой или двумя.
-        detour = next(msg for kind, msg in events[:far_grant] if kind == "order"
-                      and msg["orderId"] == f"{FAR}-s1" and msg["orderUpdateId"] > 0)
-        assert [node["nodeId"] for node in detour["nodes"]] == ["A", "L", "X", "Z"]
         z_grant = crossing_grant(events, FAR, "Z", step="s1")
         far_at_z = next(i + 1 for i, (kind, msg) in enumerate(events)
                         if kind == "state" and msg["orderId"] == f"{FAR}-s1" and msg["lastNodeId"] == "Z")
         assert z_grant is not None and far_grant <= z_grant < far_at_z
 
         if third_needs_exit:
+            third_grant = crossing_grant(events, THIRD, "Y", step="s1")
+            assert third_grant is not None and third_grant < near_grant
             assert first < far_at_z < near_grant
             return
 

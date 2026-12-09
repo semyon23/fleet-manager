@@ -1671,6 +1671,56 @@ TEST_CASE("SIPP checks the ready opposing queue before committing to a wait", "[
     }
 }
 
+TEST_CASE("An approach to a detour uses reservations installed for the winner", "[group-detour-approach]") {
+    auto g = graph();
+    for (const auto id : {"5", "6", "7"}) {
+        g.node_index.emplace(id, g.nodes.size());
+        g.nodes.push_back({id});
+    }
+    // A дошёл по своей base до 0. Новый путь идёт через 1 и 2 к общей точке 3.
+    // B получает проезд с 5 и может занять либо 3, либо сам подъезд через 1.
+    g.edges = {{"70", 7, 0, 1}, {"01", 0, 1, 1}, {"12", 1, 2, 1}, {"23", 2, 3, 1},
+               {"34", 3, 4, 1}, {"53", 5, 3, 1}, {"36", 3, 6, 1}, {"51", 5, 1, 1}, {"16", 1, 6, 1}};
+    auto approach = route("A", 7);
+    approach.nodes.push_back(0);
+    approach.edges.push_back(0);
+    approach.reached = 1;
+    auto winner = route("B", 5);
+    std::array held{approach, winner};
+    const std::array robots{TrafficOccupant{"A", "test", "0", true, true},
+                            TrafficOccupant{"B", "test", "5", true, true}};
+    const routing::Route detour{{0, 1, 2, 3, 4}, {1, 2, 3, 4}, 4.0};
+    const FixedRouteGate gate;
+    bool usable_stop = true;
+    bool expect_approach = true;
+    const auto can_wait = [&](auto node) { return usable_stop && node == 2; };
+
+    REQUIRE(gate.detour_approach_clear(g, robots, held, approach, detour, 2, can_wait));
+
+    winner.nodes = {5, 3, 6};
+    winner.edges = {5, 6};
+    SECTION("the winner takes the shared section and leaves the approach open") {}
+    SECTION("the winner also reserves a node on the approach") {
+        winner.nodes = {5, 1, 6};
+        winner.edges = {7, 8};
+        expect_approach = false;
+    }
+    SECTION("the final node is free but waiting there is inadmissible") {
+        usable_stop = false;
+        expect_approach = false;
+    }
+
+    REQUIRE(gate.check(g, robots, held, winner).granted);
+    held[1] = winner;
+    CHECK(gate.detour_approach_clear(g, robots, held, approach, detour, 2, can_wait) == expect_approach);
+
+    // Даже при доступном подъезде объезд целиком ещё нельзя выдать.
+    auto full = approach;
+    full.nodes = {7, 0, 1, 2, 3, 4};
+    full.edges = {0, 1, 2, 3, 4};
+    CHECK_FALSE(gate.check(g, robots, held, full).granted);
+}
+
 TEST_CASE("A stopped robot can take a detour before the ordinary approach", "[preemptive-detour]") {
     Graph g;
     g.map_id = "test";

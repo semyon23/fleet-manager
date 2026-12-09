@@ -141,6 +141,13 @@ namespace traffic {
             std::span<const ProtectedRoute> routes, const GrantWindow& window,
             const std::function<bool(std::size_t)>& can_stop);
 
+        // Перепроверяем выбранный подъезд к объезду после резерва победителя.
+        // can_wait подтверждает, что в конце короткой base можно ждать.
+        bool detour_approach_clear(
+            const Graph& graph, std::span<const TrafficOccupant> occupants,
+            std::span<const ProtectedRoute> routes, const ProtectedRoute& current,
+            const routing::Route& detour, std::size_t edges, const CanWait& can_wait) const;
+
         GateResult check(
             const Graph& graph,
             std::span<const TrafficOccupant> occupants,

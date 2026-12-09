@@ -2424,6 +2424,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 std::optional<routing::Route> detour;
                 traffic::GrantDecision decision;
                 bool group_first;
+                std::string_view approach_after; // Миссия, которой уже выдан общий участок.
                 traffic::GrantWindow::PassageEdges shared;
                 std::size_t before_conflict;
                 bool rolling_junction;
@@ -2856,6 +2857,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                                                    {"lead_robot", group->lead_robot}, {"clearance", group_exit}};
                 });
                 capture.finish(*graph, next_nodes, opposing, mission->robot_id);
+                std::string_view approach_after;
                 if (group && (group->peer || (detour && group_exit && grant_edges))) {
                     // Сравнили два пути на одном снимке. Сразу защищаем выход
                     // выбранного робота до обработки остальных заявок.
@@ -2884,7 +2886,12 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         spdlog::info("[traffic] opposing group: {} goes first to {} ({})",
                                      first.mission->id, graph->nodes[stop].id, peer ? "current route" : "detour");
                         if (++grants == kMaxGrantsPerTick) break;
-                        continue;
+                        if (!peer || !detour || !grant_edges) continue;
+
+                        // Общий участок уже защищён. Подъезд уступающего
+                        // пойдёт через обычный выбор заявок этого прохода.
+                        approach_after = first.mission->id;
+                        passages.reset();
                     }
                     if (!peer) continue;
                 }
@@ -3006,7 +3013,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     planning_started, candidate.rank.wait_ms, candidate.step_attempt, plan.grant_block.sample());
                 bids.push_back(std::move(bid));
                 pending.push_back({&candidate, std::move(route), detour, decision,
-                                   group && group->first && (shared.any() || grant_edges == group->edge_limit), shared,
+                                   group && group->first && (shared.any() || grant_edges == group->edge_limit),
+                                   approach_after, shared,
                                    before_conflict, rolling_junction,
                                    grant_edges < next_edges.size() ? std::optional{next_nodes[grant_edges + 1]} : std::nullopt,
                                    grants_when_checked});
@@ -3024,14 +3032,22 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 // пересчитаем её в следующем проходе с уже установленным резервом.
                 if ((proposal.shared.any() || proposal.before_conflict || proposal.rolling_junction) &&
                     grants != proposal.grants_when_checked) continue;
-                if (extensions_.contains(mission.id) || (grants != proposal.grants_when_checked &&
-                    !traffic_gate_.check(*graph, occupants, held, proposal.route).granted)) continue;
+                if (extensions_.contains(mission.id)) continue;
                 const auto count = proposal.route.nodes.size();
                 const auto stop = proposal.route.nodes.back();
                 const auto& junctions = bids[i].junctions;
-                if (!junctions.empty() && proposal.after_stop && grants != proposal.grants_when_checked) {
+                const auto can_wait_now = [&](std::uint32_t node) {
                     if (!passages) passages.emplace(traffic_passages(active));
-                    if (!passages->can_wait(graph->map_id, graph->nodes[stop].id, mission.robot_id) &&
+                    return passages->can_wait(graph->map_id, graph->nodes[node].id, mission.robot_id);
+                };
+                if (!proposal.approach_after.empty()) {
+                    // Сюда входят резерв победителя и все выдачи перед этим подходом.
+                    const auto& current = traffic_routes_.at(mission.robot_id);
+                    if (!traffic_gate_.detour_approach_clear(*graph, occupants, held, current, *proposal.detour,
+                                                            count - current.nodes.size(), can_wait_now)) continue;
+                } else if (grants != proposal.grants_when_checked) {
+                    if (!traffic_gate_.check(*graph, occupants, held, proposal.route).granted) continue;
+                    if (!junctions.empty() && proposal.after_stop && !can_wait_now(stop) &&
                         (proposal.detour || !follow_stop(candidate, *graph,
                             proposal.route.nodes[count - 2], stop, *proposal.after_stop))) continue;
                 }
@@ -3055,6 +3071,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 if (proposal.detour) passages.reset();
                 if (proposal.group_first)
                     spdlog::info("[traffic] opposing group: {} goes first to {}", mission.id, graph->nodes[stop].id);
+                else if (!proposal.approach_after.empty())
+                    spdlog::info("[traffic] opposing group: {} approaches to {} after reserving the passage for {}",
+                        mission.id, graph->nodes[traffic_routes_.at(mission.robot_id).nodes.back()].id,
+                        proposal.approach_after);
                 else if (proposal.shared.any())
                     spdlog::info("[traffic] following passage: {} clears to {}", mission.id, graph->nodes[stop].id);
                 else if (proposal.rolling_junction)
