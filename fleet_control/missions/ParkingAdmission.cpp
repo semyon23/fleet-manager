@@ -51,8 +51,10 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         return deny(std::format("point {} waits for its turn or confirmed unloading", graph->nodes[position].id));
     }
 
+    const auto active = missions_.active();
+    const auto occupants = traffic_availability_->traffic_occupants();
     std::vector<std::uint32_t> parked;
-    for (const auto& occupant : traffic_availability_->traffic_occupants()) {
+    for (const auto& occupant : occupants) {
         if (occupant.robot == mission.robot_id || occupant.map != graph->map_id ||
             !occupant.stationary || occupant.has_mission) continue;
         if (const auto node = graph->find_node(occupant.node)) parked.push_back(*node);
@@ -65,6 +67,13 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
 
     const auto next = finishes_step ? next_moving_step(plan, step) : step;
     const bool parking = next == plan.routes.size();
+    const bool move_queue = work_point::simple_move(mission);
+    const bool final_queue_stop = finishes_step && parking && move_queue;
+    if (final_queue_stop && !issued && std::ranges::any_of(active, [&](const Mission* peer) {
+            return work_point::same_move_queue(mission, *peer);
+        }) && !point_departure_path(*graph, position, mission.robot_id, active, occupants)) {
+        return deny(std::format("work point {} waits for a clear departure", graph->nodes[position].id));
+    }
     if (!parking && !reserved_parking.empty()) {
         // Пока будущая стоянка только зарезервирована, не выдаём прибытие
         // к точке ожидания, если этот резерв отрезает доступный сейчас выезд.
@@ -105,14 +114,41 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
     const bool work_stop = mission.yield_from.empty() &&
         (step + 1 == mission.steps.size() || !mission.steps[step].actions.empty());
     if (!finishes_step && goal_here && work_stop) {
-        const bool occupied_goal = std::ranges::find(parked, *goal_here) != parked.end() ||
-            std::ranges::any_of(traffic_routes_, [&](const auto& entry) {
-                const auto& [robot, route] = entry;
-                return robot != mission.robot_id && route.map == graph->map_id && route.version == graph->version &&
-                    route.reached < route.nodes.size() && route.nodes[route.reached] == *goal_here;
-            });
+        const auto held_goal = std::ranges::find_if(traffic_routes_, [&](const auto& entry) {
+            const auto& [robot, route] = entry;
+            return robot != mission.robot_id && route.map == graph->map_id && route.version == graph->version &&
+                route.reached < route.nodes.size() && (route.nodes[route.reached] == *goal_here ||
+                    (route.terminal_parking && route.nodes.back() == *goal_here));
+        });
+        const bool occupied_goal = held_goal != traffic_routes_.end() ||
+            std::ranges::find(parked, *goal_here) != parked.end();
+        const std::string* first_robot = nullptr;
+        if (move_queue) {
+            first_robot = held_goal != traffic_routes_.end() ? &held_goal->first : nullptr;
+            if (!first_robot && occupied_goal) {
+                const auto owner = std::ranges::find_if(occupants, [&](const auto& other) {
+                    return other.robot != mission.robot_id && other.stationary &&
+                        other.map == graph->map_id && other.node == graph->nodes[*goal_here].id;
+                });
+                if (owner != occupants.end()) first_robot = &owner->robot;
+            }
+            if (!first_robot) {
+                const Mission* first = &mission;
+                for (const auto* peer : active) {
+                    if (!peer->robot_id.empty() && work_point::same_move_queue(mission, *peer) &&
+                        work_point::before(*peer, *first)) first = peer;
+                }
+                if (first != &mission) first_robot = &first->robot_id;
+            }
+        }
         // Проезд нужен и после закрытия первой миссии, пока робот ещё стоит в точке.
-        if ((occupied_goal || !work_point::drop_source(mission.steps[step]).empty()) && !preserves_exit()) {
+        if ((occupied_goal || first_robot || !work_point::drop_source(mission.steps[step]).empty()) && !preserves_exit()) {
+            return deny(std::format("waiting at {} would close the work point exit", graph->nodes[position].id));
+        }
+        // Сравниваем выезд до и после новой остановки ожидающего. Ранее
+        // выданные base остальных роботов учитываем в обоих снимках.
+        if (first_robot && point_departure_path(*graph, *goal_here, *first_robot, active, occupants) &&
+            !point_departure_path(*graph, *goal_here, *first_robot, active, occupants, position)) {
             return deny(std::format("waiting at {} would close the work point exit", graph->nodes[position].id));
         }
     }
@@ -124,16 +160,11 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
     bool shared_visit = false;
     std::vector<traffic::ParkingContinuation> continuations;
     std::vector<const Mission*> owners;
-    for (const auto* peer : missions_.active()) {
+    for (const auto* peer : active) {
         if (peer->robot_id == mission.robot_id || peer->map_id != graph->map_id ||
             (peer->state != "RUNNING" && peer->state != "PAUSED" && peer->state != "ASSIGNED")) continue;
         const auto peer_stop = work_point::current_stop(*peer);
         const bool same_goal = peer_stop && peer->steps[*peer_stop].node_id == mission.steps[step].node_id;
-        const bool needs_peer_exit = same_goal && work_point::simple_move(*peer) &&
-            work_point::simple_move(mission) && work_point::before(*peer, mission);
-        if (!finishes_step && needs_peer_exit && !preserves_exit()) {
-            return deny(std::format("waiting at {} would close the exit of mission {}", graph->nodes[position].id, peer->id));
-        }
         const auto planned = plans_.find(peer->id);
         const auto held = traffic_routes_.find(peer->robot_id);
         if (planned == plans_.end() || held == traffic_routes_.end()) continue;
@@ -175,7 +206,8 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         const auto goal = graph->find_node(other_plan.routes[target_step].back());
         if (!goal || (parking && *goal == position && !waits_in_corridor) || *goal == other_base.nodes.back())
             continue;
-        continuations.push_back({other_base.nodes.back(), *goal});
+        const bool waiting_for_point = final_queue_stop && work_point::same_move_queue(mission, *peer);
+        continuations.push_back({other_base.nodes.back(), *goal, waiting_for_point});
         owners.push_back(peer);
     }
     if (shared_visit) {

@@ -17,6 +17,7 @@ struct Visit {
 };
 
 bool simple_move(const Mission& mission);
+bool same_move_queue(const Mission& first, const Mission& other);
 bool before(const Mission& left, const Mission& right);
 std::optional<std::size_t> current_stop(const Mission& mission);
 bool move_turn(const Mission& mission, std::span<Mission* const> active, bool issued);
@@ -39,6 +40,6 @@ bool approach_cleared(const traffic::GrantWindow& window, std::span<const std::u
 std::optional<routing::Route> departure(
     const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
     std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
-    std::span<const traffic::ParkingContinuation> continuations);
+    std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked = {});
 
 } // namespace work_point

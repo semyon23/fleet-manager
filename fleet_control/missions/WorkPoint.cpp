@@ -27,6 +27,11 @@ bool simple_move(const Mission& mission) {
     return mission.yield_from.empty() && mission.steps.size() == 1 && mission.steps.front().actions.empty();
 }
 
+bool same_move_queue(const Mission& first, const Mission& other) {
+    return first.id != other.id && simple_move(first) && simple_move(other) && current_stop(other) &&
+        first.map_id == other.map_id && first.steps.front().node_id == other.steps.front().node_id;
+}
+
 bool before(const Mission& left, const Mission& right) {
     if (left.priority != right.priority) return left.priority > right.priority;
     if (left.created_at_ms != right.created_at_ms) return left.created_at_ms < right.created_at_ms;
@@ -46,9 +51,7 @@ bool move_turn(const Mission& mission, std::span<Mission* const> active, bool is
     // с более высоким приоритетом во время записи команды в журнал.
     if (issued || !simple_move(mission)) return true;
     return std::ranges::none_of(active, [&](const Mission* peer) {
-        return peer->id != mission.id && current_stop(*peer) && simple_move(*peer) &&
-            (mission.state == "QUEUED" || peer->state != "QUEUED") &&
-            peer->map_id == mission.map_id && peer->steps.front().node_id == mission.steps.front().node_id &&
+        return same_move_queue(mission, *peer) && (mission.state == "QUEUED" || peer->state != "QUEUED") &&
             before(*peer, mission);
     });
 }
@@ -58,8 +61,7 @@ bool can_assign_move(const Mission& mission, std::span<Mission* const> active) {
     // Сначала закрепляем робота за старшей заявкой. Как только он назначен,
     // остальные могут получить роботов и готовить свободные подъезды.
     return std::ranges::none_of(active, [&](const Mission* peer) {
-        return peer->state == "QUEUED" && simple_move(*peer) && peer->map_id == mission.map_id &&
-            peer->steps.front().node_id == mission.steps.front().node_id && before(*peer, mission);
+        return peer->state == "QUEUED" && same_move_queue(mission, *peer) && before(*peer, mission);
     });
 }
 
@@ -147,7 +149,7 @@ bool approach_cleared(const traffic::GrantWindow& window, std::span<const std::u
 std::optional<routing::Route> departure(
     const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
     std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
-    std::span<const traffic::ParkingContinuation> continuations) {
+    std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked) {
     const std::unordered_set<std::uint32_t> blocked(occupied.begin(), occupied.end());
     const std::unordered_set<std::uint32_t> requested(goals.begin(), goals.end());
     const auto access = window.single_access(from);
@@ -162,7 +164,9 @@ std::optional<routing::Route> departure(
         auto path = router.route(from, destinations, free_edge);
         if (!path) return {};
         const auto end = path->nodes.back();
-        if (!traffic::parking_blocks_exit(router, end, occupied, continuations)) return path;
+        // Для выезда берём текущие резервы, для проверки стоянки — места, где
+        // роботы могут остаться. Начало действующей base соседа не убирает его путь из проверки.
+        if (!traffic::parking_blocks_exit(router, end, parked, continuations)) return path;
         std::erase(destinations, end);
     }
     return {};

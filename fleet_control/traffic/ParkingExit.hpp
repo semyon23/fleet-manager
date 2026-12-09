@@ -13,6 +13,7 @@ namespace traffic {
 struct ParkingContinuation {
     std::uint32_t from;  // Узел, откуда робот продолжит текущую миссию.
     std::uint32_t goal;  // Физическая цель следующего движения в текущем плане.
+    bool waits_for_goal = false;  // Робот уже стоит в очереди на эту конечную точку.
 };
 
 bool parking_exit_available(routing::Router& router, const ParkingContinuation& step,

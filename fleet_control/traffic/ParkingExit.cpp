@@ -46,6 +46,9 @@ std::optional<std::size_t> parking_blocks_exit(
 
     for (std::size_t i = 0; i < continuations.size(); ++i) {
         const auto& step = continuations[i];
+        // Очередь ждёт освобождения своей цели. Стоянка на другом узле
+        // по-прежнему проверяется как возможная блокировка маршрута.
+        if (step.waits_for_goal && step.goal == parking) continue;
         // Router фильтрует движение на конечный узел ребра. Старт нужно
         // проверить отдельно, в том числе для шага из одного узла.
         if (occupied.contains(step.from) || occupied.contains(step.goal)) continue;

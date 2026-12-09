@@ -148,6 +148,14 @@ TEST_CASE("A departure uses the nearest free parking spot while preserving the e
     REQUIRE(other);
     CHECK(other->nodes.back() == far);
 
+    // Текущий узел ожидающего робота занят им самим. Его проезд к near
+    // остаётся в проверке даже при таком действующем резерве.
+    const std::array held_approach{approach};
+    const std::array from_approach{traffic::ParkingContinuation{approach, near}};
+    const auto outside_path = work_point::departure(graph, router, window, point, held_approach, goals, from_approach);
+    REQUIRE(outside_path);
+    CHECK(outside_path->nodes.back() == far);
+
     const std::array occupied{entrance};
     CHECK_FALSE(work_point::departure(graph, router, window, point, occupied, goals, {}));
 
@@ -157,4 +165,69 @@ TEST_CASE("A departure uses the nearest free parking spot while preserving the e
     CHECK_FALSE(work_point::approach_cleared(window, arrivals, entrance, {}));
     CHECK_FALSE(work_point::approach_cleared(window, arrivals, near, occupied));
     CHECK(work_point::approach_cleared(window, arrivals, near, {}));
+}
+
+TEST_CASE("A shared work point admits the first visit if the stopped robots leave a departure",
+          "[work-point][work-point-queue-exit]") {
+    constexpr std::uint32_t point = 0, entrance = 1, first = 2, wait_b = 3, wait_c = 4;
+    constexpr std::uint32_t pocket = 5, behind_b = 6, behind_c = 7;
+    Graph graph;
+    graph.nodes.resize(8);
+    const auto road = [&](std::uint32_t from, std::uint32_t to) {
+        graph.edges.push_back({std::to_string(graph.edges.size()), from, to, 1});
+        graph.edges.push_back({std::to_string(graph.edges.size()), to, from, 1});
+    };
+    // Как в кадре v10, два робота ждут в соседних коридорах.
+    // После въезда первого та ветка, с которой он приехал, годится для выезда.
+    road(point, entrance);
+    road(entrance, first);
+    road(first, pocket);
+    road(entrance, wait_b);
+    road(wait_b, behind_b);
+    road(entrance, wait_c);
+    road(wait_c, behind_c);
+    routing::Router router(graph, 1);
+    traffic::GrantWindow window(graph, 1);
+    REQUIRE(window.inside_corridor(wait_b));
+    REQUIRE(window.inside_corridor(wait_c));
+
+    auto lead = job("lead", 10);
+    auto peer_b = job("peer-b", 20);
+    auto peer_c = job("peer-c", 30);
+    lead.state = peer_b.state = peer_c.state = "RUNNING";
+    const std::array active{&lead, &peer_b, &peer_c};
+    REQUIRE(work_point::move_turn(lead, active, false));
+    CHECK_FALSE(work_point::move_turn(peer_b, active, false));
+    CHECK_FALSE(work_point::move_turn(peer_c, active, false));
+
+    const std::array waiters{
+        traffic::ParkingContinuation{wait_b, point, work_point::same_move_queue(lead, peer_b)},
+        traffic::ParkingContinuation{wait_c, point, work_point::same_move_queue(lead, peer_c)}};
+    CHECK_FALSE(traffic::parking_blocks_exit(router, point, {}, waiters));
+
+    const std::array goals{point};
+    const std::array occupied{wait_b, wait_c};
+    const auto exit = work_point::departure(graph, router, window, point, occupied, goals, waiters);
+    REQUIRE(exit);
+    const std::vector<std::uint32_t> expected{point, entrance, first, pocket};
+    CHECK(exit->nodes == expected);
+
+    // Если ожидание занимает ещё и единственную ветку выезда, поставить первого в карман нельзя.
+    const std::array all_arms_held{first, wait_b, wait_c};
+    CHECK_FALSE(work_point::departure(graph, router, window, point, all_arms_held, goals, waiters));
+}
+
+TEST_CASE("The queue exception applies only to the same final point", "[work-point][work-point-queue-exit]") {
+    constexpr std::uint32_t approach = 0, point = 1, onward = 2;
+    Graph graph;
+    graph.nodes.resize(3);
+    graph.edges = {{"in", approach, point, 1}, {"through", point, onward, 1}};
+    routing::Router router(graph, 1);
+    const std::array queued{traffic::ParkingContinuation{approach, point, true}};
+    const std::array transit{traffic::ParkingContinuation{approach, onward, true}};
+    const std::array service{traffic::ParkingContinuation{approach, point}};
+
+    CHECK_FALSE(traffic::parking_blocks_exit(router, point, {}, queued));
+    CHECK(traffic::parking_blocks_exit(router, point, {}, transit) == std::size_t{0});
+    CHECK(traffic::parking_blocks_exit(router, point, {}, service) == std::size_t{0});
 }

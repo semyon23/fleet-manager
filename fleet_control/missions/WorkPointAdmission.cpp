@@ -139,6 +139,58 @@ bool MissionRunner::work_point_assignment(const Mission& mission, const Graph& g
     return true;
 }
 
+std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& graph, std::uint32_t from,
+    const std::string& robot, std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
+    std::optional<std::uint32_t> waiting_at) {
+    auto* router = maps_.router(graph.map_id);
+    const auto* planner = maps_.timed_detour(graph.map_id);
+    if (!router || !planner || waiting_at == from) return {};
+
+    // У самого выезжающего робота текущая base может ещё вести к этой точке.
+    // При проверке выезда считаем, что он уже доехал. Остальные base сохраняем.
+    std::vector<std::uint32_t> occupied, parked;
+    if (waiting_at) {
+        occupied.push_back(*waiting_at);
+        parked.push_back(*waiting_at);
+    }
+    for (const auto& other : occupants) {
+        if (other.robot == robot || other.map != graph.map_id) continue;
+        if (const auto node = graph.find_node(other.node)) {
+            occupied.push_back(*node);
+            if (other.stationary && !other.has_mission) parked.push_back(*node);
+        }
+    }
+    for (const auto& [id, base] : traffic_routes_) {
+        if (id == robot || base.map != graph.map_id) continue;
+        if (base.version != graph.version || base.reached >= base.nodes.size()) return {};
+        const auto live = std::span(base.nodes).subspan(base.reached);
+        occupied.insert(occupied.end(), live.begin(), live.end());
+        if (base.terminal_parking) parked.push_back(base.nodes.back());
+    }
+
+    std::vector<std::uint32_t> goals;
+    std::vector<traffic::ParkingContinuation> continuations;
+    for (const auto* mission : active) {
+        if (mission->map_id != graph.map_id || mission->robot_id == robot) continue;
+        const auto step = static_cast<std::size_t>(mission->current_step.value_or(0));
+        if (step >= mission->steps.size()) continue;
+        if (const auto goal = graph.find_node(mission->steps[step].node_id)) {
+            const auto arrivals = graph.arrival_nodes(*goal);
+            goals.insert(goals.end(), arrivals.begin(), arrivals.end());
+        }
+        const auto plan = plans_.find(mission->id);
+        const auto held = traffic_routes_.find(mission->robot_id);
+        if (plan == plans_.end() || held == traffic_routes_.end() || plan->second.traffic_version != graph.version ||
+            held->second.map != graph.map_id || step >= plan->second.routes.size() ||
+            plan->second.routes[step].empty() || held->second.nodes.empty()) continue;
+        if (const auto goal = graph.find_node(plan->second.routes[step].back())) {
+            const auto anchor = held->second.nodes.back();
+            if (anchor != *goal) continuations.push_back({anchor, *goal});
+        }
+    }
+    return work_point::departure(graph, *router, planner->grant_window, from, occupied, goals, continuations, parked);
+}
+
 std::optional<Mission> MissionRunner::point_departure() {
     waiting_for_point_departure_ = false;
     if (!traffic_ready()) return {};
@@ -179,8 +231,7 @@ std::optional<Mission> MissionRunner::point_departure() {
         if ((work == waiting.end() && blocks_exit == blocked_exit.end()) ||
             busy.contains(robot.robot_id) || already_leaving.contains(robot.robot_id)) continue;
         const auto* graph = maps_.find(robot.map_id);
-        const auto* planner = maps_.timed_detour(robot.map_id);
-        if (!graph || !planner) continue;
+        if (!graph) continue;
         const auto from = graph->find_node(robot.last_node_id);
         const auto* observed = traffic_availability_->live_status(robot.robot_id);
         if (!from || !observed || !stopped_on_node(*observed, *graph, robot.last_node_id)) continue;
@@ -189,38 +240,7 @@ std::optional<Mission> MissionRunner::point_departure() {
         if (next->state == "QUEUED" && (next->requested_robot_id.empty() || next->requested_robot_id == robot.robot_id) &&
             work_point_assignment(*next, *graph, robot.robot_id, *from)) continue;
 
-        std::vector<std::uint32_t> occupied;
-        for (const auto& other : occupants) {
-            if (other.robot == robot.robot_id || other.map != graph->map_id) continue;
-            if (const auto node = graph->find_node(other.node)) occupied.push_back(*node);
-        }
-        for (const auto& [id, base] : traffic_routes_) {
-            if (id == robot.robot_id || base.map != graph->map_id) continue;
-            if (base.version != graph->version || base.reached >= base.nodes.size()) return {};
-            const auto live = std::span(base.nodes).subspan(base.reached);
-            occupied.insert(occupied.end(), live.begin(), live.end());
-        }
-        std::vector<std::uint32_t> goals;
-        std::vector<traffic::ParkingContinuation> continuations;
-        for (const auto* mission : active) {
-            if (mission->map_id != graph->map_id) continue;
-            const auto step = static_cast<std::size_t>(mission->current_step.value_or(0));
-            if (step >= mission->steps.size()) continue;
-            if (const auto goal = graph->find_node(mission->steps[step].node_id)) {
-                const auto arrivals = graph->arrival_nodes(*goal);
-                goals.insert(goals.end(), arrivals.begin(), arrivals.end());
-            }
-            const auto plan = plans_.find(mission->id);
-            const auto held = traffic_routes_.find(mission->robot_id);
-            if (plan == plans_.end() || held == traffic_routes_.end() || step >= plan->second.routes.size() ||
-                plan->second.routes[step].empty() || held->second.nodes.empty()) continue;
-            if (const auto goal = graph->find_node(plan->second.routes[step].back())) {
-                const auto anchor = held->second.nodes.back();
-                if (anchor != *goal) continuations.push_back({anchor, *goal});
-            }
-        }
-        const auto path = work_point::departure(*graph, *maps_.router(robot.map_id), planner->grant_window,
-                                                 *from, occupied, goals, continuations);
+        const auto path = point_departure_path(*graph, *from, robot.robot_id, active, occupants);
         if (!path) {
             waiting_for_point_departure_ = true;
             continue;
