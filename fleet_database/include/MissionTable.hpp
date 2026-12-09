@@ -25,7 +25,7 @@ struct MissionFilter {
 
 
 // false for an already committed final. Its history was written in the same transaction.
-bool save_mission(pqxx::work& tx, const dbv1::MissionRecord& mission);
+bool save_mission(pqxx::work& tx, const dbv1::MissionRecord& mission, bool create_once = false);
 
 // События миссии (c3) — по порядку. В одной транзакции с save_mission и после неё: внешний ключ на missions.
 // Пустой details_json — {}
@@ -35,6 +35,7 @@ void insert_mission_events(pqxx::work& tx, const std::string& mission_id,
 std::optional<dbv1::MissionRecord> select_mission(pqxx::work& tx, const std::string& mission_id);
 
 std::vector<dbv1::MissionRecord> select_active_missions(pqxx::work& tx);
+std::vector<dbv1::MissionRecord> select_last_completed_missions(pqxx::work& tx);
 
 std::vector<dbv1::MissionRecord> select_missions(pqxx::work& tx, const MissionFilter& filter);
 

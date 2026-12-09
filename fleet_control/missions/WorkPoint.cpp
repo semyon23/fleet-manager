@@ -1,0 +1,171 @@
+#include "missions/WorkPoint.hpp"
+
+#include "fms_types.pb.h"
+
+#include <algorithm>
+#include <unordered_set>
+
+namespace work_point {
+namespace {
+
+std::string_view field(const nlohmann::json& object, std::string_view key) {
+    const auto value = object.find(key);
+    return value != object.end() && value->is_string() ? value->get_ref<const std::string&>() : std::string_view{};
+}
+
+std::string_view load_id(const nlohmann::json& action) {
+    const auto params = action.find("actionParameters");
+    if (params == action.end() || !params->is_array()) return {};
+    for (const auto& param : *params)
+        if (field(param, "key") == "loadId") return field(param, "value");
+    return {};
+}
+
+} // namespace
+
+bool simple_move(const Mission& mission) {
+    return mission.yield_from.empty() && mission.steps.size() == 1 && mission.steps.front().actions.empty();
+}
+
+bool before(const Mission& left, const Mission& right) {
+    if (left.priority != right.priority) return left.priority > right.priority;
+    if (left.created_at_ms != right.created_at_ms) return left.created_at_ms < right.created_at_ms;
+    return left.id < right.id;
+}
+
+std::optional<std::size_t> current_stop(const Mission& mission) {
+    if (!mission.yield_from.empty() || mission.finished() || mission.state == "CANCELING") return {};
+    const auto index = static_cast<std::size_t>(mission.current_step.value_or(0));
+    if (index >= mission.steps.size()) return {};
+    if (index + 1 == mission.steps.size() || !mission.steps[index].actions.empty()) return index;
+    return {};
+}
+
+bool move_turn(const Mission& mission, std::span<Mission* const> active, bool issued) {
+    // Установленная base сохраняет порядок, даже если пришла новая заявка
+    // с более высоким приоритетом во время записи команды в журнал.
+    if (issued || !simple_move(mission)) return true;
+    return std::ranges::none_of(active, [&](const Mission* peer) {
+        return peer->id != mission.id && current_stop(*peer) && simple_move(*peer) &&
+            (mission.state == "QUEUED" || peer->state != "QUEUED") &&
+            peer->map_id == mission.map_id && peer->steps.front().node_id == mission.steps.front().node_id &&
+            before(*peer, mission);
+    });
+}
+
+bool can_assign_move(const Mission& mission, std::span<Mission* const> active) {
+    if (!simple_move(mission)) return true;
+    // Сначала закрепляем робота за старшей заявкой. Как только он назначен,
+    // остальные могут получить роботов и готовить свободные подъезды.
+    return std::ranges::none_of(active, [&](const Mission* peer) {
+        return peer->state == "QUEUED" && simple_move(*peer) && peer->map_id == mission.map_id &&
+            peer->steps.front().node_id == mission.steps.front().node_id && before(*peer, mission);
+    });
+}
+
+bool already_served(const Mission& waiting, std::size_t step, const Visit* visit,
+                    std::span<Mission* const> active) {
+    if (!visit || visit->map != waiting.map_id || visit->node != waiting.steps.at(step).node_id) return false;
+    if (waiting.created_at_ms <= visit->completed_at) return true;
+    // Заявка могла прийти позже, пока у точки ещё оставалась прежняя очередь.
+    return std::ranges::any_of(active, [&](const Mission* peer) {
+        const auto peer_step = current_stop(*peer);
+        return peer_step && peer->map_id == visit->map && peer->steps[*peer_step].node_id == visit->node &&
+            peer->created_at_ms <= visit->completed_at;
+    });
+}
+
+std::string_view pickup_load(const MissionStep& step) {
+    std::string_view load;
+    for (const auto& action : step.actions) {
+        if (field(action, "actionType") != "pick") continue;
+        if (!load.empty() || load_id(action).empty()) return {};
+        load = load_id(action);
+    }
+    return load;
+}
+
+const std::string& drop_source(const MissionStep& step) {
+    return step.after_drop_mission_id.empty() ? step.inferred_drop_mission_id : step.after_drop_mission_id;
+}
+
+bool supplies(const Mission& source, const Mission& pickup, std::size_t step, bool completed) {
+    const auto& target = pickup.steps.at(step);
+    const auto load = pickup_load(target);
+    if (load.empty() || source.id == pickup.id || source.map_id != pickup.map_id) return false;
+    for (std::size_t i = 0; i < source.steps.size(); ++i) {
+        const auto& candidate = source.steps[i];
+        if (candidate.node_id != target.node_id || std::ranges::none_of(candidate.actions, [&](const auto& action) {
+                return field(action, "actionType") == "drop" && load_id(action) == load;
+            })) continue;
+        if (!completed) return true;
+        // COMPLETED относится к шагу конкретной миссии. Проверяем также
+        // успешный drop из принятого dispatch состояния этой попытки.
+        if (i < source.step_states.size() && source.step_states[i].state == "COMPLETED" &&
+            std::ranges::any_of(source.step_states[i].actions, [](const auto& action) {
+                return field(action, "actionType") == "drop" && field(action, "status") == "FINISHED";
+            })) return true;
+    }
+    return false;
+}
+
+bool load_fits(const Mission& mission, const fms::v1::RobotStatus& robot) {
+    std::vector<std::string_view> carried;
+    for (const auto& load : robot.loads()) carried.push_back(load.load_id());
+    const auto capacity = robot.has_load_slots() ? robot.load_slots() : 1u;
+    // Прогоняем заявленные операции по порядку. Выгрузка второго шага
+    // может использовать груз, который этот же робот заберёт на первом.
+    for (const auto& step : mission.steps) {
+        for (const auto& action : step.actions) {
+            const auto type = field(action, "actionType");
+            if (type == "pick") {
+                if (carried.size() >= capacity) return false;
+                carried.push_back(load_id(action));
+            } else if (type == "drop") {
+                const auto load = load_id(action);
+                const auto found = load.empty() ? carried.begin() : std::ranges::find(carried, load);
+                if (found == carried.end()) return false;
+                carried.erase(found);
+            }
+        }
+    }
+    return true;
+}
+
+bool approach_cleared(const traffic::GrantWindow& window, std::span<const std::uint32_t> arrivals,
+                      std::optional<std::uint32_t> actual, std::span<const std::uint32_t> held) {
+    const auto entrance = [&](std::uint32_t node) {
+        return std::ranges::any_of(arrivals, [&](auto at) {
+            return at == node || window.single_access(at) == node;
+        });
+    };
+    // При выезде из кармана робот может уже подтвердить следующий узел,
+    // пока старое разрешение ещё защищает въезд в этот карман.
+    return (!actual || !entrance(*actual)) && std::ranges::none_of(held, entrance);
+}
+
+std::optional<routing::Route> departure(
+    const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
+    std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
+    std::span<const traffic::ParkingContinuation> continuations) {
+    const std::unordered_set<std::uint32_t> blocked(occupied.begin(), occupied.end());
+    const std::unordered_set<std::uint32_t> requested(goals.begin(), goals.end());
+    const auto access = window.single_access(from);
+    std::vector<std::uint32_t> destinations;
+    for (std::uint32_t node = 0; node < graph.nodes.size(); ++node) {
+        if (node != from && node != access && !blocked.contains(node) && !requested.contains(node) &&
+            !window.is_junction(node) && !window.inside_corridor(node)) destinations.push_back(node);
+    }
+    const auto free_edge = [&](std::uint32_t, std::uint32_t to) { return !blocked.contains(to); };
+    // Только для ближайшего кандидата проверяем, что стоянка не закрывает проезд.
+    while (!destinations.empty()) {
+        auto path = router.route(from, destinations, free_edge);
+        if (!path) return {};
+        const auto end = path->nodes.back();
+        if (!traffic::parking_blocks_exit(router, end, occupied, continuations)) return path;
+        std::erase(destinations, end);
+    }
+    return {};
+}
+
+} // namespace work_point

@@ -1,6 +1,7 @@
 #include "MissionRunner.hpp"
 #include "fleet/Availability.hpp"
 #include "alarms/AlarmEngine.hpp"
+#include "missions/WorkPoint.hpp"
 #include "move_tail.hpp"
 #include "traffic/Deadlock.hpp"
 #include "traffic/GroupPassage.hpp"
@@ -278,6 +279,14 @@ asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string st
             co_return;
             }
     }
+    const auto* graph = maps_.find(mission->map_id);
+    const auto from = graph ? graph->find_node(start_node) : std::nullopt;
+    if (from && !work_point_assignment(*mission, *graph, mission->robot_id, *from)) {
+        sending_.erase(mission_id);
+        local_adds_.erase(mission_id);
+        back_to_queue(*mission, "work point or robot state changed before AddMission");
+        co_return;
+    }
     std::string why;
     std::optional<fms1::Mission> built = build(*mission, start_node, why, initial ? &*initial : nullptr);
     if (!built) {
@@ -333,6 +342,16 @@ asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string st
         if (stopped_ || !mission || mission->state != "ASSIGNED" || checkpoint_jobs_.contains(mission_id)) {
             sending_.erase(mission_id);
             co_return;
+        }
+        const auto& plan = plans_.at(mission_id);
+        const auto* live = traffic_availability_->live_status(mission->robot_id);
+        // В заказе из одного узла действие доступно уже в начальной base.
+        // После ACK повторно проверяем зависимость на этой же остановке.
+        if (!live || !work_point::load_fits(*mission, *live) ||
+            (plan.routes.front().size() == 1 && !point_entry(*mission, plan, 0, true))) {
+            retry.expires_after(std::chrono::milliseconds(500));
+            co_await retry.async_wait(asio::as_tuple(asio::use_awaitable));
+            continue;
         }
         if (scoped) {
             if (recovery_move(*mission)) {
@@ -2263,6 +2282,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
         if (stopped_) co_return;
         try {
             const auto active = missions_.active();
+            refresh_drop_documents(active);
             const auto no_longer_running = [&](const auto& entry) {
                 const auto* mission = missions_.find(entry.first);
                 return !mission || mission->state != "RUNNING";

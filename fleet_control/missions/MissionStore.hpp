@@ -11,12 +11,14 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "missions/Mission.hpp"
+#include "missions/WorkPoint.hpp"
 #include "services/Services.hpp"
 
 inline int64_t now_ms() {
@@ -31,6 +33,7 @@ public:
     void start();   // загрузить незавершённые миссии из базы и начать писать изменения
     void stop();
     bool loaded() const { return loaded_; }
+    bool creating(const std::string& id) const { return creating_.contains(id); }
 
     // Новая миссия. Ответ — когда она записана в базу: оператору нельзя сказать «принято»,
     // а после перезапуска миссию потерять. Не записалась — её нет и в памяти
@@ -50,18 +53,22 @@ public:
 
     std::vector<Mission*> active();   // все незавершённые: для сверки с dispatch
     std::set<std::string> busy_robots() const;   // роботы активных миссий: им новую не давать
+    const work_point::Visit* last_visit(const std::string& robot) const;
     // Очередь могла измениться: новая миссия, миссия закончилась. M-3c: будит распределение
     std::function<void()> on_queue_change;
 
 private:
     asio::awaitable<void> load();
     asio::awaitable<void> write_loop();
+    void remember_visit(const Mission& mission);
 
     using Signal = asio::experimental::channel<void(boost::system::error_code)>;
 
     asio::io_context& io_context_;
     Services& services_;
     std::unordered_map<std::string, Mission> active_;
+    std::set<std::string> creating_;
+    std::map<std::string, work_point::Visit> last_visits_;
 
     // Ещё не записано в базу: последняя версия документа и всё, что с миссией случилось с прошлой записи
     struct Pending {

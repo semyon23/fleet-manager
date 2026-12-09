@@ -16,6 +16,8 @@
 struct MissionStep {
     std::string node_id;              // waypoint или станция карты
     nlohmann::json actions = nlohmann::json::array();   // [{actionType, blockingType?, actionParameters?}]
+    std::string after_drop_mission_id;   // Зависимость, указанная при подаче заявки.
+    std::string inferred_drop_mission_id; // Однозначная выгрузка, найденная при приёме заявки.
 };
 
 struct StepState {
@@ -39,6 +41,7 @@ struct Mission {
     std::string requested_robot_id;   // пусто — робота выбирает fms
     std::string robot_id;             // назначенный; пусто — ещё нет
     std::vector<MissionStep> steps;
+    std::string yield_from;           // Физический узел старта служебного переезда.
 
     std::string state = "QUEUED";     // QUEUED | ASSIGNED | RUNNING | PAUSED | CANCELING | COMPLETED | FAILED | CANCELED
     std::optional<int> current_step;  // индекс в steps

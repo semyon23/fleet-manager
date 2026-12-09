@@ -27,6 +27,8 @@ add_executable(fleet_control fc_main.cpp
         assignment/MissionAssigner.cpp
         missions/MissionRunner.cpp
         missions/ParkingAdmission.cpp
+        missions/WorkPointAdmission.cpp
+        missions/WorkPoint.cpp
         missions/IntersectionAdmission.cpp
         api/RouteApi.cpp
         alarms/AlarmRules.cpp
@@ -95,10 +97,12 @@ if(FMS_BUILD_TESTS)
             unit_tests/test_group_passage.cpp
             unit_tests/test_deadlock.cpp
             unit_tests/test_parking_exit.cpp
+            unit_tests/test_work_point.cpp
             unit_tests/test_recovery_admission.cpp
             routing/Router.cpp
             maps/Graph.cpp
             missions/Mission.cpp
+            missions/WorkPoint.cpp
             alarms/AlarmRules.cpp
             journal/RobotEvents.cpp
             missions/RouteParts.cpp

@@ -266,6 +266,7 @@ message RobotStatus {
   google.protobuf.Timestamp last_state_at = 15;  // время получения последнего state от робота
   ProtocolHealth protocol = 16;
   ObservedOrder observed_order = 17;
+  optional uint32 load_slots = 18;    // Число грузовых позиций из принятого factsheet.
 }
 
 // =================================================================== статус миссии

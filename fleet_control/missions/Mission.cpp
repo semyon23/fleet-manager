@@ -66,11 +66,12 @@ std::optional<uint32_t> priority_from_name(const std::string& name) {
 
 bool same_request(const Mission& a, const Mission& b) {
     if (a.name != b.name || a.map_id != b.map_id || a.priority != b.priority ||
-        a.requested_robot_id != b.requested_robot_id || a.steps.size() != b.steps.size()) {
+        a.requested_robot_id != b.requested_robot_id || a.yield_from != b.yield_from || a.steps.size() != b.steps.size()) {
         return false;
         }
     for (size_t i = 0; i < a.steps.size(); ++i) {
-        if (a.steps[i].node_id != b.steps[i].node_id || a.steps[i].actions != b.steps[i].actions) {
+        if (a.steps[i].node_id != b.steps[i].node_id || a.steps[i].actions != b.steps[i].actions ||
+            a.steps[i].after_drop_mission_id != b.steps[i].after_drop_mission_id) {
             return false;
         }
     }
@@ -81,6 +82,8 @@ json mission_json(const Mission& mission) {
     json steps = json::array();
     for (const auto& step : mission.steps) {
         steps.push_back({{"nodeId", step.node_id}, {"actions", step.actions}});
+        if (!step.after_drop_mission_id.empty()) steps.back()["afterDropMissionId"] = step.after_drop_mission_id;
+        if (!step.inferred_drop_mission_id.empty()) steps.back()["inferredDropMissionId"] = step.inferred_drop_mission_id;
     }
     json step_states = json::array();
     for (const auto& step : mission.step_states) {
@@ -90,7 +93,7 @@ json mission_json(const Mission& mission) {
                                {"waitingForTraffic", step.waiting_for_traffic},
                                {"actions", step.actions}});
     }
-    return {
+    json document = {
         {"id", mission.id},
         {"name", mission.name},
         {"mapId", mission.map_id},
@@ -110,6 +113,8 @@ json mission_json(const Mission& mission) {
         {"updatedAt", iso(mission.updated_at_ms)},
         {"createdBy", nullptr},   // авторизации пока нет
     };
+    if (!mission.yield_from.empty()) document["yieldFrom"] = mission.yield_from;
+    return document;
 }
 
 Mission mission_from_json(const json& doc) {
@@ -120,8 +125,11 @@ Mission mission_from_json(const json& doc) {
     mission.priority = priority_from_name(doc.at("priority").get<std::string>()).value_or(1);
     mission.requested_robot_id = string_from(doc.at("requestedRobotId"));
     mission.robot_id = string_from(doc.at("robotId"));
+    mission.yield_from = doc.value("yieldFrom", std::string{});
     for (const auto& step : doc.at("steps")) {
-        mission.steps.push_back({step.at("nodeId").get<std::string>(), step.at("actions")});
+        mission.steps.push_back({step.at("nodeId").get<std::string>(), step.at("actions"),
+                                 step.value("afterDropMissionId", std::string{}),
+                                 step.value("inferredDropMissionId", std::string{})});
     }
     mission.state = doc.at("state").get<std::string>();
     if (!doc.at("currentStep").is_null()) {

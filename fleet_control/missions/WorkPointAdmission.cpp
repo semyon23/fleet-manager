@@ -1,0 +1,244 @@
+#include "missions/MissionRunner.hpp"
+
+#include "fleet/Availability.hpp"
+#include "missions/WorkPoint.hpp"
+
+#include <algorithm>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <format>
+#include <random>
+#include <spdlog/spdlog.h>
+
+const Mission* MissionRunner::drop_document(const std::string& id) {
+    if (const auto* active = missions_.find(id); active && !missions_.creating(id)) return active;
+    const auto saved = drop_documents_.find(id);
+    return saved == drop_documents_.end() ? nullptr : &saved->second;
+}
+
+bool MissionRunner::point_ready(const Mission& mission, std::size_t step) {
+    const auto& id = work_point::drop_source(mission.steps[step]);
+    if (id.empty()) return true; // Независимую погрузку подают, когда груз готов.
+    const auto* source = drop_document(id);
+    return source && work_point::supplies(*source, mission, step, true);
+}
+
+bool MissionRunner::drop_departed(const Mission& mission, const Graph& graph, std::size_t step) {
+    const auto& id = work_point::drop_source(mission.steps[step]);
+    if (id.empty()) return true;
+    const auto* source = drop_document(id);
+    if (!source || source->robot_id == mission.robot_id) return false;
+    const auto* robot = traffic_availability_->live_status(source->robot_id, mission_stream_instance_);
+    const auto* timed = maps_.timed_detour(graph.map_id);
+    const auto goal = graph.find_node(mission.steps[step].node_id);
+    if (!robot || !robot->localized() || !robot->has_pose() || !timed || !goal) return false;
+
+    std::optional<std::uint32_t> actual;
+    if (robot->pose().map_id() == graph.map_id) {
+        actual = graph.find_node(robot->last_node_id());
+        if (!actual) return false;
+    }
+    std::span<const std::uint32_t> remaining;
+    const auto held = traffic_routes_.find(source->robot_id);
+    if (held != traffic_routes_.end() && held->second.map == graph.map_id) {
+        const auto& base = held->second;
+        if (base.version != graph.version || base.reached >= base.nodes.size()) return false;
+        remaining = std::span(base.nodes).subspan(base.reached);
+    }
+    return work_point::approach_cleared(timed->grant_window, graph.arrival_nodes(*goal), actual, remaining);
+}
+
+void MissionRunner::refresh_drop_documents(std::span<Mission* const> active) {
+    std::set<std::string_view> needed;
+    for (const auto* mission : active) {
+        for (const auto& step : mission->steps) {
+            const auto& id = work_point::drop_source(step);
+            if (!id.empty()) needed.insert(id);
+        }
+    }
+    std::erase_if(drop_documents_, [&](const auto& entry) { return !needed.contains(entry.first); });
+    std::erase_if(drop_lookup_due_, [&](const auto& entry) { return !needed.contains(entry.first); });
+    const auto now = std::chrono::steady_clock::now();
+    for (auto id : needed) {
+        if (drop_lookups_.size() == 8) break;
+        const std::string key(id);
+        if (drop_document(key) || drop_lookups_.contains(key) || drop_lookup_due_[key] > now) continue;
+        drop_lookups_.insert(key);
+        asio::co_spawn(io_context_, read_drop_document(key), asio::detached);
+    }
+}
+
+asio::awaitable<void> MissionRunner::read_drop_document(std::string id) {
+    try {
+        auto [status, mission] = co_await missions_.get(id);
+        if (status.ok() && mission && mission->finished()) {
+            drop_documents_.insert_or_assign(id, std::move(*mission));
+            if (on_work_point_change) on_work_point_change();
+        }
+    } catch (const std::exception& error) {
+        spdlog::warn("[traffic] cannot read drop mission {}: {}", id, error.what());
+    }
+    drop_lookup_due_[id] = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    drop_lookups_.erase(id);
+}
+
+bool MissionRunner::point_entry(const Mission& mission, const Plan& plan, std::size_t step, bool issued) {
+    if (!issued && work_point::simple_move(mission) && !work_point::move_turn(mission, missions_.active(), false)) return false;
+    const auto* graph = maps_.find(mission.map_id);
+    if (!graph) return false;
+    // Dispatch запускает следующие действия на том же месте сам.
+    // Проверяем их до выдачи разрешения на первое прибытие в эту точку.
+    for (auto i = step; i < next_moving_step(plan, step); ++i) {
+        if (!point_ready(mission, i) || !drop_departed(mission, *graph, i)) return false;
+    }
+    if (work_point::simple_move(mission)) {
+        const auto goal = graph->find_node(mission.steps[step].node_id);
+        if (!goal) return false;
+        const auto arrivals = graph->arrival_nodes(*goal);
+        // У логической станции могут быть разные физические точки подъезда.
+        if (arrivals.size() > 1) {
+            for (const auto& other : traffic_availability_->traffic_occupants()) {
+                if (other.robot == mission.robot_id || other.map != graph->map_id) continue;
+                const auto actual = graph->find_node(other.node);
+                if (actual && std::ranges::find(arrivals, *actual) != arrivals.end()) return false;
+                const auto held = traffic_routes_.find(other.robot);
+                if (held == traffic_routes_.end() || held->second.map != graph->map_id) continue;
+                const auto& base = held->second;
+                if (base.version != graph->version || base.reached >= base.nodes.size() ||
+                    std::ranges::any_of(std::span(base.nodes).subspan(base.reached), [&](auto node) {
+                        return std::ranges::find(arrivals, node) != arrivals.end();
+                    })) return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool MissionRunner::work_point_assignment(const Mission& mission, const Graph& graph,
+                                          const std::string& robot, std::uint32_t from) {
+    const auto* status = traffic_availability_->live_status(robot);
+    if (!status || !work_point::load_fits(mission, *status)) return false;
+    for (std::size_t i = 0; i < mission.steps.size(); ++i) {
+        const auto& id = work_point::drop_source(mission.steps[i]);
+        if (id.empty()) continue;
+        const auto* source = drop_document(id);
+        if (!source || source->robot_id.empty() || source->robot_id == robot ||
+            !work_point::supplies(*source, mission, i, source->finished())) return false;
+    }
+
+    for (std::size_t i = 0; i < mission.steps.size(); ++i) {
+        const auto target = graph.find_node(mission.steps[i].node_id);
+        if (!target) break;
+        const auto arrivals = graph.arrival_nodes(*target);
+        if (std::ranges::find(arrivals, from) == arrivals.end()) break;
+        if (!stopped_on_node(*status, graph, graph.nodes[from].id) || !point_ready(mission, i) ||
+            !drop_departed(mission, graph, i) ||
+            work_point::already_served(mission, i, missions_.last_visit(robot), missions_.active())) return false;
+        if (work_point::simple_move(mission) && !work_point::move_turn(mission, missions_.active(), false)) return false;
+    }
+    return true;
+}
+
+std::optional<Mission> MissionRunner::point_departure() {
+    waiting_for_point_departure_ = false;
+    if (!traffic_ready()) return {};
+    const auto active = missions_.active();
+    if (active.empty()) return {};
+    std::map<std::pair<std::string_view, std::string_view>, const Mission*> waiting;
+    std::map<std::string_view, const Mission*> blocked_exit;
+    std::set<std::string_view> already_leaving;
+    for (const auto* mission : active) {
+        if (!mission->yield_from.empty()) already_leaving.insert(mission->requested_robot_id);
+        const auto step = work_point::current_stop(*mission);
+        const auto* graph = maps_.find(mission->map_id);
+        if (!step || !graph || !point_ready(*mission, *step)) continue;
+        const auto node = graph->find_node(mission->steps[*step].node_id);
+        if (!node) continue;
+        const auto arrivals = graph->arrival_nodes(*node);
+        for (auto arrival : arrivals) {
+            auto [entry, inserted] = waiting.try_emplace({graph->map_id, graph->nodes[arrival].id}, mission);
+            if (!inserted && work_point::before(*mission, *entry->second)) entry->second = mission;
+        }
+        const auto& source_id = work_point::drop_source(mission->steps[*step]);
+        const auto* source = source_id.empty() ? nullptr : drop_document(source_id);
+        const auto* from = source ? traffic_availability_->live_status(source->robot_id) : nullptr;
+        const auto* planner = maps_.timed_detour(mission->map_id);
+        if (from && planner && from->has_pose() && from->pose().map_id() == graph->map_id) {
+            const auto actual = graph->find_node(from->last_node_id());
+            if (actual && std::ranges::any_of(arrivals, [&](auto arrival) {
+                    return planner->grant_window.single_access(arrival) == actual;
+                })) blocked_exit.try_emplace(source->robot_id, mission);
+        }
+    }
+    if (waiting.empty()) return {};
+    const auto busy = missions_.busy_robots();
+    const auto occupants = traffic_availability_->traffic_occupants();
+    for (const auto& robot : traffic_availability_->idle_robots()) {
+        const auto work = waiting.find({robot.map_id, robot.last_node_id});
+        const auto blocks_exit = blocked_exit.find(robot.robot_id);
+        if ((work == waiting.end() && blocks_exit == blocked_exit.end()) ||
+            busy.contains(robot.robot_id) || already_leaving.contains(robot.robot_id)) continue;
+        const auto* graph = maps_.find(robot.map_id);
+        const auto* planner = maps_.timed_detour(robot.map_id);
+        if (!graph || !planner) continue;
+        const auto from = graph->find_node(robot.last_node_id);
+        const auto* observed = traffic_availability_->live_status(robot.robot_id);
+        if (!from || !observed || !stopped_on_node(*observed, *graph, robot.last_node_id)) continue;
+
+        const auto* next = work == waiting.end() ? blocks_exit->second : work->second;
+        if (next->state == "QUEUED" && (next->requested_robot_id.empty() || next->requested_robot_id == robot.robot_id) &&
+            work_point_assignment(*next, *graph, robot.robot_id, *from)) continue;
+
+        std::vector<std::uint32_t> occupied;
+        for (const auto& other : occupants) {
+            if (other.robot == robot.robot_id || other.map != graph->map_id) continue;
+            if (const auto node = graph->find_node(other.node)) occupied.push_back(*node);
+        }
+        for (const auto& [id, base] : traffic_routes_) {
+            if (id == robot.robot_id || base.map != graph->map_id) continue;
+            if (base.version != graph->version || base.reached >= base.nodes.size()) return {};
+            const auto live = std::span(base.nodes).subspan(base.reached);
+            occupied.insert(occupied.end(), live.begin(), live.end());
+        }
+        std::vector<std::uint32_t> goals;
+        std::vector<traffic::ParkingContinuation> continuations;
+        for (const auto* mission : active) {
+            if (mission->map_id != graph->map_id) continue;
+            const auto step = static_cast<std::size_t>(mission->current_step.value_or(0));
+            if (step >= mission->steps.size()) continue;
+            if (const auto goal = graph->find_node(mission->steps[step].node_id)) {
+                const auto arrivals = graph->arrival_nodes(*goal);
+                goals.insert(goals.end(), arrivals.begin(), arrivals.end());
+            }
+            const auto plan = plans_.find(mission->id);
+            const auto held = traffic_routes_.find(mission->robot_id);
+            if (plan == plans_.end() || held == traffic_routes_.end() || step >= plan->second.routes.size() ||
+                plan->second.routes[step].empty() || held->second.nodes.empty()) continue;
+            if (const auto goal = graph->find_node(plan->second.routes[step].back())) {
+                const auto anchor = held->second.nodes.back();
+                if (anchor != *goal) continuations.push_back({anchor, *goal});
+            }
+        }
+        const auto path = work_point::departure(*graph, *maps_.router(robot.map_id), planner->grant_window,
+                                                 *from, occupied, goals, continuations);
+        if (!path) {
+            waiting_for_point_departure_ = true;
+            continue;
+        }
+
+        // Служебный переезд проходит через обычную очередь и журнал команд.
+        std::random_device nonce;
+        Mission move;
+        move.id = std::format("fms-yield-{:08x}{:08x}", nonce(), nonce());
+        move.name = "Clear work point " + robot.last_node_id;
+        move.map_id = robot.map_id;
+        move.priority = next->priority;
+        move.requested_robot_id = robot.robot_id;
+        move.yield_from = robot.last_node_id;
+        move.steps.push_back({graph->nodes[path->nodes.back()].id});
+        move.step_states.resize(1);
+        move.updated_at_ms = move.created_at_ms = now_ms();
+        return move;
+    }
+    return {};
+}

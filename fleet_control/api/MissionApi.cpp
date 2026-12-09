@@ -1,4 +1,5 @@
 #include "MissionApi.hpp"
+#include "missions/WorkPoint.hpp"
 
 #include <algorithm>
 #include <format>
@@ -86,6 +87,14 @@ std::vector<MissionStep> read_steps(const json& body, FieldErrors& errors) {
                 step.actions = *actions;
             }
         }
+        if (auto after = item.find("afterDropMissionId"); after != item.end() && !after->is_null()) {
+            if (!after->is_string() || !valid_id(after->get_ref<const std::string&>()) ||
+                work_point::pickup_load(step).empty()) {
+                errors[path + ".afterDropMissionId"] = "requires a mission id and one pick with loadId";
+            } else {
+                step.after_drop_mission_id = after->get<std::string>();
+            }
+        }
         steps.push_back(std::move(step));
     }
     return steps;
@@ -147,6 +156,11 @@ asio::awaitable<HttpResponse> MissionApi::create_mission(const HttpRequest& req)
         }
     }
     mission.steps = read_steps(*body, errors);
+    for (std::size_t i = 0; i < mission.steps.size(); ++i) {
+        const auto& source = mission.steps[i].after_drop_mission_id;
+        if (!source.empty() && source == client_id)
+            errors[std::format("steps[{}].afterDropMissionId", i)] = "must refer to another mission";
+    }
     if (!errors.empty()) {
         co_return invalid_input(req, errors);
     }
@@ -216,10 +230,27 @@ asio::awaitable<HttpResponse> MissionApi::create_mission(const HttpRequest& req)
             break;
         }
         if (!generated) {
+            if (missions_.creating(mission.id)) co_return not_ready(req);
             co_return repeated(req, mission, *existing);   // клиент повторил запрос
         }
         if (attempt == 4) {
             co_return error_response(req, http::status::internal_server_error, "INTERNAL", "cannot generate a mission id");
+        }
+    }
+
+    // Уже принятая однозначная выгрузка становится постоянной зависимостью.
+    // Явная ссылка работает и при обратном порядке подачи заявок.
+    const auto accepted = missions_.active();
+    for (std::size_t i = 0; i < mission.steps.size(); ++i) {
+        auto& step = mission.steps[i];
+        if (!step.after_drop_mission_id.empty() || work_point::pickup_load(step).empty()) continue;
+        for (const auto* source : accepted) {
+            if (!work_point::supplies(*source, mission, i, false)) continue;
+            if (!step.inferred_drop_mission_id.empty()) {
+                co_return invalid_input(req, {{std::format("steps[{}].afterDropMissionId", i),
+                    "multiple matching drop missions, specify source"}});
+            }
+            step.inferred_drop_mission_id = source->id;
         }
     }
 
@@ -228,6 +259,7 @@ asio::awaitable<HttpResponse> MissionApi::create_mission(const HttpRequest& req)
     grpc::Status status = co_await missions_.create(mission);
     if (status.error_code() == grpc::StatusCode::ALREADY_EXISTS) {
         // Такой же POST пришёл, пока мы проверяли: он уже создал миссию
+        if (missions_.creating(mission.id)) co_return not_ready(req);
         if (const Mission* other = missions_.find(mission.id)) {
             co_return repeated(req, mission, *other);
         }
@@ -243,7 +275,7 @@ asio::awaitable<HttpResponse> MissionApi::create_mission(const HttpRequest& req)
 // ==================================================================== POST /missions/{id}/cancel
 
 asio::awaitable<HttpResponse> MissionApi::cancel_mission(const HttpRequest& req, std::string mission_id) {
-    if (!missions_.loaded()) {
+    if (!missions_.loaded() || missions_.creating(mission_id)) {
         co_return not_ready(req);
     }
 

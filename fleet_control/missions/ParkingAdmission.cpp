@@ -1,4 +1,5 @@
 #include "missions/MissionRunner.hpp"
+#include "missions/WorkPoint.hpp"
 
 #include "traffic/ParkingExit.hpp"
 
@@ -30,7 +31,7 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
     const auto* graph = maps_.find(mission.map_id);
     auto* router = maps_.router(mission.map_id);
     if (!graph || !router || plan.traffic_version != graph->version ||
-        step >= plan.routes.size() || position >= graph->nodes.size()) return false;
+        step >= plan.routes.size() || step >= mission.steps.size() || position >= graph->nodes.size()) return false;
 
     const auto deny = [&](std::string reason) {
         if (log_denial && reason != plan.stop_wait_reason) {
@@ -39,6 +40,16 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         }
         return false;
     };
+
+    const auto own_base = traffic_routes_.find(mission.robot_id);
+    const auto own_extension = extensions_.find(mission.id);
+    const auto* own_command = own_extension == extensions_.end() ? nullptr : &own_extension->second.request();
+    const bool issued = own_base != traffic_routes_.end() &&
+        own_base->second.key == std::format("{}/{}/s{}", mission.id, journal_attempt(mission.id), step) &&
+        reaches_step_end(plan, step, own_base->second, own_command) && own_base->second.nodes.back() == position;
+    if (finishes_step && !point_entry(mission, plan, step, issued)) {
+        return deny(std::format("point {} waits for its turn or confirmed unloading", graph->nodes[position].id));
+    }
 
     std::vector<std::uint32_t> parked;
     for (const auto& occupant : traffic_availability_->traffic_occupants()) {
@@ -80,7 +91,31 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
     parked.insert(parked.end(), reserved_parking.begin(), reserved_parking.end());
     const auto* planner = maps_.timed_detour(mission.map_id);
     const auto access = finishes_step && planner ? planner->grant_window.single_access(position) : std::nullopt;
-    const auto own_base = traffic_routes_.find(mission.robot_id);
+    const auto goal_here = plan.routes[step].empty() ? std::nullopt : graph->find_node(plan.routes[step].back());
+    const auto preserves_exit = [&] {
+        if (!planner || !goal_here) return true;
+        if (planner->grant_window.single_access(*goal_here) == position) return false;
+        auto occupied = parked;
+        std::erase(occupied, *goal_here);
+        const auto& window = planner->grant_window;
+        if (!work_point::departure(*graph, *router, window, *goal_here, occupied, {}, {})) return true;
+        occupied.push_back(position);
+        return work_point::departure(*graph, *router, window, *goal_here, occupied, {}, {}).has_value();
+    };
+    const bool work_stop = mission.yield_from.empty() &&
+        (step + 1 == mission.steps.size() || !mission.steps[step].actions.empty());
+    if (!finishes_step && goal_here && work_stop) {
+        const bool occupied_goal = std::ranges::find(parked, *goal_here) != parked.end() ||
+            std::ranges::any_of(traffic_routes_, [&](const auto& entry) {
+                const auto& [robot, route] = entry;
+                return robot != mission.robot_id && route.map == graph->map_id && route.version == graph->version &&
+                    route.reached < route.nodes.size() && route.nodes[route.reached] == *goal_here;
+            });
+        // Проезд нужен и после закрытия первой миссии, пока робот ещё стоит в точке.
+        if ((occupied_goal || !work_point::drop_source(mission.steps[step]).empty()) && !preserves_exit()) {
+            return deny(std::format("waiting at {} would close the work point exit", graph->nodes[position].id));
+        }
+    }
     const bool reserved_parking_here = parking && access && own_base != traffic_routes_.end() &&
         own_base->second.map == graph->map_id && own_base->second.version == graph->version &&
         own_base->second.terminal_parking && !own_base->second.nodes.empty() &&
@@ -92,6 +127,13 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
     for (const auto* peer : missions_.active()) {
         if (peer->robot_id == mission.robot_id || peer->map_id != graph->map_id ||
             (peer->state != "RUNNING" && peer->state != "PAUSED" && peer->state != "ASSIGNED")) continue;
+        const auto peer_stop = work_point::current_stop(*peer);
+        const bool same_goal = peer_stop && peer->steps[*peer_stop].node_id == mission.steps[step].node_id;
+        const bool needs_peer_exit = same_goal && work_point::simple_move(*peer) &&
+            work_point::simple_move(mission) && work_point::before(*peer, mission);
+        if (!finishes_step && needs_peer_exit && !preserves_exit()) {
+            return deny(std::format("waiting at {} would close the exit of mission {}", graph->nodes[position].id, peer->id));
+        }
         const auto planned = plans_.find(peer->id);
         const auto held = traffic_routes_.find(peer->robot_id);
         if (planned == plans_.end() || held == traffic_routes_.end()) continue;
@@ -110,7 +152,8 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
             other_plan.routes[other_step].back() == graph->nodes[position].id) {
             // Ранее выбранная парковка может уже ждать ACK журнала. Этот
             // резерв сохраняет своё место перед новой заявкой на ту же точку.
-            if (reserved_parking_here) continue;
+            // Связанная погрузка ждёт отправителя груза, включая его выезд.
+            if (reserved_parking_here || (same_goal && work_point::drop_source(peer->steps[*peer_stop]) == mission.id)) continue;
             if (!parking) {
                 shared_visit = true;
                 continue;

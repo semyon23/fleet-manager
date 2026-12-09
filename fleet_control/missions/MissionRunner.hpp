@@ -52,6 +52,7 @@ public:
 
     void configure_traffic(AvailabilityTracker& availability, AlarmEngine& alarms);
     std::function<void()> on_checkpoint_jobs_drained;
+    std::function<void()> on_work_point_change;
     bool traffic_ready() const;
     bool recovery_assignment_ready() const;
     static bool recovery_move(const Mission& mission);
@@ -71,6 +72,10 @@ public:
     std::optional<ExtensionCommand::State> extension_state(const std::string& mission_id) const;
 
     traffic::AssignmentTraffic assignment_traffic(const Graph& graph) const;
+    bool work_point_assignment(const Mission& mission, const Graph& graph,
+                               const std::string& robot, std::uint32_t from);
+    std::optional<Mission> point_departure();
+    bool waiting_for_point_departure() const { return waiting_for_point_departure_; }
 
     struct InitialRoute {
         std::uint32_t map_version;
@@ -290,6 +295,12 @@ private:
                                  const fms::dispatch::v1::ExtendMissionRequest* extension = nullptr);
     bool stop_admitted(const Mission& mission, Plan& plan, std::size_t step,
                        std::uint32_t position, bool finishes_step, bool log_denial = true);
+    bool point_entry(const Mission& mission, const Plan& plan, std::size_t step, bool issued);
+    bool point_ready(const Mission& mission, std::size_t step);
+    bool drop_departed(const Mission& mission, const Graph& graph, std::size_t step);
+    const Mission* drop_document(const std::string& id);
+    void refresh_drop_documents(std::span<Mission* const> active);
+    asio::awaitable<void> read_drop_document(std::string id);
     void discard_unstaged_detour(const Mission& mission,
                                 const fms::dispatch::v1::ExtendMissionRequest& request);
 
@@ -357,6 +368,10 @@ private:
     std::map<std::string, traffic::ProtectedRoute> traffic_routes_;
     std::map<std::string, std::string> traffic_wait_reason_;
     std::map<std::string, traffic::DetourWait> detour_waits_;
+    std::map<std::string, Mission> drop_documents_;
+    std::map<std::string, std::chrono::steady_clock::time_point> drop_lookup_due_;
+    std::set<std::string> drop_lookups_;
+    bool waiting_for_point_departure_ = false;
 
     traffic::FixedRouteGate traffic_gate_;
     asio::steady_timer traffic_timer_;

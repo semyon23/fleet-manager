@@ -407,6 +407,7 @@ message MissionEvent {
 message SaveMissionRequest {
   MissionRecord mission = 1;
   repeated MissionEvent events = 2;
+  bool create_once = 3;   // Повтор служебной заявки после потери ACK не создаёт второе событие.
 }
 message SaveMissionResponse {}
 
@@ -414,7 +415,10 @@ message GetMissionRequest { string mission_id = 1; }
 message GetMissionResponse { MissionRecord mission = 1; }
 
 message ListActiveMissionsRequest {}
-message ListActiveMissionsResponse { repeated MissionRecord missions = 1; }   // по created_at
+message ListActiveMissionsResponse {
+  repeated MissionRecord missions = 1; // по created_at
+  repeated MissionRecord last_completed_by_robot = 2;
+}
 // =================================================================== журнал и тревоги (пишет control, M-5)
 
 // Событие журнала: что произошло с роботом, тревогой или системой. Только дописываются.

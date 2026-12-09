@@ -1,6 +1,7 @@
 #include "MissionAssigner.hpp"
 #include "ReadyMissionPair.hpp"
 #include "ReadyMissionSelection.hpp"
+#include "missions/WorkPoint.hpp"
 
 #include <algorithm>
 #include <boost/asio/as_tuple.hpp>
@@ -74,6 +75,12 @@ asio::awaitable<void> MissionAssigner::loop() {
         co_await (wakeup_.async_receive(asio::as_tuple(asio::use_awaitable)) ||
                   timer_.async_wait(asio::as_tuple(asio::use_awaitable)));
         if (!stopped_) {
+            if (auto departure = runner_.point_departure()) {
+                const auto status = co_await missions_.create(std::move(*departure));
+                if (!status.ok()) spdlog::warn("[assigner] cannot queue departure: {}", status.error_message());
+            }
+        }
+        if (!stopped_) {
             pair_deadline = assign();
         }
     }
@@ -106,6 +113,22 @@ auto MissionAssigner::assign() -> std::optional<Clock::time_point> {
         free.push_back(std::move(robot));
     }
     free_since_.swap(observed);
+    std::unordered_set<std::string> leaving;
+    std::erase_if(queue, [&](Mission* mission) {
+        if (mission->yield_from.empty()) return false;
+        const auto free_robot = std::ranges::find(free, mission->requested_robot_id, &AvailabilityTracker::IdleRobot::robot_id);
+        if (free_robot != free.end() && (free_robot->map_id != mission->map_id ||
+                                       free_robot->last_node_id != mission->yield_from)) {
+            // Служебная заявка ещё в очереди, а робот уже освободил её старт.
+            mission->state = "CANCELED";
+            mission->finished_at_ms = now_ms();
+            mission->step_states.front().state = "CANCELED";
+            missions_.changed(*mission, "work point already clear");
+            return true;
+        }
+        leaving.insert(mission->requested_robot_id);
+        return false;
+    });
     if (queue.empty()) return std::nullopt;
 
     std::vector<MissionRunner::SoonFree> soon;
@@ -180,23 +203,34 @@ auto MissionAssigner::assign() -> std::optional<Clock::time_point> {
         const auto evaluate = [&](const Mission& mission, double limit, bool clear_only,
                                   std::optional<std::size_t> only = std::nullopt) -> std::optional<Candidate> {
             if (mission.steps.empty()) return {};
+            if (work_point::simple_move(mission) && !work_point::can_assign_move(mission, missions_.active())) return {};
             const auto first = graph->find_node(mission.steps.front().node_id);
             if (!first) return {};
             const auto targets = graph->arrival_nodes(*first);
             const auto suits = [&](const auto& robot) {
                 return robot.map_id == mission.map_id &&
+                    (!mission.yield_from.empty() || !leaving.contains(robot.robot_id)) &&
                     (mission.requested_robot_id.empty() || robot.robot_id == mission.requested_robot_id);
             };
 
             std::vector<std::size_t> free_candidates;
             std::vector<std::uint32_t> free_nodes;
             for (std::size_t i = 0; i < free.size(); ++i) {
-                if ((only && i != *only) || !suits(free[i])) continue;
-                if (const auto node = graph->find_node(free[i].last_node_id)) {
+                if (!suits(free[i])) continue;
+                if (const auto node = graph->find_node(free[i].last_node_id);
+                    node && runner_.work_point_assignment(mission, *graph, free[i].robot_id, *node)) {
+                    // Свободный робот на цели обслужит первую заявку из этой очереди.
+                    if (work_point::simple_move(mission) && std::ranges::find(targets, *node) != targets.end()) {
+                        free_candidates.assign(1, i);
+                        free_nodes.assign(1, *node);
+                        break;
+                    }
+                    if (only && i != *only) continue;
                     free_candidates.push_back(i);
                     free_nodes.push_back(*node);
                 }
             }
+            if (only && !free_candidates.empty() && free_candidates.front() != *only) return {};
 
             std::optional<Candidate> best;
             std::optional<Candidate> waiting;

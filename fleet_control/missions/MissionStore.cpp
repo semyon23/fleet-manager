@@ -71,6 +71,7 @@ void MissionStore::stop() {
 asio::awaitable<grpc::Status> MissionStore::create(Mission mission) {
     const std::string id = mission.id;
     dbv1::SaveMissionRequest request;
+    request.set_create_once(!mission.yield_from.empty());
     *request.mutable_mission() = record_of(mission);
     std::vector<dbv1::MissionEvent> events;
     add_events(events, mission_events(nullptr, mission, ""), mission.created_at_ms);
@@ -84,9 +85,22 @@ asio::awaitable<grpc::Status> MissionStore::create(Mission mission) {
         co_return grpc::Status{grpc::StatusCode::ALREADY_EXISTS, "mission " + id + " already exists"};
     }
     last_.emplace(id, it->second);
+    creating_.insert(id);
 
     dbv1::SaveMissionResponse response;
-    grpc::Status status = co_await services_.call<&Control::PrepareAsyncSaveMission>(*services_.control, request, response);
+    asio::steady_timer retry(io_context_);
+    grpc::Status status;
+    for (;;) {
+        status = co_await services_.call<&Control::PrepareAsyncSaveMission>(*services_.control, request, response);
+        const auto code = status.error_code();
+        if (stopped_ || !request.create_once() ||
+            (code != grpc::StatusCode::UNAVAILABLE && code != grpc::StatusCode::DEADLINE_EXCEEDED &&
+             code != grpc::StatusCode::CANCELLED && code != grpc::StatusCode::UNKNOWN)) break;
+        // Повторяем ту же служебную заявку. База проверяет её ID и тело.
+        retry.expires_after(kRetryDelay);
+        co_await retry.async_wait(asio::as_tuple(asio::use_awaitable));
+    }
+    creating_.erase(id);
     if (!status.ok()) {
         active_.erase(id);
         last_.erase(id);
@@ -128,7 +142,7 @@ Mission* MissionStore::find(const std::string& id) {
 std::vector<Mission*> MissionStore::queue() {
     std::vector<Mission*> queued;
     for (auto& [id, mission] : active_) {
-        if (mission.state == "QUEUED") {
+        if (mission.state == "QUEUED" && !creating_.contains(id)) {
             queued.push_back(&mission);
         }
     }
@@ -158,6 +172,7 @@ nlohmann::json MissionStore::changed(Mission& mission, const std::string& why,
     wakeup_.try_send(boost::system::error_code{});
 
     if (mission.finished()) {
+        if (dispatch_final_version) remember_visit(mission);
         const std::string id = mission.id;   // mission — ссылка в active_: после erase её нет
         last_.erase(id);
         active_.erase(id);
@@ -178,6 +193,13 @@ asio::awaitable<void> MissionStore::load() {
         grpc::Status status =
             co_await services_.call<&Control::PrepareAsyncListActiveMissions>(*services_.control, request, response);
         if (status.ok()) {
+            for (const auto& record : response.last_completed_by_robot()) {
+                try {
+                    remember_visit(mission_from_json(nlohmann::json::parse(record.body_json())));
+                } catch (const std::exception& e) {
+                    spdlog::error("[mission_store] cannot restore visit {}: {}", record.mission_id(), e.what());
+                }
+            }
             for (const auto& record : response.missions()) {
                 try {
                     Mission mission = mission_from_json(nlohmann::json::parse(record.body_json()));
@@ -259,7 +281,18 @@ std::set<std::string> MissionStore::busy_robots() const {
 std::vector<Mission*> MissionStore::active() {
     std::vector<Mission*> missions;
     for (auto& [id, mission] : active_) {
-        missions.push_back(&mission);
+        if (!creating_.contains(id)) missions.push_back(&mission);
     }
     return missions;
+}
+
+void MissionStore::remember_visit(const Mission& mission) {
+    if (mission.state != "COMPLETED" || !mission.finished_at_ms || mission.robot_id.empty() || mission.steps.empty()) return;
+    last_visits_.insert_or_assign(mission.robot_id,
+        work_point::Visit{mission.map_id, mission.steps.back().node_id, *mission.finished_at_ms});
+}
+
+const work_point::Visit* MissionStore::last_visit(const std::string& robot) const {
+    const auto visit = last_visits_.find(robot);
+    return visit == last_visits_.end() ? nullptr : &visit->second;
 }

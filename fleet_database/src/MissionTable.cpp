@@ -35,7 +35,7 @@ namespace
     }
 } // namespace
 
-bool save_mission(pqxx::work& tx, const dbv1::MissionRecord& mission) {
+bool save_mission(pqxx::work& tx, const dbv1::MissionRecord& mission, bool create_once) {
     if (mission.dispatch_final_version()) {
         fms::v1::GetExecutionCheckpointRequest request;
         request.set_mission_id(mission.mission_id());
@@ -70,7 +70,7 @@ bool save_mission(pqxx::work& tx, const dbv1::MissionRecord& mission) {
             "priority = EXCLUDED.priority, body = EXCLUDED.body, created_at = EXCLUDED.created_at, "
             "updated_at = EXCLUDED.updated_at, finished_at = EXCLUDED.finished_at, "
             "dispatch_final_version = EXCLUDED.dispatch_final_version "
-            "WHERE missions.dispatch_final_version IS NULL AND "
+            "WHERE NOT $11::boolean AND missions.dispatch_final_version IS NULL AND "
             "(EXCLUDED.dispatch_final_version IS NULL OR missions.state NOT IN "
             "('COMPLETED','CANCELED','FAILED') OR (missions.state=EXCLUDED.state "
             "AND missions.robot_id=EXCLUDED.robot_id AND missions.map_id=EXCLUDED.map_id)) RETURNING 1",
@@ -78,9 +78,11 @@ bool save_mission(pqxx::work& tx, const dbv1::MissionRecord& mission) {
                          static_cast<int>(mission.priority()), mission.body_json(),
                          TimeUtil::TimestampToMilliseconds(mission.created_at()),
                          TimeUtil::TimestampToMilliseconds(mission.updated_at()), finished_at,
-                         static_cast<long long>(mission.dispatch_final_version())});
+                         static_cast<long long>(mission.dispatch_final_version()), create_once});
     if (!rows.empty()) return true;
     const auto stored = select_mission(tx, mission.mission_id());
+    if (create_once && stored && stored->state() == "QUEUED" && mission.state() == "QUEUED" &&
+        nlohmann::json::parse(stored->body_json()) == nlohmann::json::parse(mission.body_json())) return false;
     if (stored && mission.dispatch_final_version() != 0 &&
         stored->dispatch_final_version() == mission.dispatch_final_version() &&
         stored->state() == mission.state() && stored->robot_id() == mission.robot_id() &&
@@ -125,6 +127,19 @@ std::vector<dbv1::MissionRecord> select_active_missions(pqxx::work& tx) {
     for (const auto& row : tx.exec(std::string("SELECT ") + kColumns + " FROM missions "
                                    "WHERE state IN ('QUEUED', 'ASSIGNED', 'RUNNING', 'PAUSED', 'CANCELING') "
                                    "ORDER BY created_at")) {
+        missions.push_back(row_to_mission(row));
+    }
+    return missions;
+}
+
+std::vector<dbv1::MissionRecord> select_last_completed_missions(pqxx::work& tx) {
+    std::vector<dbv1::MissionRecord> missions;
+    // Один поиск по индексу на зарегистрированного робота при старте control.
+    for (const auto& row : tx.exec(std::string("SELECT ") + kColumns +
+         " FROM (SELECT last_mission.* FROM robots r CROSS JOIN LATERAL "
+         "(SELECT m.* FROM missions m WHERE m.robot_id = r.robot_id "
+         "AND m.state = 'COMPLETED' AND m.finished_at IS NOT NULL AND m.dispatch_final_version IS NOT NULL "
+         "ORDER BY m.finished_at DESC, m.mission_id DESC LIMIT 1) last_mission) completed")) {
         missions.push_back(row_to_mission(row));
     }
     return missions;

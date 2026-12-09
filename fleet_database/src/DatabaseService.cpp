@@ -922,7 +922,7 @@ asio::awaitable<grpc::Status> DatabaseService::save_mission(const dbv1::SaveMiss
     try {
         // Одна транзакция: миссия, потом её события (внешний ключ). Ошибка — ни того, ни другого
         co_await database_.run([&](pqxx::work& tx) {
-            if (::save_mission(tx, mission)) {
+            if (::save_mission(tx, mission, request.create_once())) {
                 insert_mission_events(tx, mission.mission_id(), request.events());
             }
         });
@@ -957,14 +957,19 @@ asio::awaitable<grpc::Status> DatabaseService::get_mission(const dbv1::GetMissio
 asio::awaitable<grpc::Status> DatabaseService::list_active_missions(const dbv1::ListActiveMissionsRequest&,
                                                                     dbv1::ListActiveMissionsResponse& response) {
     std::vector<dbv1::MissionRecord> missions;
+    std::vector<dbv1::MissionRecord> last_completed;
     try {
-        co_await database_.run([&](pqxx::work& tx) { missions = select_active_missions(tx); });
+        co_await database_.run([&](pqxx::work& tx) {
+            missions = select_active_missions(tx);
+            last_completed = select_last_completed_missions(tx);
+        });
     } catch (const std::exception& e) {
         co_return database_error(e);
     }
     for (auto& mission : missions) {
         *response.add_missions() = std::move(mission);
     }
+    for (auto& mission : last_completed) *response.add_last_completed_by_robot() = std::move(mission);
     co_return grpc::Status::OK;
 }
 

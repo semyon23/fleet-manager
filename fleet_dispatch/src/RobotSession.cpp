@@ -361,9 +361,11 @@ void RobotSession::publish_status() {
 // DB-4: control, увидев новое factsheet_received_at, читает factsheet из базы — он уже должен быть там
 void RobotSession::save_factsheet(std::string json) {
     auto received_at = TimeUtil::MillisecondsToTimestamp(TimeUtil::TimestampToMilliseconds(TimeUtil::GetCurrentTime()));
+    const auto& positions = factsheet_->load_specification.load_positions;
+    const auto load_slots = positions ? static_cast<std::uint32_t>(positions->size()) : 0u;
     asio::co_spawn(
         io_context_,
-        [self = shared_from_this(), json = std::move(json), received_at]() -> asio::awaitable<void> {
+        [self = shared_from_this(), json = std::move(json), received_at, load_slots]() -> asio::awaitable<void> {
             if (!co_await self->database_.save_factsheet(self->robot_id_, json, received_at)) {
                 co_return;   // не записан — время в стрим не идёт (причина в логе)
             }
@@ -371,6 +373,7 @@ void RobotSession::save_factsheet(std::string json) {
                 co_return;   // робота удалили, пока шла запись
             }
             *self->status_.mutable_factsheet_received_at() = received_at;
+            self->status_.set_load_slots(load_slots);
             self->publish_status();
         },
         asio::detached);
