@@ -10,6 +10,8 @@ AssignmentTraffic::AssignmentTraffic(const Graph& graph, std::span<const Traffic
     : guard_(graph) {
     std::vector<ForecastBase> bases;
     std::vector<std::uint32_t> parked;
+    std::vector<const ProtectedRoute*> issued;
+    issued.reserve(held.size());
     if (timing) {
         bases.reserve(held.size() + occupants.size());
         parked.reserve(occupants.size());
@@ -28,6 +30,7 @@ AssignmentTraffic::AssignmentTraffic(const Graph& graph, std::span<const Traffic
             valid_ = false;
             return;
         }
+        issued.push_back(&base);
         // В прогноз попадает только проверенный остаток защищённого участка.
         if (timing) bases.push_back({id, nodes, edges, timing->observe(base).progress});
     }
@@ -47,6 +50,11 @@ AssignmentTraffic::AssignmentTraffic(const Graph& graph, std::span<const Traffic
             parked.push_back(*node);
             bases.push_back({id, std::span(&parked.back(), 1), {}, std::nullopt});
         }
+    }
+    geometry_.emplace(graph, occupants, issued);
+    if (geometry_->unknown_geometry()) {
+        valid_ = false;
+        return;
     }
     if (timing) {
         forecast_ = &timing->planner.forecast;
@@ -71,6 +79,13 @@ void AssignmentTraffic::note_intent(std::string_view robot, const routing::Route
         }
         if (node && *node != id) {
             waiters_[*node].push_back(id);
+            return;
+        }
+        auto blocker = geometry_->edge_blocker(robot, path.edges[i - 1]);
+        if (!blocker) blocker = geometry_->node_blocker(robot, path.nodes[i]);
+        if (blocker) {
+            if (const auto owner = robots_.find(*blocker); owner != robots_.end())
+                waiters_[owner->second].push_back(id);
             return;
         }
     }
@@ -106,8 +121,15 @@ std::optional<routing::Route> AssignmentTraffic::route(
         const auto excludes = [&](std::optional<RobotId> owner) {
             return owner && *owner != id && seen[*owner];
         };
+        const auto excludes_by_geometry = [&](std::optional<std::string_view> other) {
+            if (!other) return false;
+            const auto owner = robots_.find(*other);
+            return owner != robots_.end() && excludes(owner->second);
+        };
         return !excludes(guard_.owner(resources.lane_resource(edge))) &&
-               !excludes(guard_.owner(resources.node_resource(to)));
+               !excludes(guard_.owner(resources.node_resource(to))) &&
+               !excludes_by_geometry(geometry_->edge_blocker(robot, edge)) &&
+               !excludes_by_geometry(geometry_->node_blocker(robot, to));
     };
 
     for (std::size_t i = 0; i < nominal->edges.size(); ++i) {
@@ -128,25 +150,28 @@ std::optional<AssignmentTraffic::Assessment> AssignmentTraffic::assess(
 
     const auto id = robots_.find(robot)->second;
     const auto& resources = guard_.resources();
-    const auto free = [&](std::uint32_t edge, std::uint32_t to) {
+    const auto topologically_free = [&](std::uint32_t edge, std::uint32_t to) {
         const auto lane = guard_.owner(resources.lane_resource(edge));
         const auto node = guard_.owner(resources.node_resource(to));
         return (!lane || *lane == id) && (!node || *node == id);
     };
+    const auto free = [&](std::uint32_t edge, std::uint32_t to) {
+        return topologically_free(edge, to) && geometry_->clear(robot, edge, to);
+    };
 
     bool blocked = false;
-    for (std::size_t i = 0; i < path->edges.size(); ++i)
-        if (!free(path->edges[i], path->nodes[i + 1])) {
-            blocked = true;
-            break;
-        }
-    if (!blocked) {
+    bool geometry_blocked = false;
+    for (std::size_t i = 0; i < path->edges.size(); ++i) {
+        if (!geometry_->clear(robot, path->edges[i], path->nodes[i + 1])) geometry_blocked = true;
+        else if (!topologically_free(path->edges[i], path->nodes[i + 1])) blocked = true;
+    }
+    if (!blocked && !geometry_blocked) {
         const auto seconds = path->seconds;
         return Assessment{std::move(*path), seconds, true};
     }
 
     std::optional<double> estimate;
-    if (!clear_only && table_) {
+    if (!clear_only && !geometry_blocked && table_) {
         if (const auto wait = forecast_->waiting_time(*table_, DetourTiming::now, id, path->edges))
             estimate = path->seconds + *wait / 1'000.0;
     }

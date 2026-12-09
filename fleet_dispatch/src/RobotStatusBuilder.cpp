@@ -1,8 +1,23 @@
 
 #include "../include/RobotStatusBuilder.hpp"
 
+#include <algorithm>
+#include <cmath>
 
 namespace {
+
+double box_radius(double length, double width) {
+    if (!std::isfinite(length) || !std::isfinite(width) || length <= 0 || width <= 0) return 0;
+    return std::hypot(length * 0.5, width * 0.5);
+}
+
+double load_radius(const std::optional<vda5050::LoadDimensions>& dimensions,
+                   const std::optional<vda5050::BoundingBoxReference>& center) {
+    if (!dimensions || !center || !std::isfinite(center->x) || !std::isfinite(center->y)) return 0;
+    const auto radius = box_radius(dimensions->length, dimensions->width);
+    // Центр груза может выступать вперёд или вбок. Огибающая покрывает любой разворот.
+    return radius > 0 ? std::hypot(center->x, center->y) + radius : 0;
+}
 
 fms::v1::OperatingMode to_proto(vda5050::OperatingMode mode) {
     switch (mode) {
@@ -46,6 +61,27 @@ fms::v1::ConnectionState to_proto(vda5050::ConnectionState state) {
         case vda5050::ConnectionState::ConnectionBroken: return fms::v1::CONNECTION_STATE_CONNECTION_BROKEN;
     }
     return fms::v1::CONNECTION_STATE_UNSPECIFIED;
+}
+
+std::optional<double> traffic_body_radius(const vda5050::Factsheet& factsheet) {
+    const auto& physical = factsheet.physical_parameters;
+    auto radius = box_radius(physical.length, physical.width);
+    if (const auto& envelopes = factsheet.mobile_robot_geometry.envelopes2d) {
+        for (const auto& envelope : *envelopes) {
+            if (envelope.vertices.size() < 3) continue;
+            for (const auto& vertex : envelope.vertices) {
+                if (std::isfinite(vertex.x) && std::isfinite(vertex.y))
+                    radius = std::max(radius, std::hypot(vertex.x, vertex.y));
+            }
+        }
+    }
+    if (radius <= 0 || !std::isfinite(radius)) return std::nullopt;
+    // Объявленный габарит груза защищает и шаг, на котором груз ещё только поднимут.
+    if (const auto& loads = factsheet.load_specification.load_sets) {
+        for (const auto& load : *loads)
+            radius = std::max(radius, load_radius(load.load_dimensions, load.bounding_box_reference));
+    }
+    return std::isfinite(radius) ? std::optional{radius} : std::nullopt;
 }
 
 void fill_status(const vda5050::State& state, fms::v1::RobotStatus& status) {
@@ -101,11 +137,15 @@ void fill_status(const vda5050::State& state, fms::v1::RobotStatus& status) {
     }
 
     status.clear_loads();
+    double observed_load_radius = 0;
     if (state.loads) {
         for (const auto& load : *state.loads) {
             auto* out = status.add_loads();
             out->set_load_id(load.load_id.value_or(""));
             out->set_load_type(load.load_type.value_or(""));
+            observed_load_radius = std::max(observed_load_radius,
+                load_radius(load.load_dimensions, load.bounding_box_reference));
         }
     }
+    status.set_traffic_load_radius(observed_load_radius);
 }

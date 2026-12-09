@@ -40,6 +40,7 @@ bool approach_cleared(const traffic::GrantWindow& window, std::span<const std::u
 std::optional<routing::Route> departure(
     const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
     std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
-    std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked = {});
+    std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked = {},
+    const routing::Router::AllowEdge& clear = {});
 
 } // namespace work_point

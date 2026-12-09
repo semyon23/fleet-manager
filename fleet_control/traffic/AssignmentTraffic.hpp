@@ -5,6 +5,7 @@
 
 #include "routing/Router.hpp"
 #include "traffic/FixedRouteGate.hpp"
+#include "traffic/PointPassage.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +49,7 @@ namespace traffic {
         RobotId register_robot(const std::string& robot);
 
         BaseGuard guard_;
+        std::optional<PointPassage> geometry_;
         bool valid_ = true;
         std::map<std::string, RobotId, std::less<>> robots_;
         std::map<RobotId, std::vector<RobotId>> waiters_;

@@ -47,6 +47,7 @@ add_executable(fleet_control fc_main.cpp
         traffic/BasePlanner.cpp
         missions/ExtensionCommand.cpp
         traffic/FixedRouteGate.cpp
+        traffic/PointPassage.cpp
         traffic/ParkingExit.cpp
         traffic/Deadlock.cpp
         traffic/GrantWindow.cpp
@@ -93,6 +94,7 @@ if(FMS_BUILD_TESTS)
             missions/RecoveryAssessment.cpp
             missions/ExecutionRecovery.cpp
             unit_tests/test_fixed_route_gate.cpp
+            unit_tests/test_point_passage.cpp
             unit_tests/test_decision_replay.cpp
             unit_tests/test_group_passage.cpp
             unit_tests/test_deadlock.cpp
@@ -118,6 +120,7 @@ if(FMS_BUILD_TESTS)
             traffic/BasePlanner.cpp
             missions/ExtensionCommand.cpp
             traffic/FixedRouteGate.cpp
+            traffic/PointPassage.cpp
             traffic/Deadlock.cpp
             traffic/ParkingExit.cpp
             traffic/GrantWindow.cpp

@@ -4,9 +4,11 @@
 
 #include "fms_types.pb.h"
 #include "vda5050.hpp"
+#include <optional>
 
 
 void fill_status(const vda5050::State& state, fms::v1::RobotStatus& status);
+std::optional<double> traffic_body_radius(const vda5050::Factsheet& factsheet);
 
 fms::v1::ConnectionState to_proto(vda5050::ConnectionState state);
 

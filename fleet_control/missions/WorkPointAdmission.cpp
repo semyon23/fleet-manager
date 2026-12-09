@@ -141,17 +141,17 @@ bool MissionRunner::work_point_assignment(const Mission& mission, const Graph& g
 
 std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& graph, std::uint32_t from,
     const std::string& robot, std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
-    std::optional<std::uint32_t> waiting_at) {
+    std::optional<traffic::ProjectedStop> waiting) {
     auto* router = maps_.router(graph.map_id);
     const auto* planner = maps_.timed_detour(graph.map_id);
-    if (!router || !planner || waiting_at == from) return {};
+    if (!router || !planner || (waiting && waiting->node == from)) return {};
 
     // У самого выезжающего робота текущая base может ещё вести к этой точке.
     // При проверке выезда считаем, что он уже доехал. Остальные base сохраняем.
     std::vector<std::uint32_t> occupied, parked;
-    if (waiting_at) {
-        occupied.push_back(*waiting_at);
-        parked.push_back(*waiting_at);
+    if (waiting) {
+        occupied.push_back(waiting->node);
+        parked.push_back(waiting->node);
     }
     for (const auto& other : occupants) {
         if (other.robot == robot || other.map != graph.map_id) continue;
@@ -160,11 +160,13 @@ std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& g
             if (other.stationary && !other.has_mission) parked.push_back(*node);
         }
     }
+    std::vector<const traffic::ProtectedRoute*> issued;
     for (const auto& [id, base] : traffic_routes_) {
         if (id == robot || base.map != graph.map_id) continue;
         if (base.version != graph.version || base.reached >= base.nodes.size()) return {};
         const auto live = std::span(base.nodes).subspan(base.reached);
         occupied.insert(occupied.end(), live.begin(), live.end());
+        issued.push_back(&base);
         if (base.terminal_parking) parked.push_back(base.nodes.back());
     }
 
@@ -188,7 +190,10 @@ std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& g
             if (anchor != *goal) continuations.push_back({anchor, *goal});
         }
     }
-    return work_point::departure(graph, *router, planner->grant_window, from, occupied, goals, continuations, parked);
+    const traffic::PointPassage geometry(graph, occupants, issued, waiting);
+    if (geometry.unknown_geometry()) return {};
+    return work_point::departure(graph, *router, planner->grant_window, from, occupied, goals, continuations, parked,
+        [&](auto edge, auto to) { return geometry.clear(robot, edge, to); });
 }
 
 std::optional<Mission> MissionRunner::point_departure() {

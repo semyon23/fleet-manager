@@ -149,7 +149,8 @@ bool approach_cleared(const traffic::GrantWindow& window, std::span<const std::u
 std::optional<routing::Route> departure(
     const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
     std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
-    std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked) {
+    std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked,
+    const routing::Router::AllowEdge& clear) {
     const std::unordered_set<std::uint32_t> blocked(occupied.begin(), occupied.end());
     const std::unordered_set<std::uint32_t> requested(goals.begin(), goals.end());
     const auto access = window.single_access(from);
@@ -158,7 +159,9 @@ std::optional<routing::Route> departure(
         if (node != from && node != access && !blocked.contains(node) && !requested.contains(node) &&
             !window.is_junction(node) && !window.inside_corridor(node)) destinations.push_back(node);
     }
-    const auto free_edge = [&](std::uint32_t, std::uint32_t to) { return !blocked.contains(to); };
+    const auto free_edge = [&](std::uint32_t edge, std::uint32_t to) {
+        return !blocked.contains(to) && (!clear || clear(edge, to));
+    };
     // Только для ближайшего кандидата проверяем, что стоянка не закрывает проезд.
     while (!destinations.empty()) {
         auto path = router.route(from, destinations, free_edge);

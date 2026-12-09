@@ -1,4 +1,5 @@
 #include "FixedRouteGate.hpp"
+#include "traffic/PointPassage.hpp"
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -434,6 +435,13 @@ GateResult FixedRouteGate::check_impl(
     }
 
     const auto robot = id(wanted.robot);
+    std::vector<const ProtectedRoute*> issued;
+    issued.reserve(by_robot.size());
+    for (const auto& [owner, route] : by_robot) issued.push_back(route);
+    const PointPassage geometry(graph, occupants, issued);
+    if (const auto unknown = geometry.unknown_geometry())
+        return {false, std::format("robot {} has unknown traffic dimensions", *unknown)};
+
     if (can_wait) {
         const auto& resources = guard.resources();
         const auto old_size = old.nodes.size();
@@ -443,7 +451,13 @@ GateResult FixedRouteGate::check_impl(
         const auto free = [&](std::uint32_t edge, std::uint32_t to) {
             const auto lane = guard.owner(resources.lane_resource(edge));
             const auto node = guard.owner(resources.node_resource(to));
-            return (!lane || *lane == robot) && (!node || *node == robot);
+            return (!lane || *lane == robot) && (!node || *node == robot) &&
+                geometry.clear(wanted.robot, edge, to);
+        };
+        const auto geometry_clear = [&](const routing::Route& route) {
+            for (std::size_t edge = 0; edge < route.edges.size(); ++edge)
+                if (!geometry.clear(wanted.robot, route.edges[edge], route.nodes[edge + 1])) return false;
+            return true;
         };
         // Ищем путь до той же физической точки прибытия.
         const auto goal = wanted.nodes.back();
@@ -457,24 +471,36 @@ GateResult FixedRouteGate::check_impl(
             const auto node_owner = guard.owner(resources.node_resource(node));
             const bool lane_blocked = lane_owner && *lane_owner != robot;
             const bool node_blocked = node_owner && *node_owner != robot;
-            if (!lane_blocked && !node_blocked) continue;
-
-            const auto owner = lane_blocked ? *lane_owner : *node_owner;
-            const auto blocker = std::ranges::find_if(ids, [owner](const auto& entry) {
-                return entry.second == owner;
-            });
-            auto reason = std::format("{} {} is reserved by robot {}",
-                lane_blocked ? "lane" : "node", lane_blocked ? graph.edges[edge].id : graph.nodes[node].id,
-                blocker->first);
+            std::string blocker;
+            std::string reason;
+            bool geometry_blocked = false;
+            if (lane_blocked || node_blocked) {
+                const auto owner = lane_blocked ? *lane_owner : *node_owner;
+                blocker = std::ranges::find_if(ids, [owner](const auto& entry) {
+                    return entry.second == owner;
+                })->first;
+                reason = std::format("{} {} is reserved by robot {}", lane_blocked ? "lane" : "node",
+                    lane_blocked ? graph.edges[edge].id : graph.nodes[node].id, blocker);
+            } else if (const auto parked = geometry.edge_blocker(wanted.robot, edge)) {
+                blocker = *parked;
+                geometry_blocked = true;
+                reason = std::format("lane {} overlaps the footprint of robot {}", graph.edges[edge].id, blocker);
+            } else if (const auto passage = geometry.node_blocker(wanted.robot, node)) {
+                blocker = *passage;
+                geometry_blocked = true;
+                reason = std::format("node {} overlaps a released lane of robot {}", graph.nodes[node].id, blocker);
+            } else {
+                continue;
+            }
 
             if (wait_for_step_confirmation) {
                 // После первого state можно сравнить безопасный подъезд с объездом.
                 return {false, reason + " (waiting for new step confirmation)", old_size};
             }
 
-            const auto held_by_blocker = by_robot.find(blocker->first);
+            const auto held_by_blocker = by_robot.find(blocker);
             const auto free_nodes = i;
-            const bool corridor_stop = i > old_size && !lane_blocked && grant_window && timing &&
+            const bool corridor_stop = i > old_size && !lane_blocked && !geometry_blocked && grant_window && timing &&
                 held_by_blocker != by_robot.end() &&
                 can_wait_before_crossing(wanted.nodes, i, *held_by_blocker->second, *can_wait,
                                          *grant_window, *timing);
@@ -489,7 +515,8 @@ GateResult FixedRouteGate::check_impl(
                 const auto wait_here = [&](const DetourWait& wait) {
                     return GateResult{false, wait.reason, old_size, std::nullopt, wait, wait.blocker};
                 };
-                const auto* wait = timing ? timing->waiting : nullptr;
+                // У геометрического пересечения нет времени освобождения по схеме графа.
+                const auto* wait = timing && !geometry_blocked ? timing->waiting : nullptr;
                 if (wait && (wait->route_key != old.key ||
                     (wait->blocker_order && wait->blocker_order->map_version != graph.version))) wait = nullptr;
                 const auto peer = wait ? by_robot.find(wait->blocker) : by_robot.end();
@@ -522,7 +549,7 @@ GateResult FixedRouteGate::check_impl(
 
                 auto detour = detour_router->route(start, std::span(&goal, 1), free);
                 if (detour && !detour->edges.empty()) {
-                    if (timing) {
+                    if (timing && !geometry_blocked) {
                         if (keep_waiting()) {
                             if (!waiting_path_opposed || opposed(detour->nodes)) return wait_here(*wait);
                             reason += queue_reason;
@@ -531,7 +558,8 @@ GateResult FixedRouteGate::check_impl(
                         } else if (same_base && (!wait->blocker_order || !observe_peer().moving_order)) {
                             reason += " (peer motion unconfirmed)";
                         } else if (auto preferred = timed_detour(
-                                       graph, occupants, by_robot, ids, robot, *detour, *timing)) {
+                                       graph, occupants, by_robot, ids, robot, *detour, *timing);
+                                   preferred && geometry_clear(preferred->route)) {
                             auto& route = preferred->route;
                             const auto comparison = std::format("{} (SIPP arrival {:.2f}s, free detour {:.2f}s)",
                                                                 reason, route.seconds, detour->seconds);
@@ -591,7 +619,7 @@ GateResult FixedRouteGate::check_impl(
                     }
                 }
             }
-            return {i > old_size, std::move(reason), i, {}, {}, blocker->first, free_nodes};
+            return {i > old_size, std::move(reason), i, {}, {}, std::move(blocker), free_nodes};
         }
         if (recheck_clear_tail && detour_router && old.reached + 1 == old_size && start != goal) {
             // Сравниваем только остаток от стыка. Выданные рёбра уже проехали.
@@ -620,6 +648,16 @@ GateResult FixedRouteGate::check_impl(
     const auto edges =
         std::span(wanted.edges).subspan(wanted.reached);
 
+    for (auto node : nodes) {
+        if (const auto blocker = geometry.node_blocker(wanted.robot, node))
+            return {false, std::format("node {} overlaps a released lane of robot {}", graph.nodes[node].id, *blocker),
+                    0, {}, {}, std::string(*blocker)};
+    }
+    for (auto edge : edges) {
+        if (const auto blocker = geometry.edge_blocker(wanted.robot, edge))
+            return {false, std::format("lane {} overlaps the footprint of robot {}", graph.edges[edge].id, *blocker),
+                    0, {}, {}, std::string(*blocker)};
+    }
     if (guard.extend(robot, 1, nodes, edges)) {
         return {false, "requested route is occupied"};
     }

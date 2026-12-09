@@ -16,7 +16,8 @@
 
 class AvailabilityTracker {
 public:
-    AvailabilityTracker(asio::io_context& io_context, Services& services, const MapStore& maps, double low_battery_percent);
+    AvailabilityTracker(asio::io_context& io_context, Services& services, const MapStore& maps,
+                        double low_battery_percent, double traffic_margin);
 
     void start();
     void stop();
@@ -82,6 +83,7 @@ private:
     Services& services_;
     const MapStore& maps_;
     double low_battery_percent_;
+    double traffic_margin_;
     std::string traffic_instance_;
     std::uint64_t robot_epoch_ = 0;
     std::uint64_t traffic_epoch_ = 0;

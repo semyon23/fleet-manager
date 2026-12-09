@@ -148,7 +148,8 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         // Сравниваем выезд до и после новой остановки ожидающего. Ранее
         // выданные base остальных роботов учитываем в обоих снимках.
         if (first_robot && point_departure_path(*graph, *goal_here, *first_robot, active, occupants) &&
-            !point_departure_path(*graph, *goal_here, *first_robot, active, occupants, position)) {
+            !point_departure_path(*graph, *goal_here, *first_robot, active, occupants,
+                                  traffic::ProjectedStop{mission.robot_id, position})) {
             return deny(std::format("waiting at {} would close the work point exit", graph->nodes[position].id));
         }
     }

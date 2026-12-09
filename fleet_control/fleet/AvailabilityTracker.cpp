@@ -9,6 +9,9 @@
 
 #include "fleet/Availability.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace dbv1 = fms::database::v1;
 using Registry = dbv1::RobotRegistry::Stub;
 
@@ -25,11 +28,12 @@ std::string describe(const dbv1::RobotAvailability& availability) {
 }  // namespace
 
 AvailabilityTracker::AvailabilityTracker(asio::io_context& io_context, Services& services, const MapStore& maps,
-                                         double low_battery_percent)
+                                         double low_battery_percent, double traffic_margin)
     : io_context_(io_context),
       services_(services),
       maps_(maps),
       low_battery_percent_(low_battery_percent),
+      traffic_margin_(traffic_margin),
       wakeup_(io_context, 1),
       retry_timer_(io_context) {}
 
@@ -253,22 +257,36 @@ bool AvailabilityTracker::traffic_inventory_ready() const {
     return true;
 }
 
-std::vector<traffic::TrafficOccupant>AvailabilityTracker::traffic_occupants() const {std::vector<traffic::TrafficOccupant> result;
+std::vector<traffic::TrafficOccupant> AvailabilityTracker::traffic_occupants() const {
+    std::vector<traffic::TrafficOccupant> result;
+    result.reserve(robots_.size());
 
     for (const auto& [id, robot] : robots_) {
         traffic::TrafficOccupant item;
         item.robot = id;
+        item.radius.reset();
 
         if (robot.status && robot.status_from_stream) {
             const auto& status = *robot.status;
+            const auto* live = live_status(id);
 
             if (status.has_pose()) {
                 item.map = status.pose().map_id();
             }
+            if (status.has_traffic_body_radius() && std::isfinite(status.traffic_body_radius()) &&
+                status.traffic_body_radius() > 0) {
+                item.radius = std::max(status.traffic_body_radius(), status.traffic_load_radius()) + traffic_margin_;
+            }
+            // Снимок из БД и позиция для отрисовки не подтверждают выход корпуса из проезда.
+            if (live && live->has_pose() && live->localized() &&
+                std::isfinite(live->pose().x()) && std::isfinite(live->pose().y())) {
+                item.pose.emplace(traffic::ObservedTrafficPose{live->pose().x(), live->pose().y(),
+                    live->observed_order().order_id(), live->observed_order().node_sequence()});
+            }
 
             item.node = status.last_node_id();
             const auto* graph = maps_.find(item.map);
-            item.stationary = live_status(id) && status.observed_order().idle() &&
+            item.stationary = live && status.observed_order().idle() &&
                               graph && stopped_on_node(status, *graph, item.node);
             item.has_mission = !status.mission_id().empty();
         }

@@ -12,6 +12,7 @@
     },
     "nlohmann-json",
     "spdlog",
+    "boost-geometry",
     "boost-graph",
     "boost-beast",
     "boost-json",

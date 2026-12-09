@@ -21,6 +21,13 @@
 
 namespace traffic {
 
+    struct ObservedTrafficPose {
+        double x;
+        double y;
+        std::string order;
+        std::uint32_t sequence;
+    };
+
     // Входы должны описывать ВСЕХ зарегистрированных роботов.
     // Робот без известной карты блокирует выдачу на всех картах.
     struct TrafficOccupant {
@@ -29,6 +36,10 @@ namespace traffic {
         std::string node;
         bool stationary = false;
         bool has_mission = false;
+        // 0 сохраняет модель точки в алгоритмических тестах. В живом парке
+        // неизвестный габарит передаётся как nullopt и закрывает допуск.
+        std::optional<double> radius = 0.0;
+        std::optional<ObservedTrafficPose> pose;
     };
 
     // Только фактические/уже зарезервированные разрешения, без horizon.
@@ -125,7 +136,7 @@ namespace traffic {
         std::function<bool(std::span<const std::uint32_t>)> ready_opposing{};
     };
 
-    // Один поток. Нет освобождения по ETA и нет геометрии роботов.
+    // Один поток. Жёсткие резервы освобождаются по подтверждённому прогрессу.
     // Реестр защищённых маршрутов хранится вызывающим кодом.
     //
     // Проверка строит временный BaseGuard из всех оставшихся разрешений.

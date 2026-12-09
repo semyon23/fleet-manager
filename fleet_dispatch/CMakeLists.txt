@@ -48,11 +48,13 @@ if(FMS_BUILD_TESTS)
             unit_tests/test_move_recovery.cpp
             unit_tests/test_startup_inventory.cpp
             unit_tests/test_probe_queue.cpp
+            unit_tests/test_traffic_geometry.cpp
             src/MoveRecovery.cpp
             src/OrderBuilder.cpp
             src/ActiveMission.cpp
             src/OrderTracker.cpp
             src/RecoveryInventory.cpp
+            src/RobotStatusBuilder.cpp
     )
     target_link_libraries(fleet_dispatch_unit PRIVATE
             Catch2::Catch2WithMain

@@ -1,6 +1,7 @@
 #include <agrpc/asio_grpc.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,9 @@ int main() {
         const std::string database_address = env_or("DATABASE_ADDRESS", "127.0.0.1:5002");
         const std::string dispatch_address = env_or("DISPATCH_ADDRESS", "127.0.0.1:5001");
         const double low_battery_percent = std::stod(env_or("LOW_BATTERY_PERCENT", "15"));
+        const double traffic_margin = std::stod(env_or("FMS_TRAFFIC_MARGIN_M", "0.05"));
+        if (!std::isfinite(traffic_margin) || traffic_margin < 0)
+            throw std::runtime_error("FMS_TRAFFIC_MARGIN_M must be finite and nonnegative");
 
         const double default_speed = std::stod(env_or("FMS_DEFAULT_SPEED", "1.0"));
         if (default_speed <= 0) {
@@ -43,7 +47,7 @@ int main() {
         Services services{grpc_context, database_address, dispatch_address};
         MapStore maps{io_context, services, default_speed};
         MissionStore missions{io_context, services};
-        AvailabilityTracker availability{io_context, services, maps, low_battery_percent};
+        AvailabilityTracker availability{io_context, services, maps, low_battery_percent, traffic_margin};
         Journal journal{io_context, services};
         AlarmEngine alarm_engine{io_context, services, low_battery_percent};
 

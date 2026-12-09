@@ -267,6 +267,8 @@ message RobotStatus {
   ProtocolHealth protocol = 16;
   ObservedOrder observed_order = 17;
   optional uint32 load_slots = 18;    // Число грузовых позиций из принятого factsheet.
+  optional double traffic_body_radius = 19; // м, огибающая робота и объявленных вариантов груза.
+  double traffic_load_radius = 20;           // м, огибающая груза, полученная из текущего state.
 }
 
 // =================================================================== статус миссии

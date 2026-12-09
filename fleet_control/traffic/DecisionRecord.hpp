@@ -7,9 +7,30 @@ namespace traffic {
 
 // Индексы в ProtectedRoute и Route относятся ровно к графу из заголовка журнала.
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ProtectedRoute, robot, key, map, version, nodes, edges, reached, terminal_parking)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TrafficOccupant, robot, map, node, stationary, has_mission)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ObservedTrafficPose, x, y, order, sequence)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ForecastProgress, observed_at, remaining_fraction, incoming_remaining, confirmed_edges)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(DetourOrder, map_version, revision)
+
+inline void to_json(nlohmann::json& out, const TrafficOccupant& robot) {
+    out = {{"robot", robot.robot}, {"map", robot.map}, {"node", robot.node},
+           {"stationary", robot.stationary}, {"has_mission", robot.has_mission}};
+    out["radius"] = robot.radius ? nlohmann::json(*robot.radius) : nlohmann::json(nullptr);
+    if (robot.pose) out["pose"] = *robot.pose;
+}
+
+inline void from_json(const nlohmann::json& in, TrafficOccupant& robot) {
+    in.at("robot").get_to(robot.robot);
+    in.at("map").get_to(robot.map);
+    in.at("node").get_to(robot.node);
+    in.at("stationary").get_to(robot.stationary);
+    in.at("has_mission").get_to(robot.has_mission);
+    // У старых записей действовала модель робота-точки.
+    const auto radius = in.find("radius");
+    robot.radius = radius == in.end() ? std::optional{0.0} :
+        radius->is_null() ? std::nullopt : std::optional{radius->get<double>()};
+    robot.pose.reset();
+    if (const auto pose = in.find("pose"); pose != in.end()) robot.pose = pose->get<ObservedTrafficPose>();
+}
 
 namespace replay {
 using nlohmann::json;

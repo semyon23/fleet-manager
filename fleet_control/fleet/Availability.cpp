@@ -71,6 +71,9 @@ dbv1::RobotAvailability availability_of(const fms::v1::RobotStatus* status, doub
     // Готов ли брать работу — все причины сразу, чтобы оператор видел, что исправлять
     if (!status->has_factsheet_received_at()) {
         add_reason(availability, "NO_FACTSHEET", "factsheet has not been received, robot capabilities are unknown");
+    } else if (!status->has_traffic_body_radius() || !std::isfinite(status->traffic_body_radius()) ||
+               status->traffic_body_radius() <= 0) {
+        add_reason(availability, "NO_TRAFFIC_GEOMETRY", "factsheet does not provide usable robot dimensions");
     }
     auto mode = status->operating_mode();
     if (mode == fms1::OPERATING_MODE_STARTUP) {

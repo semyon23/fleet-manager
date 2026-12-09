@@ -298,7 +298,7 @@ private:
     bool point_entry(const Mission& mission, const Plan& plan, std::size_t step, bool issued);
     std::optional<routing::Route> point_departure_path(const Graph& graph, std::uint32_t from, const std::string& robot,
         std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
-        std::optional<std::uint32_t> waiting_at = std::nullopt);
+        std::optional<traffic::ProjectedStop> waiting = {});
     bool point_ready(const Mission& mission, std::size_t step);
     bool drop_departed(const Mission& mission, const Graph& graph, std::size_t step);
     const Mission* drop_document(const std::string& id);
