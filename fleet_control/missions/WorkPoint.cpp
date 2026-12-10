@@ -23,16 +23,38 @@ std::string_view load_id(const nlohmann::json& action) {
 
 } // namespace
 
+void ApproachArrival::observe(traffic::GrantWait::Position position, std::uint64_t epoch, std::int64_t state_ms) {
+    if (!at(position, epoch)) observed_ = Observation{position, epoch, state_ms};
+}
+
+std::optional<std::int64_t> ApproachArrival::at(traffic::GrantWait::Position position, std::uint64_t epoch) const {
+    if (!observed_ || observed_->position != position || observed_->epoch != epoch) return std::nullopt;
+    return observed_->state_ms;
+}
+
+bool move_only(const Mission& mission) {
+    return mission.yield_from.empty() && !mission.steps.empty() &&
+        std::ranges::all_of(mission.steps, [](const auto& step) { return step.actions.empty(); });
+}
+
 bool simple_move(const Mission& mission) {
-    return mission.yield_from.empty() && mission.steps.size() == 1 && mission.steps.front().actions.empty();
+    return mission.steps.size() == 1 && move_only(mission);
 }
 
-bool same_move_queue(const Mission& first, const Mission& other) {
-    return first.id != other.id && simple_move(first) && simple_move(other) && current_stop(other) &&
-        first.map_id == other.map_id && first.steps.front().node_id == other.steps.front().node_id;
+bool same_move_queue(const Mission& first, std::size_t step, const Mission& other) {
+    if (first.id == other.id || first.map_id != other.map_id || step >= first.steps.size() ||
+        !move_only(first) || !move_only(other)) return false;
+    const auto peer_step = current_stop(other);
+    return peer_step && first.steps[step].node_id == other.steps[*peer_step].node_id;
 }
 
-bool before(const Mission& left, const Mission& right) {
+bool before(const Mission& left, const Mission& right, QueuePosition left_position, QueuePosition right_position) {
+    if (left_position.issued != right_position.issued) return left_position.issued;
+    if (left_position.arrived_at.has_value() != right_position.arrived_at.has_value())
+        return left_position.arrived_at.has_value();
+    if (left_position.arrived_at != right_position.arrived_at)
+        return left_position.arrived_at < right_position.arrived_at;
+    // До подтверждённого подъезда и при одинаковом времени действует прежний порядок.
     if (left.priority != right.priority) return left.priority > right.priority;
     if (left.created_at_ms != right.created_at_ms) return left.created_at_ms < right.created_at_ms;
     return left.id < right.id;
@@ -42,18 +64,27 @@ std::optional<std::size_t> current_stop(const Mission& mission) {
     if (!mission.yield_from.empty() || mission.finished() || mission.state == "CANCELING") return {};
     const auto index = static_cast<std::size_t>(mission.current_step.value_or(0));
     if (index >= mission.steps.size()) return {};
-    if (index + 1 == mission.steps.size() || !mission.steps[index].actions.empty()) return index;
+    if (index + 1 == mission.steps.size() || !mission.steps[index].actions.empty() || move_only(mission)) return index;
     return {};
 }
 
-bool move_turn(const Mission& mission, std::span<Mission* const> active, bool issued) {
-    // Установленная base сохраняет порядок, даже если пришла новая заявка
-    // с более высоким приоритетом во время записи команды в журнал.
-    if (issued || !simple_move(mission)) return true;
-    return std::ranges::none_of(active, [&](const Mission* peer) {
-        return same_move_queue(mission, *peer) && (mission.state == "QUEUED" || peer->state != "QUEUED") &&
-            before(*peer, mission);
-    });
+QueueChoice first_move(const Mission& mission, std::size_t step, std::span<Mission* const> active,
+                       const QueuePositionOf& position) {
+    QueueChoice choice{&mission};
+    if (!move_only(mission)) return choice;
+    QueuePosition best;
+    for (const auto* peer : active) {
+        if ((mission.state != "QUEUED" && peer->state == "QUEUED") || !same_move_queue(mission, step, *peer))
+            continue;
+        if (!choice.contested && position) best = position(mission, step);
+        choice.contested = true;
+        const auto candidate = position ? position(*peer, *current_stop(*peer)) : QueuePosition{};
+        if (before(*peer, *choice.first, candidate, best)) {
+            choice.first = peer;
+            best = candidate;
+        }
+    }
+    return choice;
 }
 
 bool can_assign_move(const Mission& mission, std::span<Mission* const> active) {
@@ -61,8 +92,27 @@ bool can_assign_move(const Mission& mission, std::span<Mission* const> active) {
     // Сначала закрепляем робота за старшей заявкой. Как только он назначен,
     // остальные могут получить роботов и готовить свободные подъезды.
     return std::ranges::none_of(active, [&](const Mission* peer) {
-        return peer->state == "QUEUED" && same_move_queue(mission, *peer) && before(*peer, mission);
+        return peer->state == "QUEUED" && simple_move(*peer) && same_move_queue(mission, 0, *peer) &&
+            before(*peer, mission);
     });
+}
+
+bool final_approach(const Graph& graph, const traffic::GrantWindow& window,
+                    std::span<const std::string> tail) {
+    if (tail.size() < 2) return false;
+    bool past_entry = false;
+    for (const auto& id : tail.subspan(1)) {
+        const auto node = graph.find_node(id);
+        if (!node) return false;
+        // Соседние перекрёстки идут одним блоком. Следующий отдельный перекрёсток
+        // означает, что от этой остановки ещё предстоит проехать другой подъезд.
+        if (window.is_junction(*node)) {
+            if (past_entry) return false;
+        } else {
+            past_entry = true;
+        }
+    }
+    return true;
 }
 
 bool already_served(const Mission& waiting, std::size_t step, const Visit* visit,

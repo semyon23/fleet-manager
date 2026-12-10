@@ -7,6 +7,7 @@
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <format>
+#include <google/protobuf/util/time_util.h>
 #include <random>
 #include <spdlog/spdlog.h>
 
@@ -82,16 +83,68 @@ asio::awaitable<void> MissionRunner::read_drop_document(std::string id) {
     drop_lookups_.erase(id);
 }
 
+void MissionRunner::observe_point_arrival(const Mission& mission, Plan& plan, std::size_t step) const {
+    if (!work_point::move_only(mission)) return;
+    const auto* graph = maps_.find(mission.map_id);
+    const auto* planner = maps_.timed_detour(mission.map_id);
+    const auto* state = graph ? confirmed_boundary(mission, plan, step, *graph) : nullptr;
+    if (state && planner && step < plan.routes.size()) {
+        const auto position = plan.boundary_position(step);
+        const auto& route = plan.routes[step];
+        if (position.node_index < route.size() && work_point::final_approach(
+                *graph, planner->grant_window, std::span(route).subspan(position.node_index))) {
+            // Dispatch ставит эту отметку при получении подтверждённого VDA State.
+            const auto at = google::protobuf::util::TimeUtil::TimestampToMilliseconds(state->last_state_at());
+            plan.point_arrival.observe(position, mission_stream_epoch_, at);
+            return;
+        }
+    }
+    plan.point_arrival.reset();
+}
+
+work_point::QueuePosition MissionRunner::point_queue_position(const Mission& mission, std::size_t step) const {
+    if (!work_point::move_only(mission) ||
+        step != static_cast<std::size_t>(mission.current_step.value_or(0))) return {};
+    const auto found = plans_.find(mission.id);
+    const auto* graph = maps_.find(mission.map_id);
+    if (found == plans_.end() || !graph || found->second.traffic_version != graph->version) return {};
+    const auto& plan = found->second;
+
+    // Учитываем и команду въезда, которая уже держит резерв, но ещё ждёт журнал.
+    const auto base = traffic_routes_.find(mission.robot_id);
+    if (base != traffic_routes_.end() && base->second.map == graph->map_id && base->second.version == graph->version &&
+        base->second.key == std::format("{}/{}/s{}", mission.id, journal_attempt(mission.id), step)) {
+        const auto extension = extensions_.find(mission.id);
+        const auto* request = extension == extensions_.end() ? nullptr : &extension->second.request();
+        if (reaches_step_end(plan, step, base->second, request)) return {.issued = true};
+    }
+    if (mission.state != "RUNNING" || step >= plan.progress.size()) return {};
+    const auto at = plan.point_arrival.at(plan.boundary_position(step), mission_stream_epoch_);
+    if (!at || !confirmed_boundary(mission, plan, step, *graph)) return {};
+    return {.arrived_at = at};
+}
+
+work_point::QueueChoice MissionRunner::point_queue(const Mission& mission, std::size_t step,
+                                                   std::span<Mission* const> active) const {
+    return work_point::first_move(mission, step, active,
+        [this](const Mission& peer, std::size_t peer_step) { return point_queue_position(peer, peer_step); });
+}
+
 bool MissionRunner::point_entry(const Mission& mission, const Plan& plan, std::size_t step, bool issued) {
-    if (!issued && work_point::simple_move(mission) && !work_point::move_turn(mission, missions_.active(), false)) return false;
     const auto* graph = maps_.find(mission.map_id);
     if (!graph) return false;
+    if (!issued && work_point::move_only(mission)) {
+        const auto queue = point_queue(mission, step, missions_.active());
+        // При конкуренции выдаём общий въезд от подтверждённой границы base.
+        if (!queue.allows_entry(mission, queue.contested && confirmed_boundary(mission, plan, step, *graph)))
+            return false;
+    }
     // Dispatch запускает следующие действия на том же месте сам.
     // Проверяем их до выдачи разрешения на первое прибытие в эту точку.
     for (auto i = step; i < next_moving_step(plan, step); ++i) {
         if (!point_ready(mission, i) || !drop_departed(mission, *graph, i)) return false;
     }
-    if (work_point::simple_move(mission)) {
+    if (work_point::move_only(mission)) {
         const auto goal = graph->find_node(mission.steps[step].node_id);
         if (!goal) return false;
         const auto arrivals = graph->arrival_nodes(*goal);
@@ -134,7 +187,8 @@ bool MissionRunner::work_point_assignment(const Mission& mission, const Graph& g
         if (!stopped_on_node(*status, graph, graph.nodes[from].id) || !point_ready(mission, i) ||
             !drop_departed(mission, graph, i) ||
             work_point::already_served(mission, i, missions_.last_visit(robot), missions_.active())) return false;
-        if (work_point::simple_move(mission) && !work_point::move_turn(mission, missions_.active(), false)) return false;
+        if (work_point::move_only(mission) && point_queue(mission, i, missions_.active()).first != &mission)
+            return false;
     }
     return true;
 }
@@ -212,7 +266,11 @@ std::optional<Mission> MissionRunner::point_departure() {
         const auto arrivals = graph->arrival_nodes(*node);
         for (auto arrival : arrivals) {
             auto [entry, inserted] = waiting.try_emplace({graph->map_id, graph->nodes[arrival].id}, mission);
-            if (!inserted && work_point::before(*mission, *entry->second)) entry->second = mission;
+            if (inserted) continue;
+            const auto peer_step = work_point::current_stop(*entry->second);
+            if (peer_step && work_point::before(*mission, *entry->second,
+                    point_queue_position(*mission, *step), point_queue_position(*entry->second, *peer_step)))
+                entry->second = mission;
         }
         const auto& source_id = work_point::drop_source(mission->steps[*step]);
         const auto* source = source_id.empty() ? nullptr : drop_document(source_id);

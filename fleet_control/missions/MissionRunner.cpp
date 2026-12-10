@@ -1610,25 +1610,29 @@ void MissionRunner::observe_extension(
     }
 }
 
-bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
-                                     const Graph& graph) const {
+const fms1::RobotStatus* MissionRunner::confirmed_boundary(const Mission& mission, const Plan& plan,
+                                                          std::size_t step, const Graph& graph) const {
     if (plan.traffic_version != graph.version || plan.status_instance != mission_stream_instance_ ||
-        step >= mission.steps.size() || !can_replan_actions(mission.steps[step].actions) ||
-        step >= plan.progress.size() || step >= plan.step_attempts.size() ||
-        plan.step_attempts[step] != 1) return false;
+        step >= plan.progress.size()) return nullptr;
 
     const auto& progress = plan.progress[step];
     if (!progress.waiting_for_release() || !progress.released_nodes() ||
         progress.released_nodes() >= progress.total_nodes() ||
         progress.last_node_index() != progress.released_nodes() - 1 ||
         progress.revision() != progress.confirmed_revision() || !progress.update_rejected().empty() ||
-        progress.revision() == std::numeric_limits<std::uint32_t>::max()) return false;
+        progress.revision() == std::numeric_limits<std::uint32_t>::max()) return nullptr;
 
     const auto* robot = traffic_availability_->live_status(mission.robot_id, mission_stream_instance_);
-    return robot && stopped_on_node(*robot, graph, progress.last_node_id()) &&
-           !robot->paused() && robot->safety().emergency_stop() == fms1::EMERGENCY_STOP_NONE &&
-           !robot->safety().field_violation() &&
-           recovery_assessment::matches_move(*robot, mission.id, step, progress);
+    if (!robot || !stopped_on_node(*robot, graph, progress.last_node_id()) ||
+        !recovery_assessment::matches_move(*robot, mission.id, step, progress)) return nullptr;
+    return robot;
+}
+
+bool MissionRunner::at_tail_boundary(const Mission& mission, const Plan& plan, std::size_t step,
+                                     const Graph& graph) const {
+    return step < mission.steps.size() && can_replan_actions(mission.steps[step].actions) &&
+        step < plan.step_attempts.size() && plan.step_attempts[step] == 1 &&
+        confirmed_boundary(mission, plan, step, graph);
 }
 
 traffic::DetourObservation MissionRunner::detour_observation(
@@ -2364,7 +2368,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 auto& plan = plans_.at(mission->id);
                 const auto step = static_cast<std::size_t>(*mission->current_step);
                 const auto& progress = plan.progress.at(step);
-                const auto attempt = step < plan.step_attempts.size() ? plan.step_attempts[step] : 0;
+                const auto position = plan.boundary_position(step);
                 const bool confirmed = progress.revision() == progress.confirmed_revision() &&
                     progress.update_rejected().empty();
                 const bool has_tail = progress.released_nodes() < progress.total_nodes();
@@ -2374,13 +2378,14 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
 
                 // Смена причины блокировки у того же узла сохраняет начало ожидания.
                 // Наблюдаем даже в ожидании ACK, пока робот ещё не проехал дальше.
-                const traffic::GrantWait::Position position{step, attempt, progress.last_node_index()};
                 plan.grant_wait.observe(position, waiting, tick);
                 plan.grant_block.observe(position, waiting);
+                // Сначала собираем подтверждения всех роботов, затем выбираем выдачу.
+                observe_point_arrival(*mission, plan, step);
                 if (!confirmed || !has_tail ||
                     progress.revision() == std::numeric_limits<std::uint32_t>::max() ||
                     extensions_.contains(mission->id)) continue;
-                ordered.push_back({mission, &plan, step, attempt, plan.grant_wait.rank(mission->priority, tick),
+                ordered.push_back({mission, &plan, step, position.attempt, plan.grant_wait.rank(mission->priority, tick),
                                    mission->assigned_at_ms.value_or(mission->created_at_ms)});
             }
             std::ranges::sort(ordered, [](const auto& a, const auto& b) {

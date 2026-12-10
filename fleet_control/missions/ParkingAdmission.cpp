@@ -67,10 +67,10 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
 
     const auto next = finishes_step ? next_moving_step(plan, step) : step;
     const bool parking = next == plan.routes.size();
-    const bool move_queue = work_point::simple_move(mission);
-    const bool final_queue_stop = finishes_step && parking && move_queue;
-    if (final_queue_stop && !issued && std::ranges::any_of(active, [&](const Mission* peer) {
-            return work_point::same_move_queue(mission, *peer);
+    const bool move_queue = work_point::move_only(mission);
+    const bool queue_stop = finishes_step && move_queue;
+    if (queue_stop && parking && !issued && std::ranges::any_of(active, [&](const Mission* peer) {
+            return work_point::same_move_queue(mission, step, *peer);
         }) && !point_departure_path(*graph, position, mission.robot_id, active, occupants)) {
         return deny(std::format("work point {} waits for a clear departure", graph->nodes[position].id));
     }
@@ -112,7 +112,7 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         return work_point::departure(*graph, *router, window, *goal_here, occupied, {}, {}).has_value();
     };
     const bool work_stop = mission.yield_from.empty() &&
-        (step + 1 == mission.steps.size() || !mission.steps[step].actions.empty());
+        (move_queue || step + 1 == mission.steps.size() || !mission.steps[step].actions.empty());
     if (!finishes_step && goal_here && work_stop) {
         const auto held_goal = std::ranges::find_if(traffic_routes_, [&](const auto& entry) {
             const auto& [robot, route] = entry;
@@ -133,12 +133,8 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
                 if (owner != occupants.end()) first_robot = &owner->robot;
             }
             if (!first_robot) {
-                const Mission* first = &mission;
-                for (const auto* peer : active) {
-                    if (!peer->robot_id.empty() && work_point::same_move_queue(mission, *peer) &&
-                        work_point::before(*peer, *first)) first = peer;
-                }
-                if (first != &mission) first_robot = &first->robot_id;
+                const auto* first = point_queue(mission, step, active).first;
+                if (first != &mission && !first->robot_id.empty()) first_robot = &first->robot_id;
             }
         }
         // Проезд нужен и после закрытия первой миссии, пока робот ещё стоит в точке.
@@ -190,6 +186,8 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
                 shared_visit = true;
                 continue;
             }
+            // Сосед с той же целью получит свою очередь после выезда первого.
+            if (queue_stop && work_point::same_move_queue(mission, step, *peer)) continue;
             const auto other_next = next_moving_step(other_plan, other_step);
             if (other_next < other_plan.routes.size() &&
                 traffic::service_departure_clear(*graph, position, *access, other_plan.routes[other_next], {})) {
@@ -207,7 +205,8 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         const auto goal = graph->find_node(other_plan.routes[target_step].back());
         if (!goal || (parking && *goal == position && !waits_in_corridor) || *goal == other_base.nodes.back())
             continue;
-        const bool waiting_for_point = final_queue_stop && work_point::same_move_queue(mission, *peer);
+        const bool waiting_for_point = queue_stop && !finishes_other_step &&
+            work_point::same_move_queue(mission, step, *peer);
         continuations.push_back({other_base.nodes.back(), *goal, waiting_for_point});
         owners.push_back(peer);
     }

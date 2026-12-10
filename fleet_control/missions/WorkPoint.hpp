@@ -1,9 +1,11 @@
 #pragma once
 
 #include "missions/Mission.hpp"
+#include "traffic/GrantWait.hpp"
 #include "traffic/GrantWindow.hpp"
 #include "traffic/ParkingExit.hpp"
 
+#include <functional>
 #include <string_view>
 
 namespace fms::v1 { class RobotStatus; }
@@ -16,12 +18,51 @@ struct Visit {
     std::int64_t completed_at;
 };
 
+// Время первого подтверждения на этой границе и в этой попытке.
+class ApproachArrival {
+public:
+    void observe(traffic::GrantWait::Position position, std::uint64_t epoch, std::int64_t state_ms);
+    std::optional<std::int64_t> at(traffic::GrantWait::Position position, std::uint64_t epoch) const;
+    void reset() { observed_.reset(); }
+
+private:
+    struct Observation {
+        traffic::GrantWait::Position position;
+        std::uint64_t epoch;
+        std::int64_t state_ms;
+    };
+    std::optional<Observation> observed_;
+};
+
+struct QueuePosition {
+    bool issued = false;
+    std::optional<std::int64_t> arrived_at;
+};
+
+using QueuePositionOf = std::function<QueuePosition(const Mission&, std::size_t)>;
+
+struct QueueChoice {
+    const Mission* first;
+    bool contested = false;
+
+    bool allows_entry(const Mission& mission, bool confirmed_boundary) const {
+        return first == &mission && (!contested || confirmed_boundary);
+    }
+};
+
+bool move_only(const Mission& mission);
 bool simple_move(const Mission& mission);
-bool same_move_queue(const Mission& first, const Mission& other);
-bool before(const Mission& left, const Mission& right);
+bool same_move_queue(const Mission& first, std::size_t step, const Mission& other);
+bool before(const Mission& left, const Mission& right, QueuePosition left_position = {},
+            QueuePosition right_position = {});
 std::optional<std::size_t> current_stop(const Mission& mission);
-bool move_turn(const Mission& mission, std::span<Mission* const> active, bool issued);
+QueueChoice first_move(const Mission& mission, std::size_t step, std::span<Mission* const> active,
+                       const QueuePositionOf& position = {});
 bool can_assign_move(const Mission& mission, std::span<Mission* const> active);
+
+// Хвост маршрута от подтверждённого места ожидания до цели шага.
+bool final_approach(const Graph& graph, const traffic::GrantWindow& window,
+                    std::span<const std::string> tail);
 
 // Одна остановка обслуживает одну заявку из уже ожидавшей очереди.
 bool already_served(const Mission& waiting, std::size_t step, const Visit* visit,

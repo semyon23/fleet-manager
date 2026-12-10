@@ -40,14 +40,14 @@ TEST_CASE("Three robots can approach one destination and arrive in queue order",
     third.state = "ASSIGNED";
 
     // Все трое уже назначены. Въезд в общую точку остаётся последовательным.
-    CHECK(work_point::move_turn(first, active, false));
-    CHECK_FALSE(work_point::move_turn(second, active, false));
-    CHECK_FALSE(work_point::move_turn(third, active, false));
+    CHECK(work_point::first_move(first, 0, active).first == &first);
+    CHECK(work_point::first_move(second, 0, active).first == &first);
+    CHECK(work_point::first_move(third, 0, active).first == &first);
     first.state = "COMPLETED";
-    CHECK(work_point::move_turn(second, active, false));
-    CHECK_FALSE(work_point::move_turn(third, active, false));
+    CHECK(work_point::first_move(second, 0, active).first == &second);
+    CHECK(work_point::first_move(third, 0, active).first == &second);
     second.state = "COMPLETED";
-    CHECK(work_point::move_turn(third, active, false));
+    CHECK(work_point::first_move(third, 0, active).first == &third);
 }
 
 TEST_CASE("An issued arrival keeps its turn when a late priority mission arrives", "[work-point]") {
@@ -56,12 +56,96 @@ TEST_CASE("An issued arrival keeps its turn when a late priority mission arrives
     urgent.priority = 3;
     const std::array active{&first, &urgent};
     first.state = "RUNNING";
-    CHECK(work_point::move_turn(first, active, false)); // Новая заявка ещё ждёт робота.
+    // Пока новая заявка ждёт робота, она не участвует в выборе въезда.
+    CHECK_FALSE(work_point::first_move(first, 0, active).contested);
     urgent.state = "ASSIGNED";
-    CHECK_FALSE(work_point::move_turn(first, active, false));
-    CHECK(work_point::move_turn(first, active, true));
+    CHECK(work_point::first_move(first, 0, active).first == &urgent);
+    const auto issued = [&](const Mission& mission, std::size_t) -> work_point::QueuePosition {
+        return {.issued = &mission == &first};
+    };
+    CHECK(work_point::first_move(urgent, 0, active, issued).first == &first);
     urgent.map_id = "another-map";
-    CHECK(work_point::move_turn(first, active, false));
+    CHECK(work_point::first_move(first, 0, active).first == &first);
+}
+
+TEST_CASE("A later mission can reach a shared point first", "[work-point][work-point-arrival]") {
+    auto early = job("early", 10);
+    auto late = job("late", 20);
+    early.priority = 2;
+    late.steps.push_back({"Y"});
+    late.step_states.resize(2);
+    early.state = late.state = "RUNNING";
+    early.current_step = late.current_step = 0;
+    const std::array active{&early, &late};
+    work_point::ApproachArrival early_arrival, late_arrival;
+    constexpr traffic::GrantWait::Position approach{0, 1, 3};
+    constexpr std::uint64_t epoch = 5;
+    bool early_issued = false;
+    const auto position = [&](const Mission& mission, std::size_t step) -> work_point::QueuePosition {
+        if (step != 0) return {};
+        if (&mission == &early) return {early_issued, early_arrival.at(approach, epoch)};
+        return {false, late_arrival.at(approach, epoch)};
+    };
+
+    // Два робота могут подъезжать. Общий въезд ждёт подтверждённой остановки.
+    const auto initial = work_point::first_move(early, 0, active, position);
+    CHECK(initial.contested);
+    CHECK_FALSE(initial.allows_entry(early, false));
+    late_arrival.observe(approach, epoch, 1000);
+    early_arrival.observe(approach, epoch, 1200);
+    late_arrival.observe(approach, epoch, 1300);
+    const auto winner = work_point::first_move(early, 0, active, position);
+    CHECK(winner.allows_entry(late, true));
+    CHECK_FALSE(winner.allows_entry(early, true));
+
+    // Уже выданный въезд сохраняется и при более раннем прибытии другого робота.
+    early_issued = true;
+    CHECK(work_point::first_move(late, 0, active, position).first == &early);
+
+    // При следующем шаге двухшаговой миссии очередь по старой цели уже свободна.
+    early_issued = false;
+    late.current_step = 1;
+    CHECK(work_point::first_move(early, 0, active, position).allows_entry(early, false));
+    late.current_step = 0;
+    late.steps[0].actions.push_back({{"actionType", "wait"}});
+    CHECK_FALSE(work_point::first_move(early, 0, active, position).contested);
+}
+
+TEST_CASE("An arrival belongs to a final approach and one confirmed attempt", "[work-point][work-point-arrival]") {
+    Graph graph;
+    graph.nodes = {{"far"}, {"first-junction"}, {"wait"}, {"entrance"}, {"goal"}, {"side-a"}, {"side-b"}};
+    for (std::uint32_t node = 0; node < graph.nodes.size(); ++node) {
+        graph.node_index.emplace(graph.nodes[node].id, node);
+    }
+    const auto road = [&](std::uint32_t from, std::uint32_t to) {
+        graph.edges.push_back({std::to_string(graph.edges.size()), from, to, 1});
+        graph.edges.push_back({std::to_string(graph.edges.size()), to, from, 1});
+    };
+    road(0, 1);
+    road(1, 2);
+    road(1, 5);
+    road(2, 3);
+    road(3, 4);
+    road(3, 6);
+    const traffic::GrantWindow window(graph, 1);
+    const std::array<std::string, 5> tail{"far", "first-junction", "wait", "entrance", "goal"};
+
+    // До отдельного перекрёстка ещё надо доехать. Из wait начинается въезд к цели.
+    CHECK_FALSE(work_point::final_approach(graph, window, tail));
+    CHECK(work_point::final_approach(graph, window, std::span(tail).subspan(2)));
+
+    work_point::ApproachArrival arrival;
+    constexpr traffic::GrantWait::Position first{0, 1, 2};
+    constexpr traffic::GrantWait::Position retried{0, 2, 2};
+    arrival.observe(first, 1, 1000);
+    arrival.observe(first, 1, 1100);
+    CHECK(arrival.at(first, 1) == 1000);
+    CHECK_FALSE(arrival.at(first, 2));
+    CHECK_FALSE(arrival.at(retried, 1));
+    arrival.observe(retried, 2, 1500);
+    CHECK(arrival.at(retried, 2) == 1500);
+    arrival.reset();
+    CHECK_FALSE(arrival.at(retried, 2));
 }
 
 TEST_CASE("A parked robot can serve a new visit after the previous queue", "[work-point]") {
@@ -271,13 +355,13 @@ TEST_CASE("A shared work point admits the first visit if the stopped robots leav
     auto peer_c = job("peer-c", 30);
     lead.state = peer_b.state = peer_c.state = "RUNNING";
     const std::array active{&lead, &peer_b, &peer_c};
-    REQUIRE(work_point::move_turn(lead, active, false));
-    CHECK_FALSE(work_point::move_turn(peer_b, active, false));
-    CHECK_FALSE(work_point::move_turn(peer_c, active, false));
+    REQUIRE(work_point::first_move(lead, 0, active).first == &lead);
+    CHECK(work_point::first_move(peer_b, 0, active).first == &lead);
+    CHECK(work_point::first_move(peer_c, 0, active).first == &lead);
 
     const std::array waiters{
-        traffic::ParkingContinuation{wait_b, point, work_point::same_move_queue(lead, peer_b)},
-        traffic::ParkingContinuation{wait_c, point, work_point::same_move_queue(lead, peer_c)}};
+        traffic::ParkingContinuation{wait_b, point, work_point::same_move_queue(lead, 0, peer_b)},
+        traffic::ParkingContinuation{wait_c, point, work_point::same_move_queue(lead, 0, peer_c)}};
     CHECK_FALSE(traffic::parking_blocks_exit(router, point, {}, waiters));
 
     const std::array goals{point};

@@ -20,6 +20,7 @@
 
 #include "maps/MapStore.hpp"
 #include "missions/MissionStore.hpp"
+#include "missions/WorkPoint.hpp"
 #include "missions/RouteParts.hpp"
 #include "missions/RecoveryAssessment.hpp"
 #include "missions/ExecutionRecovery.hpp"
@@ -147,7 +148,13 @@ private:
         std::vector<fms::v1::MoveProgress> progress;
         traffic::GrantWait grant_wait;
         traffic::GrantBlockWindow grant_block;
+        work_point::ApproachArrival point_arrival;
         std::string stop_wait_reason;
+
+        traffic::GrantWait::Position boundary_position(std::size_t step) const {
+            const auto attempt = step < step_attempts.size() ? step_attempts[step] : 0;
+            return {step, attempt, progress.at(step).last_node_index()};
+        }
     };
     struct GrantCandidate {
         Mission* mission;
@@ -295,6 +302,12 @@ private:
                                  const fms::dispatch::v1::ExtendMissionRequest* extension = nullptr);
     bool stop_admitted(const Mission& mission, Plan& plan, std::size_t step,
                        std::uint32_t position, bool finishes_step, bool log_denial = true);
+    const fms::v1::RobotStatus* confirmed_boundary(const Mission& mission, const Plan& plan,
+                                                  std::size_t step, const Graph& graph) const;
+    void observe_point_arrival(const Mission& mission, Plan& plan, std::size_t step) const;
+    work_point::QueuePosition point_queue_position(const Mission& mission, std::size_t step) const;
+    work_point::QueueChoice point_queue(const Mission& mission, std::size_t step,
+                                        std::span<Mission* const> active) const;
     bool point_entry(const Mission& mission, const Plan& plan, std::size_t step, bool issued);
     std::optional<routing::Route> point_departure_path(const Graph& graph, std::uint32_t from, const std::string& robot,
         std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
