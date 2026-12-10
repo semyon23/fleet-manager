@@ -35,6 +35,10 @@ bool load_fits(const Mission& mission, const fms::v1::RobotStatus& robot);
 bool approach_cleared(const traffic::GrantWindow& window, std::span<const std::uint32_t> arrivals,
                       std::optional<std::uint32_t> actual, std::span<const std::uint32_t> held);
 
+// Физические цели оставшихся шагов других миссий, включая заявки в очереди.
+std::vector<std::uint32_t> remaining_arrival_nodes(const Graph& graph, std::span<Mission* const> active,
+                                                  std::string_view departing_robot);
+
 // Путь до ближайшего места по времени маршрута. Резервы и цели остаются
 // доступны очереди, если поставить робота в выбранную точку.
 std::optional<routing::Route> departure(

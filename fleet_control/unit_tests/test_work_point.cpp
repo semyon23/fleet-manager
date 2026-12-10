@@ -167,6 +167,81 @@ TEST_CASE("A departure uses the nearest free parking spot while preserving the e
     CHECK(work_point::approach_cleared(window, arrivals, near, {}));
 }
 
+TEST_CASE("A departure leaves parking clear of later mission goals", "[work-point][work-point-parking]") {
+    constexpr std::uint32_t point = 0, entrance = 1, first = 2, next = 3, parking = 4;
+    Graph graph;
+    graph.map_id = "warehouse";
+    graph.nodes = {{"work"}, {"entrance"}, {"first-step"}, {"later-step"}, {"parking"}};
+    for (std::uint32_t node = 0; node < graph.nodes.size(); ++node) {
+        graph.node_index.emplace(graph.nodes[node].id, node);
+    }
+    const auto road = [&](std::uint32_t from, std::uint32_t to, double meters) {
+        graph.edges.push_back({std::to_string(graph.edges.size()), from, to, meters});
+        graph.edges.push_back({std::to_string(graph.edges.size()), to, from, meters});
+    };
+    road(point, entrance, 1);
+    road(entrance, first, 1);
+    road(entrance, next, 1);
+    road(entrance, parking, 3);
+    routing::Router router(graph, 1);
+    traffic::GrantWindow window(graph, 1);
+
+    // Как в заезде v10, заявка ждёт робота, а ближайшая стоянка нужна её второму шагу.
+    auto queued = job("queued", 10);
+    queued.steps = {{"first-step"}, {"later-step"}};
+    queued.step_states.resize(queued.steps.size());
+    const std::array active{&queued};
+    const std::array first_step_only{first};
+    const auto old_choice = work_point::departure(graph, router, window, point, {}, first_step_only, {});
+    REQUIRE(old_choice);
+    CHECK(old_choice->nodes.back() == next);
+
+    const auto goals = work_point::remaining_arrival_nodes(graph, active, "departing");
+    const auto path = work_point::departure(graph, router, window, point, {}, goals, {});
+    REQUIRE(path);
+    CHECK(path->nodes.back() == parking);
+
+    // Когда другая стоянка занята, робот ждёт свободного места для отъезда.
+    const std::array occupied{parking};
+    CHECK_FALSE(work_point::departure(graph, router, window, point, occupied, goals, {}));
+}
+
+TEST_CASE("Parking protects physical arrivals of unfinished steps", "[work-point][work-point-parking]") {
+    Graph graph;
+    graph.map_id = "warehouse";
+    graph.nodes = {{"first-step"}, {"dock-left"}, {"dock-right"}};
+    graph.nodes.push_back({.id = "dock", .station = true, .interaction_nodes = {1, 2}});
+    graph.node_index = {{"first-step", 0}, {"dock-left", 1}, {"dock-right", 2}, {"dock", 3}};
+
+    auto running = job("running", 10);
+    running.steps = {{"first-step"}, {"dock"}};
+    running.step_states.resize(running.steps.size());
+    running.step_states.front().state = "COMPLETED";
+    running.state = "RUNNING";
+    running.current_step = 1;
+    auto foreign = job("foreign", 20);
+    foreign.steps.front().node_id = "first-step";
+    foreign.map_id = "another-map";
+    auto finished = job("finished", 30);
+    finished.steps.front().node_id = "first-step";
+    finished.state = "COMPLETED";
+    auto own = job("own", 40);
+    own.steps.front().node_id = "first-step";
+    own.robot_id = "departing";
+    const std::array active{&running, &foreign, &finished, &own};
+
+    // Для станции учитываем реальные точки подъезда. Пройденный шаг освобождён.
+    const std::vector<std::uint32_t> dock_arrivals{1, 2};
+    CHECK(work_point::remaining_arrival_nodes(graph, active, "departing") == dock_arrivals);
+
+    // Если отмена началась на первом шаге, сохраняем его цель до подтверждения.
+    running.state = "CANCELING";
+    running.current_step = 0;
+    running.step_states.front().state = "RUNNING";
+    const std::vector<std::uint32_t> current_goal{0};
+    CHECK(work_point::remaining_arrival_nodes(graph, active, "departing") == current_goal);
+}
+
 TEST_CASE("A shared work point admits the first visit if the stopped robots leave a departure",
           "[work-point][work-point-queue-exit]") {
     constexpr std::uint32_t point = 0, entrance = 1, first = 2, wait_b = 3, wait_c = 4;

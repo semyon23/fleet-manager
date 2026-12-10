@@ -170,16 +170,13 @@ std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& g
         if (base.terminal_parking) parked.push_back(base.nodes.back());
     }
 
-    std::vector<std::uint32_t> goals;
+    // Эти узлы исключаются из стоянок. Проезд по ним проверяется по резервам.
+    const auto goals = work_point::remaining_arrival_nodes(graph, active, robot);
     std::vector<traffic::ParkingContinuation> continuations;
     for (const auto* mission : active) {
         if (mission->map_id != graph.map_id || mission->robot_id == robot) continue;
         const auto step = static_cast<std::size_t>(mission->current_step.value_or(0));
         if (step >= mission->steps.size()) continue;
-        if (const auto goal = graph.find_node(mission->steps[step].node_id)) {
-            const auto arrivals = graph.arrival_nodes(*goal);
-            goals.insert(goals.end(), arrivals.begin(), arrivals.end());
-        }
         const auto plan = plans_.find(mission->id);
         const auto held = traffic_routes_.find(mission->robot_id);
         if (plan == plans_.end() || held == traffic_routes_.end() || plan->second.traffic_version != graph.version ||
@@ -197,6 +194,7 @@ std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& g
 }
 
 std::optional<Mission> MissionRunner::point_departure() {
+    const bool was_waiting = waiting_for_point_departure_;
     waiting_for_point_departure_ = false;
     if (!traffic_ready()) return {};
     const auto active = missions_.active();
@@ -247,6 +245,10 @@ std::optional<Mission> MissionRunner::point_departure() {
 
         const auto path = point_departure_path(*graph, *from, robot.robot_id, active, occupants);
         if (!path) {
+            if (!was_waiting && !waiting_for_point_departure_) {
+                spdlog::info("[traffic] robot {} waits for a free parking spot to clear work point {}",
+                             robot.robot_id, robot.last_node_id);
+            }
             waiting_for_point_departure_ = true;
             continue;
         }

@@ -146,6 +146,26 @@ bool approach_cleared(const traffic::GrantWindow& window, std::span<const std::u
     return (!actual || !entrance(*actual)) && std::ranges::none_of(held, entrance);
 }
 
+std::vector<std::uint32_t> remaining_arrival_nodes(const Graph& graph, std::span<Mission* const> active,
+                                                  std::string_view departing_robot) {
+    std::vector<std::uint32_t> goals;
+    for (const auto* mission : active) {
+        if (mission->map_id != graph.map_id || mission->robot_id == departing_robot || mission->finished()) continue;
+        // У ожидающей назначения миссии текущий шаг ещё не установлен.
+        const auto first = static_cast<std::size_t>(mission->current_step.value_or(0));
+        if (first >= mission->steps.size()) continue;
+        // При отмене робот ещё может двигаться к цели текущего шага.
+        const auto end = mission->state == "CANCELING" ? first + 1 : mission->steps.size();
+        for (auto step = first; step < end; ++step) {
+            const auto goal = graph.find_node(mission->steps[step].node_id);
+            if (!goal) continue;
+            const auto arrivals = graph.arrival_nodes(*goal);
+            goals.insert(goals.end(), arrivals.begin(), arrivals.end());
+        }
+    }
+    return goals;
+}
+
 std::optional<routing::Route> departure(
     const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
     std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
