@@ -175,7 +175,9 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         const auto pending = extensions_.find(peer->id);
         const auto* command = pending == extensions_.end() ? nullptr : &pending->second.request();
         const bool finishes_other_step = reaches_step_end(other_plan, other_step, other_base, command);
-        if (access && !finishes_other_step && other_step < other_plan.routes.size() &&
+        // Для промежуточного визита нужен выезд и из сквозной точки.
+        if (finishes_step && (!parking || access) && !finishes_other_step &&
+            other_step < other_plan.routes.size() &&
             !other_plan.routes[other_step].empty() &&
             other_plan.routes[other_step].back() == graph->nodes[position].id) {
             // Ранее выбранная парковка может уже ждать ACK журнала. Этот
@@ -211,21 +213,34 @@ bool MissionRunner::stop_admitted(const Mission& mission, Plan& plan, std::size_
         owners.push_back(peer);
     }
     if (shared_visit) {
-        // Учитываем ещё не пройденные части base и стоящих роботов.
-        // У каждого выданного ребра оба узла есть в этом остатке.
-        auto occupied = parked;
-        for (const auto& [robot, route] : traffic_routes_) {
-            if (robot == mission.robot_id || route.map != graph->map_id) continue;
-            if (route.version != graph->version || route.reached >= route.nodes.size()) {
-                return deny(std::format("service visit at {} waits for a verified base of robot {}",
-                                        graph->nodes[position].id, robot));
-            }
-            const auto remaining = std::span(route.nodes).subspan(route.reached);
-            occupied.insert(occupied.end(), remaining.begin(), remaining.end());
-        }
-        if (!traffic::service_departure_clear(*graph, position, *access, plan.routes[next], occupied)) {
+        const auto unavailable = [&] {
             return deny(std::format("service visit at {} waits for a clear departure", graph->nodes[position].id));
+        };
+        const auto& nodes = plan.routes[next];
+        if (next >= mission.steps.size() || next >= plan.edges.size() ||
+            nodes.size() < 2 || nodes.front() != graph->nodes[position].id ||
+            plan.edges[next].size() != nodes.size() - 1) return unavailable();
+
+        traffic::ProtectedRoute departure{
+            mission.robot_id, std::format("{}/{}/s{}", mission.id, journal_attempt(mission.id), next),
+            graph->map_id, graph->version, {}, {}, 0
+        };
+        departure.nodes.reserve(nodes.size());
+        departure.edges.reserve(plan.edges[next].size());
+        for (const auto& id : nodes) {
+            const auto node = graph->find_node(id);
+            if (!node) return unavailable();
+            departure.nodes.push_back(*node);
         }
+        for (const auto& id : plan.edges[next]) {
+            const auto edge = graph->edge_index.find(id);
+            if (edge == graph->edge_index.end()) return unavailable();
+            departure.edges.push_back(edge->second);
+        }
+        // Здесь проверяем возможность выезда. Выдача начнётся на следующем шаге.
+        const bool allow_detour = can_replan_actions(mission.steps[next].actions);
+        if (!traffic::service_departure_route(*graph, *router, departure, access, occupants,
+                                              traffic_routes_, allow_detour)) return unavailable();
     }
     if (const auto blocked = traffic::parking_blocks_exit(*router, position, parked, continuations)) {
         const auto& continuation = continuations[*blocked];

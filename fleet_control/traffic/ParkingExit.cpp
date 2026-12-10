@@ -1,7 +1,10 @@
 #include "ParkingExit.hpp"
+#include "traffic/FixedRouteGate.hpp"
 
 #include <algorithm>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace traffic {
 
@@ -27,6 +30,43 @@ bool service_departure_clear(const Graph& graph, std::uint32_t stop, std::uint32
         const auto node = graph.find_node(id);
         return node && !blocked.contains(*node);
     });
+}
+
+std::optional<routing::Route> service_departure_route(
+    const Graph& graph, routing::Router& router, const ProtectedRoute& planned,
+    std::optional<std::uint32_t> access, std::span<const TrafficOccupant> occupants,
+    const std::map<std::string, ProtectedRoute>& held, bool allow_detour) {
+    if (planned.nodes.size() < 2 || planned.reached != 0 ||
+        planned.map != graph.map_id || planned.version != graph.version) return {};
+    const auto stop = planned.nodes.front();
+    const auto goal = planned.nodes.back();
+    // У кармана нужно освободить точку вместе с её единственным подъездом.
+    if (goal == stop || access == goal) return {};
+
+    std::vector<ProtectedRoute> projected;
+    projected.reserve(held.size() + 1);
+    for (const auto& [robot, route] : held) {
+        if (robot == planned.robot || route.map != graph.map_id) continue;
+        if (route.version != graph.version || route.reached >= route.nodes.size()) return {};
+        projected.push_back(route);
+    }
+    // Собственный подъезд к этому моменту пройден. Соседи держат свои base.
+    projected.push_back({planned.robot, planned.key, graph.map_id, graph.version, {stop}, {}, 0});
+
+    // Штатный допуск проверит занятые узлы, проезды и габариты.
+    // Для въезда в общую точку нужен путь целиком до цели продолжения.
+    auto result = FixedRouteGate{}.plan_extension(graph, occupants, projected, planned,
+        [](std::uint32_t) { return false; }, allow_detour ? &router : nullptr);
+    if (!result.granted) return {};
+    const auto& nodes = result.detour ? result.detour->nodes : planned.nodes;
+    if (result.released_nodes != nodes.size()) return {};
+    if (access && (nodes.size() < 3 || nodes[1] != *access ||
+        std::ranges::any_of(std::span(nodes).subspan(2), [&](auto node) {
+            return node == stop || node == *access;
+        }))) return {};
+
+    if (result.detour) return std::move(result.detour);
+    return routing::Route{planned.nodes, planned.edges, router.path_seconds(planned.edges)};
 }
 
 std::optional<std::size_t> parking_blocks_exit(

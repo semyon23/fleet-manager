@@ -297,6 +297,7 @@ private:
         const IntersectionProposal& proposal, const WaitingGoals& waiting_goals,
         std::span<const traffic::TrafficOccupant> occupants, std::span<const traffic::ProtectedRoute> held);
     bool reserved_route_clear(const Graph& graph, const traffic::ProtectedRoute& base) const;
+    static bool can_replan_actions(const nlohmann::json& actions);
     static std::size_t next_moving_step(const Plan& plan, std::size_t step);
     static bool reaches_step_end(const Plan& plan, std::size_t step, const traffic::ProtectedRoute& base,
                                  const fms::dispatch::v1::ExtendMissionRequest* extension = nullptr);

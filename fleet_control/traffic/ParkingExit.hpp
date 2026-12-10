@@ -4,11 +4,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 
 namespace traffic {
+
+struct ProtectedRoute;
+struct TrafficOccupant;
 
 struct ParkingContinuation {
     std::uint32_t from;  // Узел, откуда робот продолжит текущую миссию.
@@ -23,6 +27,12 @@ bool parking_exit_available(routing::Router& router, const ParkingContinuation& 
 // После действия этот маршрут должен освободить точку и её единственный подъезд.
 bool service_departure_clear(const Graph& graph, std::uint32_t stop, std::uint32_t access,
                              std::span<const std::string> departure, std::span<const std::uint32_t> occupied);
+
+// Проверка выезда на снимке, где сам робот уже прибыл в общую точку.
+std::optional<routing::Route> service_departure_route(
+    const Graph& graph, routing::Router& router, const ProtectedRoute& planned,
+    std::optional<std::uint32_t> access, std::span<const TrafficOccupant> occupants,
+    const std::map<std::string, ProtectedRoute>& held, bool allow_detour);
 
 // Возвращает индекс первой миссии, которой предполагаемая стоянка закрывает
 // последний путь. Сравниваем два снимка: текущие стоянки и те же стоянки + parking.

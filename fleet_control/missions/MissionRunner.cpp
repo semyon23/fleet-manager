@@ -125,16 +125,6 @@ fms1::Action to_action(const json& item) {
     return action;
 }
 
-bool can_replan_actions(const json& actions) {
-    // Control кладёт действия только на конечный узел. Dispatch сверяет
-    // это с фактическим заказом перед изменением его horizon.
-    return std::ranges::all_of(actions, [](const json& action) {
-        const auto type = action.find("actionType");
-        return type != action.end() && type->is_string() &&
-               fms::move_tail::is_load_action(type->get_ref<const std::string&>());
-    });
-}
-
 // Исходный маршрут и объезд используют одинаковые координаты, скорость и цель.
 fms1::RouteNode route_node(const Graph& graph, std::uint32_t index, bool goal) {
     const auto& node = graph.nodes[index];
@@ -155,6 +145,16 @@ fms1::RouteEdge route_edge(const GraphEdge& edge) {
 }
 
 }  // namespace
+
+bool MissionRunner::can_replan_actions(const json& actions) {
+    // Control кладёт действия только на конечный узел. Dispatch сверяет
+    // это с фактическим заказом перед изменением его horizon.
+    return std::ranges::all_of(actions, [](const json& action) {
+        const auto type = action.find("actionType");
+        return type != action.end() && type->is_string() &&
+               fms::move_tail::is_load_action(type->get_ref<const std::string&>());
+    });
+}
 
 MissionRunner::MissionRunner(asio::io_context& io_context, Services& services, MissionStore& missions, MapStore& maps)
     : io_context_(io_context),

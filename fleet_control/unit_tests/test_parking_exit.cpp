@@ -1,9 +1,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
+#include <map>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "traffic/FixedRouteGate.hpp"
 #include "traffic/GrantWindow.hpp"
 #include "traffic/ParkingExit.hpp"
 
@@ -140,4 +144,76 @@ TEST_CASE("A shared service visit requires its planned departure to clear the ac
 
     const std::array<std::string, 4> reentry{"P", "J", "X", "J"};
     CHECK_FALSE(traffic::service_departure_clear(graph, 0, 1, reentry, {}));
+}
+
+TEST_CASE("A shared visit can use a free departure around a blocked route", "[service-departure]") {
+    using namespace traffic;
+    enum Node : std::uint32_t { Pocket, Junction, Approach, Busy, Goal, Side, Body };
+    enum Edge : std::uint32_t { Arrive, Enter, Leave, Direct, ToGoal, Back, Bypass, ToApproach };
+    Graph graph{.map_id = "test", .version = 1};
+    graph.nodes = {{"P", 0, -5}, {"J", 0, 0}, {"A", -6, 0}, {"X", 6, 0},
+                   {"G", 0, 9}, {"S", -6, 4}, {"B", -3, 0.05}};
+    for (std::uint32_t i = 0; i < graph.nodes.size(); ++i)
+        graph.node_index.emplace(graph.nodes[i].id, i);
+    graph.edges = {{"AJ", Approach, Junction, 6}, {"JP", Junction, Pocket, 5},
+                   {"PJ", Pocket, Junction, 5}, {"JX", Junction, Busy, 6},
+                   {"XG", Busy, Goal, 11}, {"JA", Junction, Approach, 6},
+                   {"AG", Approach, Goal, 11}, {"SA", Side, Approach, 4}};
+    std::vector<TrafficOccupant> fleet{{"visit", "test", "A", true, true, 0.3},
+                                      {"park", "test", "X", true, false, 0.3}};
+    std::map<std::string, ProtectedRoute> held{
+        {"visit", {"visit", "visit/0/s0", "test", 1, {Approach, Junction, Pocket}, {Arrive, Enter}, 0}}
+    };
+    ProtectedRoute planned{"visit", "visit/0/s1", "test", 1,
+                           {Pocket, Junction, Busy, Goal}, {Leave, Direct, ToGoal}, 0};
+    std::optional<std::uint32_t> access = Junction;
+    bool allow_detour = true;
+    std::vector<std::uint32_t> expected{Pocket, Junction, Approach, Goal};
+
+    SECTION("arrival releases the visitor's old approach") {
+        // X занят. Когда visitor доедет до P, через A можно вернуться на свободную ветку.
+    }
+    SECTION("use the planned route when it is open") {
+        fleet[1].node = "S";
+        expected = planned.nodes;
+    }
+    SECTION("a through point can use another exit") {
+        graph.edges.push_back({"PA", Pocket, Approach, 8});
+        access.reset();
+        expected = {Pocket, Approach, Goal};
+    }
+    SECTION("a reserved approach remains protected") {
+        fleet[0].node = "J";
+        held.at("visit").reached = 1;
+        fleet.push_back({"peer", "test", "S", false, true, 0.3});
+        held.emplace("peer", ProtectedRoute{"peer", "peer/0/s0", "test", 1,
+                                            {Side, Approach}, {ToApproach}, 0});
+        expected.clear();
+    }
+    SECTION("a body beside the bypass can close it") {
+        fleet.push_back({"near", "test", "B", true, false, 0.3});
+        expected.clear();
+    }
+    SECTION("the reverse road must be traversable") {
+        graph.edges[Back].max_speed = 0.0;
+        expected.clear();
+    }
+    SECTION("a step with a fixed route needs that route to be clear") {
+        allow_detour = false;
+        expected.clear();
+    }
+    SECTION("stopping at the entrance leaves the pocket obstructed") {
+        planned.nodes = {Pocket, Junction};
+        planned.edges = {Leave};
+        expected.clear();
+    }
+
+    routing::Router router(graph, 1.0);
+    const auto departure = service_departure_route(graph, router, planned, access, fleet, held, allow_detour);
+    if (expected.empty()) {
+        CHECK_FALSE(departure);
+    } else {
+        REQUIRE(departure);
+        CHECK(departure->nodes == expected);
+    }
 }
