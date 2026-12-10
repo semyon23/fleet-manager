@@ -1741,22 +1741,16 @@ traffic::TrafficPassages MissionRunner::traffic_passages(std::span<Mission* cons
         if (peer->state == "QUEUED" || is_next(peer->id)) continue;
         const auto& plan = plans_.at(peer->id);
         const auto step = static_cast<std::size_t>(peer->current_step.value_or(0));
-        for (auto i = step; i < plan.routes.size(); ++i) {
-            // За погрузкой пока нет готового движения. Текущая base и
-            // занятая точка по-прежнему учитываются в жёстких резервах.
-            if (i > step && !peer->steps.at(i - 1).actions.empty()) break;
-            const auto& nodes = plan.routes[i];
-            const std::size_t from = i == step ? plan.progress[i].last_node_index() : 0;
-            // Заменить можно только невыданные узлы действующего шага.
-            const auto retained = i == step ? plan.progress[i].released_nodes() : nodes.size();
-            for (auto index = from; index < nodes.size(); ++index) {
-                const auto part = index < retained ? Part::Retained : Part::UnreleasedTail;
-                traffic::TrafficPassages::Direction direction{};
-                if (part == Part::UnreleasedTail && peer->state == "RUNNING" &&
-                    plan.status_instance == mission_stream_instance_ && index && index + 1 < nodes.size())
-                    direction = {nodes[index - 1], nodes[index + 1]};
-                passages.add(peer->map_id, nodes[index], peer->robot_id, part, direction);
-            }
+        if (step < plan.routes.size()) {
+            const auto& progress = plan.progress[step];
+            passages.add_active_step(peer->map_id, peer->robot_id, plan.routes, {
+                .step = step,
+                .reached = progress.last_node_index(),
+                .released = progress.released_nodes(),
+                // Направление для попутной выдачи берём из текущего подключения.
+                .use_tail_directions = peer->state == "RUNNING" &&
+                    plan.status_instance == mission_stream_instance_
+            });
         }
         // До подтверждения учитываем и возможный остаток уже выбранной замены.
         const auto extension = extensions_.find(peer->id);

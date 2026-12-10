@@ -2,9 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <map>
+#include <span>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace traffic {
 
@@ -18,6 +22,31 @@ public:
         std::string_view to;
         bool operator==(const Direction&) const = default;
     };
+
+    struct StepProgress {
+        std::size_t step;
+        std::size_t reached;
+        std::size_t released;
+        bool use_tail_directions;
+    };
+
+    void add_active_step(std::string_view map, std::string_view robot,
+                         std::span<const std::vector<std::string>> routes, StepProgress progress) {
+        if (progress.step >= routes.size()) return;
+
+        // Места ожидания проверяем по маршруту уже начатого шага.
+        // Следующий шаг получит свои заявки, когда станет текущим.
+        const auto& nodes = routes[progress.step];
+        for (auto index = progress.reached; index < nodes.size(); ++index) {
+            const auto part = index < progress.released ? Part::Retained : Part::UnreleasedTail;
+            Direction direction{};
+            if (part == Part::UnreleasedTail && progress.use_tail_directions &&
+                index > 0 && index + 1 < nodes.size()) {
+                direction = {nodes[index - 1], nodes[index + 1]};
+            }
+            add(map, nodes[index], robot, part, direction);
+        }
+    }
 
     void add(std::string_view map, std::string_view node, std::string_view robot, Part part,
              Direction direction = {}) {

@@ -344,6 +344,66 @@ TEST_CASE("First movement respects a parked robot and the installed base", "[fir
     }
 }
 
+TEST_CASE("Future steps leave the current approaches available", "[future-step-approach]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"B"}, {"C"}, {"P"}, {"Q"}, {"R"}, {"X"}, {"D"}, {"E"}, {"F"}};
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i) g.node_index.emplace(g.nodes[i].id, i);
+    g.edges = {{"AP", 0, 3, 1}, {"PX", 3, 6, 1}, {"XD", 6, 7, 1},
+               {"BQ", 1, 4, 1}, {"QX", 4, 6, 1}, {"XE", 6, 8, 1},
+               {"CR", 2, 5, 1}, {"RX", 5, 6, 1}, {"XF", 6, 9, 1},
+               {"DX", 7, 6, 1}, {"XQ", 6, 4, 1}, {"QB", 4, 1, 1},
+               {"EX", 8, 6, 1}, {"XR", 6, 5, 1}, {"RC", 5, 2, 1},
+               {"FX", 9, 6, 1}, {"XP", 6, 3, 1}, {"PA", 3, 0, 1}};
+
+    // У каждого робота свой подход к X. Второй шаг каждого проходит
+    // через место ожидания соседа, замыкая цикл P → Q → R → P.
+    const std::array<std::vector<std::vector<std::string>>, 3> paths{{
+        {{"A", "P", "X", "D"}, {"D", "X", "Q", "B"}},
+        {{"B", "Q", "X", "E"}, {"E", "X", "R", "C"}},
+        {{"C", "R", "X", "F"}, {"F", "X", "P", "A"}}
+    }};
+    const std::array wanted{
+        ProtectedRoute{"A", "A/s0", "test", 1, {0, 3, 6, 7}, {0, 1, 2}, 0},
+        ProtectedRoute{"B", "B/s0", "test", 1, {1, 4, 6, 8}, {3, 4, 5}, 0},
+        ProtectedRoute{"C", "C/s0", "test", 1, {2, 5, 6, 9}, {6, 7, 8}, 0}
+    };
+    const std::array held{route("A", 0), route("B", 1), route("C", 2)};
+    std::vector<TrafficOccupant> fleet{{"A", "test", "A", true, true},
+                                      {"B", "test", "B", true, true},
+                                      {"C", "test", "C", true, true}};
+    TrafficPassages passages;
+    for (std::size_t i = 0; i < paths.size(); ++i)
+        passages.add_active_step(g.map_id, wanted[i].robot, paths[i], {0, 0, 1, true});
+
+    const GrantWindow window(g, 1.0);
+    const auto grant = [&](const ProtectedRoute& request) {
+        return FixedRouteGate{}.plan_extension(g, fleet, held, request,
+            [&](auto node) { return passages.can_wait(g.map_id, g.nodes[node].id, request.robot); },
+            nullptr, nullptr, false, &window, true);
+    };
+    for (const auto& request : wanted) {
+        const auto result = grant(request);
+        CHECK(result.granted);
+        CHECK(result.first_approach);
+        CHECK(result.released_nodes == 2); // Старт и подход. X остаётся в horizon.
+    }
+    CHECK_FALSE(passages.can_wait(g.map_id, "X", "A"));
+
+    // C начал второй шаг и дошёл до X. Пройденный F из проверки выпадает.
+    TrafficPassages next;
+    next.add_active_step(g.map_id, "C", paths[2], {1, 1, 2, true});
+    CHECK(next.can_wait(g.map_id, "F", "A"));
+    CHECK_FALSE(next.can_wait(g.map_id, "X", "A", "C"));
+    CHECK_FALSE(next.can_wait(g.map_id, "P", "A"));
+    CHECK(next.can_wait_following(g.map_id, "P", "A", {"X", "A"}));
+
+    // Физическая занятость P по-прежнему закрывает его для A.
+    fleet.push_back({"parked", "test", "P", true, false});
+    CHECK_FALSE(grant(wanted[0]).granted);
+}
+
 TEST_CASE("A crossing needs an exit before the next independent junction", "[junction-passage]") {
     Graph g;
     g.nodes.resize(9);
@@ -704,7 +764,7 @@ TEST_CASE("A detour removes only the abandoned claim on the crossing exit", "[in
         passages.add("warehouse", "n005", "amr-04", Part::Retained);
         CHECK(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
     }
-    SECTION("the same robot still needs an issued node or a later step") {
+    SECTION("the same robot still holds an issued node") {
         passages.add("warehouse", "n005", "amr-01", Part::Retained);
         passages.add("warehouse", "n005", "amr-01", Part::UnreleasedTail);
         CHECK_FALSE(passages.can_wait("warehouse", "n005", "amr-04", "amr-01"));
@@ -785,7 +845,7 @@ TEST_CASE("Following uses the prefix already cleared by the leader", "[following
         passages.add("test", "X", "F", Part::UnreleasedTail, direction);
         CHECK(follow() == 0);
     }
-    SECTION("an issued or later claim from the same robot is retained") {
+    SECTION("an issued claim from the same robot is retained") {
         passages.add("test", "X", "E", Part::Retained);
         CHECK(follow() == 0);
     }
