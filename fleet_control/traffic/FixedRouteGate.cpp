@@ -67,6 +67,30 @@ std::optional<TimedChoice> timed_detour(
     return TimedChoice{std::move(route), std::chrono::milliseconds(horizon - driving)};
 }
 
+std::optional<Time> confirmed_exit_time(const ProtectedRoute& owner, const ResourceMap& resources,
+                                        std::uint32_t blocked_edge, std::uint32_t blocked_node,
+                                        const DetourTiming& timing) {
+    const auto confirmed = timing.observe(owner).confirmed_exit_edges;
+    if (!confirmed) return std::nullopt;
+
+    const auto nodes = std::span(owner.nodes).subspan(owner.reached);
+    const auto edges = std::span(owner.edges).subspan(owner.reached);
+    const auto lane = resources.lane_resource(blocked_edge);
+    std::size_t leave_after = 0;
+    // Учитываем последнее удержание, в том числе встречное ребро той же дороги.
+    // Если заблокированный узел последний в base, выезд ещё не подтверждён.
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i] == blocked_node || (i < edges.size() && resources.lane_resource(edges[i]) == lane))
+            leave_after = i + 1;
+    }
+    if (!leave_after || leave_after > confirmed || leave_after > edges.size()) return std::nullopt;
+
+    // Считаем от последнего подтверждённого узла, целыми рёбрами.
+    const auto duration = timing.planner.grant_window.remaining_time(edges.first(leave_after), {0, 1.0});
+    if (duration > DetourTiming::max_exit_wait - DetourTiming::limits.release_margin) return std::nullopt;
+    return duration + DetourTiming::limits.release_margin;
+}
+
 bool can_wait_before_crossing(std::span<const std::uint32_t> path, std::size_t blocked,
                              const ProtectedRoute& owner, const FixedRouteGate::CanWait& can_wait,
                              const GrantWindow& window, const DetourTiming& timing) {
@@ -524,14 +548,16 @@ GateResult FixedRouteGate::check_impl(
                     peer->second->key == wait->blocker_key && peer->second->reached == wait->blocker_reached;
                 // Срок относится к ожиданию этого шага. Новый заказ соседа
                 // может изменить выбор пути, но не возобновляет потраченный срок.
-                const bool expired = wait && (same_base || wait->blocker_order) && timing->tick >= wait->until;
+                const bool exit_wait = wait && wait->confirmed_exit;
+                const bool expired = wait && (same_base || wait->blocker_order || exit_wait) &&
+                    timing->tick >= wait->until;
                 std::optional<DetourObservation> current_motion;
                 const auto observe_peer = [&]() -> const DetourObservation& {
                     if (!current_motion) current_motion = timing->observe(*peer->second);
                     return *current_motion;
                 };
                 const auto keep_waiting = [&] {
-                    if (!same_base || expired) return false;
+                    if (!same_base || expired || exit_wait) return false;
                     const auto& observed = observe_peer();
                     // При воспроизведении старого журнала номер заказа мог отсутствовать.
                     return wait->blocker_order ? observed.moving_order == wait->blocker_order : observed.fresh;
@@ -550,22 +576,53 @@ GateResult FixedRouteGate::check_impl(
                 auto detour = detour_router->route(start, std::span(&goal, 1), free);
                 if (detour && !detour->edges.empty()) {
                     if (timing && !geometry_blocked) {
+                        const auto wait_for_exit = [&]() -> std::optional<GateResult> {
+                            if (expired || (wait && !exit_wait) || held_by_blocker == by_robot.end() ||
+                                (lane_blocked && node_blocked && lane_owner != node_owner)) return std::nullopt;
+                            const auto& owner = *held_by_blocker->second;
+                            const auto exit = confirmed_exit_time(owner, resources, edge, node, *timing);
+                            if (!exit) return std::nullopt;
+
+                            const auto direct = detour_router->path_seconds(std::span(wanted.edges).subspan(old_size - 1));
+                            // В длину объезда входит и обратный ход по уже пройденному участку.
+                            const auto budget_ms = std::min<double>((detour->seconds - direct) * 1'000.0,
+                                DetourTiming::max_exit_wait);
+                            if (!(*exit <= budget_ms) ||
+                                (opposed(std::span(wanted.nodes).subspan(old_size - 1)) && !opposed(detour->nodes)))
+                                return std::nullopt;
+
+                            auto comparison = std::format(
+                                "{} (wait for confirmed exit, direct {:.2f}s, release ~{:.2f}s, detour {:.2f}s)",
+                                reason, direct, *exit / 1'000.0, detour->seconds);
+                            if (i > old_size)
+                                return GateResult{true, std::move(comparison), i, {}, {}, blocker, free_nodes};
+                            // Смена узла или ревизии соседа не даёт нового срока.
+                            const auto deadline = timing->tick + std::chrono::milliseconds(static_cast<Time>(budget_ms));
+                            return wait_here({.route_key = old.key, .blocker = blocker, .blocker_key = owner.key,
+                                .blocker_reached = owner.reached, .until = wait ? std::min(deadline, wait->until) : deadline,
+                                .reason = std::move(comparison), .confirmed_exit = true});
+                        };
                         if (keep_waiting()) {
                             if (!waiting_path_opposed || opposed(detour->nodes)) return wait_here(*wait);
                             reason += queue_reason;
                         } else if (expired) {
                             reason += " (wait deadline expired)";
-                        } else if (same_base && (!wait->blocker_order || !observe_peer().moving_order)) {
+                        } else if (!exit_wait && same_base && (!wait->blocker_order || !observe_peer().moving_order)) {
                             reason += " (peer motion unconfirmed)";
-                        } else if (auto preferred = timed_detour(
-                                       graph, occupants, by_robot, ids, robot, *detour, *timing);
+                        } else if (auto preferred = exit_wait ? std::nullopt :
+                                       timed_detour(graph, occupants, by_robot, ids, robot, *detour, *timing);
                                    preferred && geometry_clear(preferred->route)) {
                             auto& route = preferred->route;
                             const auto comparison = std::format("{} (SIPP arrival {:.2f}s, free detour {:.2f}s)",
                                                                 reason, route.seconds, detour->seconds);
                             const auto conflict = guard.extend(robot, 1, route.nodes, route.edges);
-                            if (!conflict)
+                            if (!conflict) {
+                                if (route.edges == detour->edges) {
+                                    // SIPP вернул тот же свободный объезд. Проверяем короткое ожидание.
+                                    if (auto choice = wait_for_exit()) return std::move(*choice);
+                                }
                                 return {true, comparison, old_size + route.edges.size(), std::move(route)};
+                            }
 
                             const auto holder = std::ranges::find_if(by_robot, [&](const auto& entry) {
                                 return ids.at(entry.first) == conflict->owner;
@@ -597,6 +654,9 @@ GateResult FixedRouteGate::check_impl(
                                 }
                             }
                         }
+
+                        // Короткое ожидание возможно и без свежей позиции для SIPP.
+                        if (auto choice = wait_for_exit()) return std::move(*choice);
                     }
                     if (!guard.extend(robot, 1, detour->nodes, detour->edges)) {
                         return {true, std::format("{} (free detour {:.2f}s)", reason, detour->seconds),

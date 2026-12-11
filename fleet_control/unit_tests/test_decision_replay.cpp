@@ -44,8 +44,8 @@ Graph read_map(const json& header) {
     return g;
 }
 
-void replay_frame(const Graph& graph, routing::Router& router, const TimedDetourPlanner& planner,
-                  const json& frame) {
+GateResult replay_frame(const Graph& graph, routing::Router& router, const TimedDetourPlanner& planner,
+                        const json& frame, bool compare_history = true) {
     const auto wanted = frame.at("wanted").get<ProtectedRoute>();
     const auto held = frame.at("held").get<std::vector<ProtectedRoute>>();
     const auto occupants = frame.at("occupants").get<std::vector<TrafficOccupant>>();
@@ -61,12 +61,14 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
             tick + std::chrono::milliseconds(w.at("left_ms").get<std::int64_t>()), w.at("reason").get<std::string>()};
         if (w.contains("blocker_order")) wait->blocker_order = w.at("blocker_order").get<DetourOrder>();
         if (w.contains("timed_path")) w.at("timed_path").get_to(wait->timed_path);
+        wait->confirmed_exit = w.value("confirmed_exit", false);
     }
     const auto observe = [&](const ProtectedRoute& peer) {
         const auto& o = frame.at("observations").at(peer.robot);
         DetourObservation value{o.at("fresh").get<bool>(), std::nullopt};
         if (!o.at("progress").is_null()) value.progress = o.at("progress").get<ForecastProgress>();
         if (o.contains("moving_order")) value.moving_order = o.at("moving_order").get<DetourOrder>();
+        value.confirmed_exit_edges = o.value("confirmed_exit_edges", std::size_t{0});
         return value;
     };
     const auto can_wait = [&](std::uint32_t node) {
@@ -95,6 +97,8 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
         frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(),
         &planner.grant_window, frame.value("stage_first_base", false), follow,
         frame.value("recheck_clear_tail", frame.value("recheck_departure", false)));
+    // Для проверки нового решения заканчиваем до сравнения со старой выдачей.
+    if (!compare_history) return actual;
     const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
     REQUIRE(owner != held.end());
     const auto old = owner->nodes.size();
@@ -122,7 +126,7 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
 
     const bool has_window = actual.granted && actual.released_nodes > old;
     REQUIRE(has_window == frame.contains("window_edges"));
-    if (!has_window) return;
+    if (!has_window) return actual;
     const auto nodes = actual.detour ? std::span(actual.detour->nodes) : std::span(wanted.nodes).subspan(old - 1);
     const auto edges = actual.detour ? std::span(actual.detour->edges) : std::span(wanted.edges).subspan(old - 1);
     const bool at_entry = opposing_entry || clearance ||
@@ -182,6 +186,7 @@ void replay_frame(const Graph& graph, routing::Router& router, const TimedDetour
         : planner.grant_window.limit(nodes.first(clear + 1), edges.first(clear),
                                      frame.at("remaining").get<Time>(), can_wait, stop);
     REQUIRE(result == frame.at("window_edges").get<std::size_t>());
+    return actual;
 }
 } // namespace
 
@@ -331,6 +336,39 @@ TEST_CASE("Replay a captured control decision log", "[.][decision-replay-file]")
     }
     REQUIRE(log.eof());
     REQUIRE(count > 0);
+}
+
+TEST_CASE("v10 replay compares a short wait with the recorded detour", "[short-detour-wait][short-detour-replay]") {
+    const auto file = std::filesystem::path(__FILE__).parent_path() / "fixtures/v10_short_detour_wait.json";
+    std::ifstream input(file);
+    REQUIRE(input.is_open());
+    const auto saved = json::parse(input);
+    const auto graph = read_map(saved.at("map"));
+    const auto speed = saved.at("map").at("speed").get<double>();
+    routing::Router router(graph, speed);
+    const TimedDetourPlanner planner(graph, speed);
+    REQUIRE(saved.at("cases").size() == 3);
+
+    for (const auto& test : saved.at("cases")) {
+        CAPTURE(test.at("mission"), test.at("line"));
+        const auto& frame = test.at("frame");
+        const auto outcome = replay_frame(graph, router, planner, frame, false);
+        if (test.at("wait_ms").get<Time>() > 0) {
+            // Состояние владельца уже подтверждало выезд. Движение ещё не выдаём.
+            REQUIRE(outcome.wait);
+            CHECK(outcome.wait->confirmed_exit);
+            CHECK(outcome.wait->blocker == test.at("blocker").get<std::string>());
+            CHECK(outcome.wait->until - Clock::time_point{} ==
+                  std::chrono::milliseconds(test.at("wait_ms").get<Time>()));
+            CHECK_FALSE(outcome.granted);
+            CHECK_FALSE(outcome.detour);
+        } else {
+            // Просьба продлить base сама по себе не подтверждает выезд из n085.
+            CHECK_FALSE(outcome.wait);
+            REQUIRE(outcome.detour);
+            CHECK(outcome.detour->nodes == frame.at("gate").at("detour").at("nodes").get<std::vector<std::uint32_t>>());
+        }
+    }
 }
 
 TEST_CASE("v10 stalled fleet has a physically clear way out for mission 3", "[junction-stall]") {

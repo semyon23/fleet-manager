@@ -1642,7 +1642,7 @@ traffic::DetourObservation MissionRunner::detour_observation(
     if (base.map != graph.map_id || base.version != graph.version ||
         base.reached >= base.edges.size()) return {};
     const auto* robot = traffic_availability_->live_status(base.robot, mission_stream_instance_);
-    if (!robot || !robot->driving() || !robot->localized() || !robot->has_pose() ||
+    if (!robot || !robot->localized() || !robot->has_pose() ||
         robot->pose().map_id() != graph.map_id) return {};
     const auto sample = millis(robot->last_state_at());
     if (!sample || *sample > wall_now) return {};
@@ -1669,13 +1669,19 @@ traffic::DetourObservation MissionRunner::detour_observation(
         robot->last_node_id() != graph.nodes[base.nodes[reached]].id ||
         !recovery_assessment::matches_order(*robot, mission->id, step, revision)) return {};
 
-    traffic::DetourObservation observation{age <= max_sample_age, std::nullopt,
-                                           traffic::DetourOrder{graph.version, revision}};
-    // Уже принятый state подтверждает движение, пока поток миссий догоняет
-    // последний узел. Для расчёта ETA оба потока должны совпасть.
-    if (!observation.fresh || reached != base.reached ||
+    traffic::DetourObservation observation{};
+    if (robot->driving()) {
+        observation.fresh = age <= max_sample_age;
+        observation.moving_order = traffic::DetourOrder{graph.version, revision};
+    }
+    // Учитываем только подтверждённую часть base. Свежий state может
+    // подтвердить выезд ещё до того, как робот начнёт движение.
+    if (reached != base.reached ||
         progress.last_node_index() != reached || progress.last_node_id() != robot->last_node_id() ||
         progress.waiting_for_release()) return observation;
+    if (robot->driving() || age <= traffic::DetourTiming::limits.max_sample_age)
+        observation.confirmed_exit_edges = progress.released_nodes() - reached - 1;
+    if (!observation.fresh) return observation;
 
     // Новый прогноз требует подтверждённого движения по текущему заказу.
     const auto& pose = robot->pose();
@@ -1685,7 +1691,7 @@ traffic::DetourObservation MissionRunner::detour_observation(
         {observed_at, pose.x(), pose.y(), pose.theta()}, kOnNodeTolerance);
     if (observation.progress) {
         // Локально зарезервированный хвост может быть длиннее подтверждённого base.
-        observation.progress->confirmed_edges = progress.released_nodes() - base.reached - 1;
+        observation.progress->confirmed_edges = observation.confirmed_exit_edges;
     }
     return observation;
 }

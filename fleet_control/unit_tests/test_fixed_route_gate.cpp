@@ -1634,6 +1634,92 @@ TEST_CASE("live traffic: SIPP compares waiting with an open detour", "[sipp-live
     }
 }
 
+TEST_CASE("An accepted exit permits a bounded wait before a long detour", "[short-detour-wait]") {
+    auto g = graph();
+    g.node_index.emplace("5", g.nodes.size());
+    g.nodes.push_back({.id = "5"});
+    // A только что проехал 2→0. Короткий путь 0→1→3, объезд возвращает в 2.
+    // B держит 1, пока едет 4→1→5. Свежих координат для SIPP нет.
+    g.edges = {{"20", 2, 0, 5}, {"01", 0, 1, 1}, {"13", 1, 3, 1},
+               {"02", 0, 2, 5}, {"23", 2, 3, 7}, {"41", 4, 1, 1}, {"15", 1, 5, 1}};
+    std::array held{route("A", 2), route("B", 4)};
+    held[0].nodes.push_back(0);
+    held[0].edges = {0};
+    held[0].reached = 1;
+    auto& owner = held[1];
+    owner.nodes = {4, 1, 5};
+    owner.edges = {5, 6};
+    auto wanted = held[0];
+    wanted.nodes = {2, 0, 1, 3};
+    wanted.edges = {0, 1, 2};
+    auto robots = occupants();
+    robots[1].node = "4";
+
+    std::size_t confirmed_edges = 2;
+    auto tick = std::chrono::steady_clock::time_point{};
+    const DetourWait* previous = nullptr;
+    bool opposing_ready = false;
+    const auto plan = [&] {
+        routing::Router router(g, 1.0);
+        const TimedDetourPlanner planner(g, 1.0);
+        const DetourTiming timing{planner, [&](const ProtectedRoute&) {
+            return DetourObservation{.confirmed_exit_edges = confirmed_edges};
+        }, tick, previous, [&](std::span<const std::uint32_t> path) {
+            return opposing_ready && path[1] == 1;
+        }};
+        return FixedRouteGate{}.plan_extension(g, robots, held, wanted,
+            [](std::uint32_t) { return true; }, &router, &timing);
+    };
+
+    SECTION("waiting protects the route and expires even after peer progress") {
+        const auto initial = plan();
+        REQUIRE(initial.wait);
+        CHECK(initial.wait->confirmed_exit);
+        CHECK_FALSE(initial.granted);
+        CHECK(initial.released_nodes == 2);
+        CHECK(initial.wait->until - tick == std::chrono::seconds(10));
+        CHECK_FALSE(FixedRouteGate{}.check(g, robots, held, wanted).granted);
+        previous = &*initial.wait;
+        tick += std::chrono::seconds(1);
+        owner.reached = 1;
+        robots[1].node = "1";
+        confirmed_edges = 1;
+        const auto updated = plan();
+        REQUIRE(updated.wait);
+        CHECK(updated.wait->until == initial.wait->until);
+
+        SECTION("confirmed arrival past the block opens the direct route") {
+            owner.reached = 2;
+            robots[1].node = "5";
+            const auto open = plan();
+            REQUIRE(open.granted);
+            CHECK_FALSE(open.detour);
+            CHECK_FALSE(open.wait);
+            CHECK(open.released_nodes == wanted.nodes.size());
+        }
+        SECTION("an occupied route after the deadline leads to a detour") {
+            tick = initial.wait->until;
+            const auto detour = plan();
+            REQUIRE(detour.granted);
+            REQUIRE(detour.detour);
+            CHECK(detour.detour->nodes == std::vector<std::uint32_t>{0, 2, 3});
+        }
+    }
+
+    SECTION("take an available detour when waiting lacks an advantage") {
+        SECTION("the accepted base stops on the busy node") { confirmed_edges = 1; }
+        SECTION("the detour takes less time than waiting and driving directly") {
+            g.edges[3].length = g.edges[4].length = 2;
+        }
+        SECTION("a ready opposing robot would take the short route") { opposing_ready = true; }
+        const auto result = plan();
+        REQUIRE(result.granted);
+        REQUIRE(result.detour);
+        CHECK_FALSE(result.wait);
+        CHECK(result.detour->nodes == std::vector<std::uint32_t>{0, 2, 3});
+    }
+}
+
 TEST_CASE("SIPP checks the ready opposing queue before committing to a wait", "[ready-opposing-detour]") {
     auto g = graph();
     for (const auto id : {"5", "6", "7"}) {

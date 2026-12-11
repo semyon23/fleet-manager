@@ -49,6 +49,7 @@ inline json map_record(const Graph& graph, double speed) {
 inline json observation(const DetourObservation& o) {
     json record{{"fresh", o.fresh}, {"progress", o.progress ? json(*o.progress) : json(nullptr)}};
     if (o.moving_order) record["moving_order"] = *o.moving_order;
+    if (o.confirmed_exit_edges) record["confirmed_exit_edges"] = o.confirmed_exit_edges;
     return record;
 }
 
@@ -60,6 +61,7 @@ inline json wait_record(const DetourWait* w, Clock::time_point tick) {
                 {"reached", w->blocker_reached}, {"left_ms", left.count()}, {"reason", w->reason}};
     if (w->blocker_order) record["blocker_order"] = *w->blocker_order;
     if (!w->timed_path.empty()) record["timed_path"] = w->timed_path;
+    if (w->confirmed_exit) record["confirmed_exit"] = true;
     return record;
 }
 
