@@ -116,3 +116,79 @@ TEST_CASE("A parked robot must leave the neighbor's unreleased passage clear", "
     REQUIRE(traffic::transit_parking_path(graph, router, window, {occupants, held, {}, {}}, "first", 1, 4));
     CHECK_FALSE(traffic::transit_parking_path(graph, router, window, {occupants, held, {}, exits}, "first", 1, 4));
 }
+
+TEST_CASE("A confirmed transit departure can finish after the ordinary short wait", "[transit-yield-wait]") {
+    using namespace std::chrono_literals;
+    auto graph = warehouse();
+    // Как в m-k8tnh8il: 30,31 с по прямой, 45,48 с по объезду,
+    // уступающий робот проезжает поперёк прямого пути и останавливается в кармане.
+    graph.edges = {{"AB", 0, 1, 7}, {"BG", 1, 3, 23.31},
+                   {"AD", 0, 6, 21}, {"DG", 6, 3, 24.48},
+                   {"PB", 4, 1, 4.005}, {"BQ", 1, 5, 3.657}};
+    routing::Router router(graph, 1);
+    const traffic::TimedDetourPlanner planner(graph, 1);
+    std::array occupants{
+        traffic::TrafficOccupant{"waiting", "warehouse", "A", true, true},
+        traffic::TrafficOccupant{"yielding", "warehouse", "P", false, true},
+    };
+    std::array held{
+        traffic::ProtectedRoute{"waiting", "job/0/s0", "warehouse", 1, {0}, {}, 0},
+        traffic::ProtectedRoute{"yielding", "yield/0/s0", "warehouse", 1, {4, 1, 5}, {4, 5}, 0},
+    };
+    const traffic::ProtectedRoute wanted{"waiting", held[0].key, "warehouse", 1, {0, 1, 3}, {0, 1}, 0};
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point start{};
+    const auto deadline = start + 30s;
+    traffic::DetourObservation state{
+        .moving_order = traffic::DetourOrder{1, 1},
+        .confirmed_exit_edges = 2,
+    };
+    const auto plan = [&](Clock::time_point tick, const traffic::DetourWait* previous) {
+        const traffic::DetourTiming timing{planner, [&](const auto&) { return state; }, tick, previous, {},
+                                           traffic::TransitClearance{held[1].key, deadline}};
+        return traffic::FixedRouteGate{}.plan_extension(
+            graph, occupants, held, wanted, [](auto) { return true; }, &router, &timing);
+    };
+    const auto first = plan(start + 404ms, nullptr);
+    REQUIRE(first.wait);
+
+    // Обычное ожидание уже истекло. State подтвердил B, выезд за B ещё выдан.
+    held[1].reached = 1;
+    occupants[1].node = "B";
+    state.confirmed_exit_edges = 1;
+
+    SECTION("State confirms movement past the ordinary waiting budget") {
+        const auto still_leaving = plan(start + 10490ms, &*first.wait);
+        REQUIRE(still_leaving.wait);
+        CHECK_FALSE(still_leaving.granted);
+        CHECK(still_leaving.wait->until == deadline);
+
+        // Разрешение на прямой путь появляется после штатного прибытия в Q.
+        held[1].reached = 2;
+        occupants[1].node = "Q";
+        const auto clear = plan(start + 12628ms, &*still_leaving.wait);
+        CHECK(clear.granted);
+        CHECK_FALSE(clear.detour);
+        CHECK(clear.released_nodes == wanted.nodes.size());
+    }
+
+    SECTION("a safe detour is used when the departure can no longer clear in time") {
+        auto tick = start + 10490ms;
+        SECTION("State says the yielding robot has stopped on B") {
+            state.moving_order.reset();
+            occupants[1].stationary = true;
+        }
+        SECTION("the remaining authorized base cannot clear B") {
+            state.confirmed_exit_edges = 0;
+        }
+        SECTION("the hard deadline remains fixed even after progress") {
+            tick = deadline;
+        }
+        const auto detour = plan(tick, &*first.wait);
+        REQUIRE(detour.granted);
+        REQUIRE(detour.detour);
+        CHECK_FALSE(detour.wait);
+        CHECK(detour.detour->nodes == std::vector<std::uint32_t>{0, 6, 3});
+        CHECK_FALSE(traffic::FixedRouteGate{}.check(graph, occupants, held, wanted).granted);
+    }
+}

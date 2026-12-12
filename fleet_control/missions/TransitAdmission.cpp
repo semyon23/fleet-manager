@@ -68,6 +68,34 @@ std::optional<routing::Route> MissionRunner::transit_yield_route(const Mission& 
         {occupants, held, protection.goals, protection.exits}, robot, from, *destination);
 }
 
+const traffic::ProtectedRoute* MissionRunner::confirmed_transit_base(const Mission& move) const {
+    const auto plan = plans_.find(move.id);
+    if (plan == plans_.end() || plan->second.progress.empty()) return nullptr;
+    const auto& progress = plan->second.progress.front();
+    if (progress.released_nodes() <= 1 || progress.confirmed_revision() != progress.revision()) return nullptr;
+
+    const auto base = traffic_routes_.find(move.robot_id);
+    if (base == traffic_routes_.end() || base->second.key != move.id + "/" +
+        std::to_string(journal_attempt(move.id)) + "/s0") return nullptr;
+    return &base->second;
+}
+
+std::optional<traffic::TransitClearance> MissionRunner::transit_clearance(
+    const GrantCandidate& candidate, const traffic::ProtectedRoute& current,
+    std::span<const Mission* const> moves, std::int64_t now, std::chrono::steady_clock::time_point tick) const {
+    const auto revision = candidate.plan->progress[candidate.step].revision();
+    for (const auto* move : moves) {
+        const auto& yield = *move->transit_yield;
+        if (yield.waiting_mission != candidate.mission->id || move->map_id != current.map ||
+            !same_boundary(yield, current, revision)) continue;
+        // Истёкший срок тоже передаём. Для этого выезда действует один предел.
+        if (const auto* base = confirmed_transit_base(*move)) {
+            return traffic::TransitClearance{base->key, tick + std::chrono::milliseconds(yield.until_ms - now)};
+        }
+    }
+    return {};
+}
+
 bool MissionRunner::try_transit_yield(const GrantCandidate& candidate, const Graph& graph,
     std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
     std::span<const traffic::ProtectedRoute> held, const traffic::ProtectedRoute& wanted,
@@ -106,7 +134,9 @@ bool MissionRunner::try_transit_yield(const GrantCandidate& candidate, const Gra
             remember(*yield, move->requested_robot_id);
             if (live) {
                 wait->move = move->id;
-                return true;
+                // После подтверждения base решение принимает FixedRouteGate.
+                // Если выезд встал или объезд выгоднее, повторно его не задерживаем.
+                return !confirmed_transit_base(*move);
             }
         } else if (live) {
             other_move = true;
@@ -146,7 +176,10 @@ bool MissionRunner::try_transit_yield(const GrantCandidate& candidate, const Gra
     if (!proposal || (wait && wait->requested.size() + proposal->moves.size() > 2)) return false;
 
     const auto& first = proposal->moves.front();
-    const auto until = wait ? wait->until_ms : now + static_cast<std::int64_t>(budget * 1000);
+    // Сравнение по времени допускает переезд. Общий срок относится ко всей
+    // уступке на этой границе и сохраняется при новых State и после рестарта.
+    const auto until = wait ? wait->until_ms :
+        now + static_cast<std::int64_t>(traffic::TransitYield::max_wait_seconds * 1000);
     Mission move;
     std::random_device nonce;
     move.id = std::format("fms-yield-{:08x}{:08x}", nonce(), nonce());
@@ -163,6 +196,7 @@ bool MissionRunner::try_transit_yield(const GrantCandidate& candidate, const Gra
     if (!wait) wait = Plan::TransitWait{current.key, revision, until, {}, {}};
     wait->requested.push_back(first.robot);
     wait->move = move.id;
+    detour_waits_.erase(waiting.id);
     creating_transit_yield_ = true;
     spdlog::info("[traffic] {} waits for transit yield {} from {} to {} ({} moves, {:.2f}s to clear, {:.2f}s direct)",
                  waiting.id, first.robot, move.yield_from, move.steps.front().node_id,

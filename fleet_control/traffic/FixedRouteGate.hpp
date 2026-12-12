@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "traffic/BaseGuard.hpp"
@@ -125,6 +126,11 @@ namespace traffic {
         std::size_t confirmed_exit_edges = 0;
     };
 
+    struct TransitClearance {
+        std::string_view base;
+        std::chrono::steady_clock::time_point until;
+    };
+
     struct DetourTiming {
         // Отсчёт SIPP начинается здесь, чтобы вместить давность кадра.
         static constexpr ForecastLimits limits{2'000, 500};
@@ -138,6 +144,7 @@ namespace traffic {
         const DetourWait* waiting = nullptr;
         // Есть ли на этом пути встречная заявка, уже готовая у общего въезда.
         std::function<bool(std::span<const std::uint32_t>)> ready_opposing{};
+        std::optional<TransitClearance> transit_clearance{};
     };
 
     // Один поток. Жёсткие резервы освобождаются по подтверждённому прогрессу.

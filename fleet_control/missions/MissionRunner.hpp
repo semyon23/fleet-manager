@@ -330,6 +330,10 @@ private:
     std::optional<routing::Route> point_departure_path(const Graph& graph, std::uint32_t from, const std::string& robot,
         std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
         std::optional<traffic::ProjectedStop> waiting = {});
+    const traffic::ProtectedRoute* confirmed_transit_base(const Mission& move) const;
+    std::optional<traffic::TransitClearance> transit_clearance(
+        const GrantCandidate& candidate, const traffic::ProtectedRoute& current,
+        std::span<const Mission* const> moves, std::int64_t now, std::chrono::steady_clock::time_point tick) const;
     bool try_transit_yield(const GrantCandidate& candidate, const Graph& graph,
         std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
         std::span<const traffic::ProtectedRoute> held, const traffic::ProtectedRoute& wanted,

@@ -87,7 +87,12 @@ GateResult replay_frame(const Graph& graph, routing::Router& router, const Timed
             return match->at("queued").get<bool>();
         };
     }
-    const DetourTiming timing{planner, observe, tick, wait ? &*wait : nullptr, std::move(ready_opposing)};
+    std::optional<TransitClearance> transit_clearance;
+    if (const auto saved = frame.find("transit_clearance"); saved != frame.end()) {
+        transit_clearance = TransitClearance{saved->at("base").get_ref<const std::string&>(),
+            tick + std::chrono::milliseconds(saved->at("left_ms").get<std::int64_t>())};
+    }
+    const DetourTiming timing{planner, observe, tick, wait ? &*wait : nullptr, std::move(ready_opposing), transit_clearance};
     const auto same_direction = [&](std::span<const std::uint32_t> path, std::size_t i) {
         if (!i || i + 1 >= path.size()) return false;
         return frame.at("following_stops").at(std::format("{}/{}/{}", path[i - 1], path[i], path[i + 1])).get<bool>();

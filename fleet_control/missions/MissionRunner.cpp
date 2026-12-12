@@ -1675,7 +1675,7 @@ traffic::DetourObservation MissionRunner::detour_observation(
         !recovery_assessment::matches_order(*robot, mission->id, step, revision)) return {};
 
     traffic::DetourObservation observation{};
-    if (robot->driving()) {
+    if (robot->driving() && !robot->paused()) {
         observation.fresh = age <= max_sample_age;
         observation.moving_order = traffic::DetourOrder{graph.version, revision};
     }
@@ -2323,6 +2323,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                             item.second.nodes.size();
                 });
 
+            std::vector<const Mission*> transit_moves;
             // Сначала учитываем ВСЕ активные разрешённые пути.
             for (Mission* mission : active) {
                 if (mission->state == "QUEUED" ||
@@ -2348,6 +2349,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     *mission,
                     plan->second,
                     static_cast<std::size_t>(step));
+                if (mission->transit_yield) transit_moves.push_back(mission);
             }
 
             std::vector<traffic::ProtectedRoute> held;
@@ -2590,6 +2592,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     step < plan.step_attempts.size() && plan.step_attempts[step] == 1;
                 auto* detour_router = at_boundary ? maps_.router(mission->map_id) : nullptr;
                 const auto waiting = detour_waits_.find(mission->id);
+                const auto decision_tick = std::chrono::steady_clock::now();
                 // Для продления на ходу также можем подтвердить выезд соседа по его base.
                 const traffic::DetourTiming timing{
                     *timed,
@@ -2598,7 +2601,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                         capture.observe([&](json& f) { f["observations"][peer.robot] = traffic::replay::observation(o); });
                         return o;
                     },
-                    std::chrono::steady_clock::now(),
+                    decision_tick,
                     waiting == detour_waits_.end() ? nullptr : &waiting->second,
                     [&](std::span<const std::uint32_t> path) {
                         const bool queued = has_ready_opposing(*graph, *mission, opposing, path, now);
@@ -2607,7 +2610,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                                                            {"queued", queued}});
                         });
                         return queued;
-                    }};
+                    },
+                    at_boundary && !transit_moves.empty()
+                        ? transit_clearance(candidate, current, transit_moves, now_ms(), decision_tick)
+                        : std::nullopt};
                 const auto same_direction = [&](std::span<const std::uint32_t> path, std::size_t i) {
                     if (!i || i + 1 >= path.size()) return false;
                     const bool ok = follow_stop(candidate, *graph, path[i - 1], path[i], path[i + 1]);
@@ -2715,9 +2721,18 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     f["confirm"] = wait_for_step_confirmation;
                     // Снять прежний дедлайн до замены записи в detour_waits_.
                     f["prior_wait"] = traffic::replay::wait_record(timing.waiting, timing.tick);
+                    if (const auto& clearance = timing.transit_clearance) {
+                        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(clearance->until - timing.tick);
+                        f["transit_clearance"] = {{"base", clearance->base}, {"left_ms", left.count()}};
+                    }
                     f["gate"] = traffic::replay::gate_record(allowed, timing.tick);
                 });
-                if (allowed.wait) detour_waits_.insert_or_assign(mission->id, *allowed.wait);
+                if (allowed.wait) {
+                    if (timing.transit_clearance && allowed.wait->blocker_key == timing.transit_clearance->base)
+                        detour_waits_.erase(mission->id);
+                    else
+                        detour_waits_.insert_or_assign(mission->id, *allowed.wait);
+                }
 
                 if (at_boundary && try_transit_yield(candidate, *graph, active, occupants, held, wanted, allowed,
                                                      now, searched_transit_yield)) {

@@ -69,8 +69,7 @@ std::optional<TimedChoice> timed_detour(
 
 std::optional<Time> confirmed_exit_time(const ProtectedRoute& owner, const ResourceMap& resources,
                                         std::uint32_t blocked_edge, std::uint32_t blocked_node,
-                                        const DetourTiming& timing) {
-    const auto confirmed = timing.observe(owner).confirmed_exit_edges;
+                                        const GrantWindow& window, std::size_t confirmed, Time time_left) {
     if (!confirmed) return std::nullopt;
 
     const auto nodes = std::span(owner.nodes).subspan(owner.reached);
@@ -86,8 +85,8 @@ std::optional<Time> confirmed_exit_time(const ProtectedRoute& owner, const Resou
     if (!leave_after || leave_after > confirmed || leave_after > edges.size()) return std::nullopt;
 
     // Считаем от последнего подтверждённого узла, целыми рёбрами.
-    const auto duration = timing.planner.grant_window.remaining_time(edges.first(leave_after), {0, 1.0});
-    if (duration > DetourTiming::max_exit_wait - DetourTiming::limits.release_margin) return std::nullopt;
+    const auto duration = window.remaining_time(edges.first(leave_after), {0, 1.0});
+    if (duration > time_left - DetourTiming::limits.release_margin) return std::nullopt;
     return duration + DetourTiming::limits.release_margin;
 }
 
@@ -545,8 +544,11 @@ GateResult FixedRouteGate::check_impl(
                 const auto wait_here = [&](const DetourWait& wait) {
                     return GateResult{false, wait.reason, old_size, std::nullopt, wait, wait.blocker};
                 };
+                const auto* clearance = timing && timing->transit_clearance && !geometry_blocked &&
+                    held_by_blocker != by_robot.end() && held_by_blocker->second->key == timing->transit_clearance->base
+                        ? &*timing->transit_clearance : nullptr;
                 // У геометрического пересечения нет времени освобождения по схеме графа.
-                const auto* wait = timing && !geometry_blocked ? timing->waiting : nullptr;
+                const auto* wait = timing && !geometry_blocked && !clearance ? timing->waiting : nullptr;
                 if (wait && (wait->route_key != old.key ||
                     (wait->blocker_order && wait->blocker_order->map_version != graph.version))) wait = nullptr;
                 const auto peer = wait ? by_robot.find(wait->blocker) : by_robot.end();
@@ -586,13 +588,22 @@ GateResult FixedRouteGate::check_impl(
                             if (expired || (wait && !exit_wait) || held_by_blocker == by_robot.end() ||
                                 (lane_blocked && node_blocked && lane_owner != node_owner)) return std::nullopt;
                             const auto& owner = *held_by_blocker->second;
-                            const auto exit = confirmed_exit_time(owner, resources, edge, node, *timing);
+                            // Служебному выезду уже выделен срок на этой границе.
+                            // Берём остаток и подтверждённое движение того же заказа.
+                            const auto time_left = clearance
+                                ? std::chrono::duration_cast<std::chrono::milliseconds>(clearance->until - timing->tick).count()
+                                : DetourTiming::max_exit_wait;
+                            if (time_left <= 0) return std::nullopt;
+                            const auto state = timing->observe(owner);
+                            if (clearance && !state.moving_order) return std::nullopt;
+                            const auto exit = confirmed_exit_time(owner, resources, edge, node,
+                                timing->planner.grant_window, state.confirmed_exit_edges, time_left);
                             if (!exit) return std::nullopt;
 
                             const auto direct = detour_router->path_seconds(std::span(wanted.edges).subspan(old_size - 1));
                             // В длину объезда входит и обратный ход по уже пройденному участку.
                             const auto budget_ms = std::min<double>((detour->seconds - direct) * 1'000.0,
-                                DetourTiming::max_exit_wait);
+                                time_left);
                             if (!(*exit <= budget_ms) ||
                                 (opposed(std::span(wanted.nodes).subspan(old_size - 1)) && !opposed(detour->nodes)))
                                 return std::nullopt;
@@ -603,7 +614,8 @@ GateResult FixedRouteGate::check_impl(
                             if (i > old_size)
                                 return GateResult{true, std::move(comparison), i, {}, {}, blocker, free_nodes};
                             // Смена узла или ревизии соседа не даёт нового срока.
-                            const auto deadline = timing->tick + std::chrono::milliseconds(static_cast<Time>(budget_ms));
+                            const auto deadline = clearance ? clearance->until :
+                                timing->tick + std::chrono::milliseconds(static_cast<Time>(budget_ms));
                             return wait_here({.route_key = old.key, .blocker = blocker, .blocker_key = owner.key,
                                 .blocker_reached = owner.reached, .until = wait ? std::min(deadline, wait->until) : deadline,
                                 .reason = std::move(comparison), .confirmed_exit = true});
@@ -615,7 +627,7 @@ GateResult FixedRouteGate::check_impl(
                             reason += " (wait deadline expired)";
                         } else if (!exit_wait && same_base && (!wait->blocker_order || !observe_peer().moving_order)) {
                             reason += " (peer motion unconfirmed)";
-                        } else if (auto preferred = exit_wait ? std::nullopt :
+                        } else if (auto preferred = exit_wait || clearance ? std::nullopt :
                                        timed_detour(graph, occupants, by_robot, ids, robot, *detour, *timing);
                                    preferred && geometry_clear(preferred->route)) {
                             auto& route = preferred->route;
