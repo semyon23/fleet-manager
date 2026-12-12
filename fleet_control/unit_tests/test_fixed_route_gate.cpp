@@ -344,6 +344,97 @@ TEST_CASE("First movement respects a parked robot and the installed base", "[fir
     }
 }
 
+TEST_CASE("A leading robot can leave ahead of a following queue",
+          "[following-departure][first-junction-base]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    // P — подход до перекрёстка X. Попутные роботы ждут позади A.
+    g.nodes = {{"A", 0, 0}, {"P", 3, 0}, {"X", 6, 0}, {"G", 9, 0},
+               {"S", 6, 3}, {"parking", 4.5, 0.4}};
+    g.edges = {{"AP", 0, 1, 3}, {"PX", 1, 2, 3}, {"XG", 2, 3, 3},
+               {"PA", 1, 0, 3}, {"XP", 2, 1, 3}, {"SX", 4, 2, 3}};
+    std::vector<ProtectedRoute> held{route("leader", 0)};
+    std::vector<TrafficOccupant> fleet{{"leader", "test", "A", true, true}};
+    const ProtectedRoute wanted{"leader", "leader/s0", "test", 1, {0, 1, 2, 3}, {0, 1, 2}, 0};
+    const auto followers = GENERATE(1U, 7U, 32U);
+    const auto first_follower_edge = static_cast<std::uint32_t>(g.edges.size());
+    std::vector<std::vector<std::vector<std::string>>> paths;
+    for (unsigned i = 0; i < followers; ++i) {
+        const auto id = "follower-" + std::to_string(i);
+        const auto start = "start-" + std::to_string(i);
+        const auto node = static_cast<std::uint32_t>(g.nodes.size());
+        g.nodes.push_back({start, -3.0 - i, 0});
+        g.edges.push_back({start + "-A", node, 0, 3.0 + i});
+        held.push_back(route(id, node));
+        fleet.push_back({id, "test", start, true, true});
+        paths.push_back({{start, "A", "P", "X", "G"}});
+    }
+    for (std::uint32_t i = 0; i < g.nodes.size(); ++i) g.node_index.emplace(g.nodes[i].id, i);
+    const GrantWindow window(g, 1.0);
+    const FixedRouteGate gate;
+    bool confirmed = true;
+    bool opposing_plan = false;
+    const std::vector<std::vector<std::string>> leader{{"A", "P", "X", "G"}};
+    const std::vector<std::vector<std::string>> opposing{{"S", "X", "P", "A"}};
+    const auto plan = [&] {
+        TrafficPassages claims;
+        claims.add_active_step(g.map_id, wanted.robot, leader, {0, 0, 1, true});
+        for (std::size_t i = 0; i < paths.size(); ++i)
+            claims.add_active_step(g.map_id, held[i + 1].robot, paths[i], {0, 0, 1, true});
+        if (opposing_plan)
+            claims.add_active_step(g.map_id, "opponent", opposing, {0, 0, 1, true});
+        return gate.plan_extension(g, fleet, held, wanted,
+            [&](auto node) { return claims.can_wait(g.map_id, g.nodes[node].id, wanted.robot); },
+            nullptr, nullptr, false, &window, true, [&](auto i) {
+                return claims.can_wait_following(g.map_id, g.nodes.at(wanted.nodes[i]).id, wanted.robot,
+                    {g.nodes.at(wanted.nodes[i - 1]).id, g.nodes.at(wanted.nodes[i + 1]).id});
+            }, false, confirmed);
+    };
+
+    SECTION("release the leader first and keep A protected until confirmed progress") {
+        const auto grant = plan();
+        REQUIRE(grant.granted);
+        CHECK(grant.first_approach);
+        CHECK(grant.released_nodes == 2); // Выдано A–P. Перекрёсток X остаётся впереди.
+
+        auto following = held[1];
+        following.nodes.push_back(0);
+        following.edges.push_back(first_follower_edge);
+        held[0].nodes.push_back(1);
+        held[0].edges.push_back(0);
+        CHECK_FALSE(gate.check(g, fleet, held, following).granted);
+        held[0].reached = 1;
+        fleet[0].node = "P";
+        CHECK(gate.check(g, fleet, held, following).granted);
+    }
+    SECTION("the edge out of the approach is blocked") {
+        REQUIRE(plan().granted);
+        fleet.push_back({"parked", "test", "X", true, false});
+        CHECK_FALSE(plan().granted);
+    }
+    SECTION("a parked footprint overlaps the edge out of the approach") {
+        fleet.front().radius = 0.55;
+        fleet.push_back({"parked", "test", "parking", true, false, 0.55});
+        CHECK_FALSE(plan().granted);
+    }
+    SECTION("an opposing base already covers the approach") {
+        held.push_back({"opponent", "opponent/s0", "test", 1, {4, 2, 1}, {5, 4}, 0});
+        fleet.push_back({"opponent", "test", "S", true, true});
+        CHECK_FALSE(plan().granted);
+    }
+    SECTION("a planned opposing approach is incompatible too") {
+        held.push_back(route("opponent", 4));
+        fleet.push_back({"opponent", "test", "S", true, true});
+        opposing_plan = true;
+        CHECK_FALSE(plan().granted);
+    }
+    SECTION("wait for confirmation of the initial base") {
+        confirmed = false;
+        CHECK_FALSE(plan().granted);
+    }
+}
+
 TEST_CASE("Future steps leave the current approaches available", "[future-step-approach]") {
     Graph g;
     g.map_id = "test";

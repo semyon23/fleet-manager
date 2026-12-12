@@ -195,9 +195,11 @@ namespace traffic {
             bool wait_for_step_confirmation = false,
             const GrantWindow* grant_window = nullptr,
             bool stage_first_base = false,
-            // Проверка попутной остановки за пересечением по абсолютному индексу в wanted.
+            // Проверка попутной остановки по абсолютному индексу в wanted.
             const std::function<bool(std::size_t)>& following_stop = {},
-            bool recheck_clear_tail = false) const;
+            bool recheck_clear_tail = false,
+            // Начальная точка уже подтверждена роботом на границе base.
+            bool allow_following_approach = false) const;
 
     private:
         GateResult check_impl(

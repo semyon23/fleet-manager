@@ -2454,6 +2454,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 std::size_t before_conflict;
                 bool rolling_junction;
                 std::optional<std::uint32_t> after_stop;
+                std::optional<std::uint32_t> following_approach_exit;
                 std::size_t grants_when_checked;
             };
             std::vector<PendingGrant> pending;
@@ -2541,6 +2542,9 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
                 const auto& actions = mission->steps.at(step).actions;
                 const bool stage_first_base = current.edges.empty(); // Add защитил старт.
+                // Для обычной выдачи достаточно принятого State на старте шага.
+                const bool allow_following_approach = stage_first_base &&
+                    (at_boundary || confirmed_boundary(*mission, plan, step, *graph));
                 const bool recheck_departure = step == 0 && stage_first_base && candidate.step_attempt == 1 &&
                     !actions.empty() && can_replan_actions(actions);
                 // Сначала обычный state с подтверждением order в стартовой точке.
@@ -2552,7 +2556,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     f = {{"mission", mission->id}, {"step", step}, {"attempt", candidate.step_attempt},
                          {"revision", progress.revision()}, {"at_ms", now}, {"remaining", remaining},
                          {"rank", candidate.rank.score}, {"wait_ms", candidate.rank.wait_ms},
-                         {"base_request", progress.base_requested()}, {"wanted", wanted}, {"held", held},
+                         {"base_request", progress.base_requested()},
+                         {"allow_following_approach", allow_following_approach}, {"wanted", wanted}, {"held", held},
                          {"occupants", occupants}, {"can_wait", json::object()}, {"observations", json::object()}};
                 });
                 const auto can_wait = [&](std::uint32_t node) {
@@ -2600,7 +2605,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     return traffic_gate_.plan_extension(
                         *graph, occupants, held, wanted, can_wait, detour_router,
                         &timing, wait_for_step_confirmation, &timed->grant_window, stage_first_base,
-                        [&](auto i) { return same_direction(wanted.nodes, i); }, recheck_clear_tail);
+                        [&](auto i) { return same_direction(wanted.nodes, i); },
+                        recheck_clear_tail, allow_following_approach);
                 };
                 const auto choose_group = [&](const routing::Route* detour = nullptr, std::size_t clear = 0) {
                     if (!passages) passages.emplace(traffic_passages(active));
@@ -2808,9 +2814,10 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 // Ищем границу только внутри участка, уже проверенного по жёстким резервам.
                 // Если остановка перед X закрывает чужой выезд, пробуем точку раньше.
                 // Здесь доступны и встречные заявки, и защищённые выезды других роботов.
+                const bool following_allowed = !detour && (!allowed.first_approach || allow_following_approach);
                 const auto safe_stop = [&](std::size_t i) {
                     return (i + 1 == next_nodes.size() || can_wait(next_nodes[i]) ||
-                            (!allowed.first_approach && !detour && same_direction(next_nodes, i))) && can_stop(i);
+                            (following_allowed && same_direction(next_nodes, i))) && can_stop(i);
                 };
                 const auto issued = std::span(current.nodes).subspan(current.reached);
                 std::optional<std::size_t> boundary;
@@ -3036,13 +3043,18 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const auto decision = traffic::grant_decision(
                     detour ? traffic::GrantKind::Detour : traffic::GrantKind::Extension,
                     planning_started, candidate.rank.wait_ms, candidate.step_attempt, plan.grant_block.sample());
+                std::optional<std::uint32_t> following_exit;
+                if (allowed.first_approach && following_allowed && grant_edges < next_edges.size() &&
+                    !can_wait(next_nodes[grant_edges])) {
+                    following_exit = next_edges[grant_edges];
+                }
                 bids.push_back(std::move(bid));
                 pending.push_back({&candidate, std::move(route), detour, decision,
                                    group && group->first && (shared.any() || grant_edges == group->edge_limit),
                                    approach_after, shared,
                                    before_conflict, rolling_junction,
                                    grant_edges < next_edges.size() ? std::optional{next_nodes[grant_edges + 1]} : std::nullopt,
-                                   grants_when_checked});
+                                   following_exit, grants_when_checked});
             }
             if (grants == kMaxGrantsPerTick) continue;
 
@@ -3071,7 +3083,16 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     if (!traffic_gate_.detour_approach_clear(*graph, occupants, held, current, *proposal.detour,
                                                             count - current.nodes.size(), can_wait_now)) continue;
                 } else if (grants != proposal.grants_when_checked) {
-                    if (!traffic_gate_.check(*graph, occupants, held, proposal.route).granted) continue;
+                    if (const auto exit = proposal.following_approach_exit) {
+                        // Перепроверяем выезд после чужой новой выдачи. В base
+                        // ставим только уже выбранный подъезд к месту ожидания.
+                        auto checked = proposal.route;
+                        checked.edges.push_back(*exit);
+                        checked.nodes.push_back(graph->edges[*exit].to);
+                        if (!traffic_gate_.check(*graph, occupants, held, checked).granted ||
+                            !follow_stop(candidate, *graph, proposal.route.nodes[count - 2],
+                                         stop, checked.nodes.back())) continue;
+                    } else if (!traffic_gate_.check(*graph, occupants, held, proposal.route).granted) continue;
                     if (!junctions.empty() && proposal.after_stop && !can_wait_now(stop) &&
                         (proposal.detour || !follow_stop(candidate, *graph,
                             proposal.route.nodes[count - 2], stop, *proposal.after_stop))) continue;

@@ -93,10 +93,11 @@ GateResult replay_frame(const Graph& graph, routing::Router& router, const Timed
     };
     std::function<bool(std::size_t)> follow;
     if (frame.value("stage_junction", false)) follow = [&](auto i) { return same_direction(wanted.nodes, i); };
+    const bool allow_following_approach = frame.value("allow_following_approach", false);
     auto actual = FixedRouteGate{}.plan_extension(graph, occupants, held, wanted, can_wait,
         frame.at("router").get<bool>() ? &router : nullptr, &timing, frame.at("confirm").get<bool>(),
         &planner.grant_window, frame.value("stage_first_base", false), follow,
-        frame.value("recheck_clear_tail", frame.value("recheck_departure", false)));
+        frame.value("recheck_clear_tail", frame.value("recheck_departure", false)), allow_following_approach);
     // Для проверки нового решения заканчиваем до сравнения со старой выдачей.
     if (!compare_history) return actual;
     const auto owner = std::ranges::find(held, wanted.robot, &ProtectedRoute::robot);
@@ -151,9 +152,10 @@ GateResult replay_frame(const Graph& graph, routing::Router& router, const Timed
         return (first || GrantWindow::opposing_stop_allowed(i, edges.size(), clears, shared)) &&
                frame.at("parking").at(std::to_string(i)).get<bool>();
     };
+    const bool following_allowed = !actual.detour && (!actual.first_approach || allow_following_approach);
     const auto safe_stop = [&](std::size_t i) {
         return (i + 1 == nodes.size() || can_wait(nodes[i]) ||
-                (!actual.first_approach && !actual.detour && same_direction(nodes, i))) && stop(i);
+                (following_allowed && same_direction(nodes, i))) && stop(i);
     };
     std::optional<std::size_t> boundary;
     if (clearance) {
@@ -180,9 +182,7 @@ GateResult replay_frame(const Graph& graph, routing::Router& router, const Timed
         boundary = 1;
     }
     const auto result = boundary ? *boundary : actual.first_approach
-        ? GrantWindow::last_usable_stop(clear, [&](std::size_t i) {
-              return can_wait(nodes[i]) && stop(i);
-          })
+        ? GrantWindow::last_usable_stop(clear, safe_stop)
         : planner.grant_window.limit(nodes.first(clear + 1), edges.first(clear),
                                      frame.at("remaining").get<Time>(), can_wait, stop);
     REQUIRE(result == frame.at("window_edges").get<std::size_t>());
@@ -279,6 +279,40 @@ TEST_CASE("First approach falls back when stopping at C would close an exit",
                {"can_wait", {{"1", true}, {"2", true}}}, {"parking", {{"1", b_free}, {"2", false}}},
                {"opposing", json::array()}, {"clears_future", false}, {"remaining", 0},
                {"gate", replay::gate_record(GateResult{true, "", 3}, {})}, {"window_edges", b_free ? 1 : 0}};
+    routing::Router router(g, 1);
+    replay_frame(g, router, TimedDetourPlanner(g, 1), frame);
+}
+
+TEST_CASE("Replay keeps a following stop at the first approach boundary",
+          "[following-departure][decision-replay]") {
+    Graph g;
+    g.map_id = "test";
+    g.version = 1;
+    g.nodes = {{"A"}, {"P"}, {"X"}, {"G"}, {"S"}, {"B"}};
+    g.edges = {{"AP",0,1,1}, {"PX",1,2,1}, {"XG",2,3,1}, {"SX",4,2,1}, {"BA",5,0,1}};
+    g = read_map(replay::map_record(g, 1));
+    const ProtectedRoute base{"first", "first/s0", "test", 1, {0}, {}, 0};
+    const ProtectedRoute follower{"second", "second/s0", "test", 1, {5}, {}, 0};
+    const ProtectedRoute wanted{"first", "first/s0", "test", 1, {0, 1, 2, 3}, {0, 1, 2}, 0};
+    const bool confirmed = GENERATE(false, true);
+    json frame{{"wanted", wanted}, {"held", std::vector{base, follower}},
+               {"occupants", std::vector<TrafficOccupant>{{"first", "test", "A", true, true},
+                                                         {"second", "test", "B", true, true}}},
+               {"router", false}, {"confirm", false}, {"prior_wait", nullptr},
+               {"stage_first_base", true}, {"stage_junction", true},
+               {"remaining", 0}, {"clears_future", false},
+               {"can_wait", {{"1", false}}}, {"following_stops", {{"0/1/2", true}}}};
+    if (confirmed) {
+        // P также нужен попутному роботу. Проверяем выбор P и конечную границу выдачи.
+        frame["allow_following_approach"] = true;
+        frame["parking"] = {{"1", true}};
+        frame["opposing"] = json::array();
+        frame["window_edges"] = 1;
+        frame["gate"] = replay::gate_record(GateResult{true, "", 2}, {});
+    } else {
+        // Старый кадр использует прежнее правило первой выдачи.
+        frame["gate"] = replay::gate_record(GateResult{false, "no safe stop before the first junction", 1}, {});
+    }
     routing::Router router(g, 1);
     replay_frame(g, router, TimedDetourPlanner(g, 1), frame);
 }

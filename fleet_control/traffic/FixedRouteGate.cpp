@@ -194,7 +194,8 @@ GateResult FixedRouteGate::plan_extension(
     const DetourTiming* timing,
     bool wait_for_step_confirmation,
     const GrantWindow* grant_window, bool stage_first_base,
-    const std::function<bool(std::size_t)>& following_stop, bool recheck_clear_tail) const {
+    const std::function<bool(std::size_t)>& following_stop, bool recheck_clear_tail,
+    bool allow_following_approach) const {
     auto result = check_impl(graph, occupants, routes, wanted,
         RecoveryBounds{graph.map_id, graph.version, true, {}},
         &can_wait, detour_router, timing, wait_for_step_confirmation, grant_window, recheck_clear_tail);
@@ -223,7 +224,12 @@ GateResult FixedRouteGate::plan_extension(
         const auto& path = choice.detour ? choice.detour->nodes : wanted.nodes;
         if (const auto end = grant_window->approach_end(path)) {
             const auto stop = GrantWindow::last_usable_stop(std::min(*end, free_count - 1),
-                [&](std::size_t i) { return can_wait(path[i]); });
+                [&](std::size_t i) {
+                    // Попутный horizon допускает остановку ведущего, когда
+                    // проверено и ребро для продолжения за этой точкой.
+                    return can_wait(path[i]) || (allow_following_approach && !choice.detour &&
+                        i + 1 < free_count && following_stop && following_stop(i));
+                });
             choice.released_nodes = 1 + stop;
             choice.granted = stop > 0;
             choice.first_approach = true;
