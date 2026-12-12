@@ -16,6 +16,7 @@ struct Visit {
     std::string map;
     std::string node;
     std::int64_t completed_at;
+    std::optional<TransitYieldContext> transit_yield{};
 };
 
 // Время первого подтверждения на этой границе и в этой попытке.
@@ -86,6 +87,7 @@ std::optional<routing::Route> departure(
     const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
     std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
     std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked = {},
-    const routing::Router::AllowEdge& clear = {});
+    const routing::Router::AllowEdge& clear = {}, const std::function<bool(std::uint32_t)>& can_park = {},
+    std::size_t search_limit = 0);
 
 } // namespace work_point

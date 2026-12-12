@@ -75,6 +75,9 @@ public:
     traffic::AssignmentTraffic assignment_traffic(const Graph& graph) const;
     bool work_point_assignment(const Mission& mission, const Graph& graph,
                                const std::string& robot, std::uint32_t from);
+    bool transit_yield_current(const Mission& move);
+    std::optional<routing::Route> transit_yield_route(const Mission& move, const Graph& graph,
+                                                     const std::string& robot, std::uint32_t from);
     std::optional<Mission> point_departure();
     bool waiting_for_point_departure() const { return waiting_for_point_departure_; }
 
@@ -150,6 +153,14 @@ private:
         traffic::GrantBlockWindow grant_block;
         work_point::ApproachArrival point_arrival;
         std::string stop_wait_reason;
+        struct TransitWait {
+            std::string base;
+            std::uint32_t revision;
+            std::int64_t until_ms;
+            std::vector<std::string> requested;
+            std::string move;
+        };
+        std::optional<TransitWait> transit_wait;
 
         traffic::GrantWait::Position boundary_position(std::size_t step) const {
             const auto attempt = step < step_attempts.size() ? step_attempts[step] : 0;
@@ -310,9 +321,21 @@ private:
     work_point::QueueChoice point_queue(const Mission& mission, std::size_t step,
                                         std::span<Mission* const> active) const;
     bool point_entry(const Mission& mission, const Plan& plan, std::size_t step, bool issued);
+    struct DepartureProtection {
+        std::vector<std::uint32_t> goals;
+        std::vector<traffic::ParkingContinuation> exits;
+    };
+    DepartureProtection departure_protection(const Graph& graph, std::span<Mission* const> active,
+                                             std::string_view departing_robot) const;
     std::optional<routing::Route> point_departure_path(const Graph& graph, std::uint32_t from, const std::string& robot,
         std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
         std::optional<traffic::ProjectedStop> waiting = {});
+    bool try_transit_yield(const GrantCandidate& candidate, const Graph& graph,
+        std::span<Mission* const> active, std::span<const traffic::TrafficOccupant> occupants,
+        std::span<const traffic::ProtectedRoute> held, const traffic::ProtectedRoute& wanted,
+        const traffic::GateResult& allowed, std::int64_t now, bool& searched);
+    asio::awaitable<void> save_transit_yield(Mission move);
+    asio::awaitable<void> cancel_stale_transit_yield(std::string id);
     bool point_ready(const Mission& mission, std::size_t step);
     bool drop_departed(const Mission& mission, const Graph& graph, std::size_t step);
     const Mission* drop_document(const std::string& id);
@@ -389,6 +412,7 @@ private:
     std::map<std::string, std::chrono::steady_clock::time_point> drop_lookup_due_;
     std::set<std::string> drop_lookups_;
     bool waiting_for_point_departure_ = false;
+    bool creating_transit_yield_ = false;
 
     traffic::FixedRouteGate traffic_gate_;
     asio::steady_timer traffic_timer_;
@@ -396,7 +420,7 @@ private:
 
     ControlCommandJournal::Handle stage_command(const std::string& id, fms::database::v1::ControlCommandKind kind, const std::string& payload, const std::string& move_id = {},std::uint32_t revision = 0);
 
-    asio::awaitable<grpc::Status> journaled_cancel(std::string id);
+    asio::awaitable<grpc::Status> journaled_cancel(std::string id, std::string reason = "canceled by operator");
     asio::awaitable<void> journal_startup();
 
     bool restore_journal_base(Mission& mission, Plan& plan, const fms::v1::Mission& effective,

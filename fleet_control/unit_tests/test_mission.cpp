@@ -95,6 +95,19 @@ TEST_CASE("тот же запрос — только то, что прислал
     CHECK_FALSE(same_request(a, b));
 }
 
+TEST_CASE("A transit yield keeps its original purpose and deadline in the mission document", "[transit-yield]") {
+    Mission move = full_mission();
+    CHECK_FALSE(mission_from_json(mission_json(move)).transit_yield);
+    move.yield_from = "n084";
+    move.transit_yield = TransitYieldContext{"waiting", "waiting/0/s1", 7, 1'790'000'030'000};
+    auto restored = mission_from_json(mission_json(move));
+    CHECK(restored.transit_yield == move.transit_yield);
+    CHECK(restored.yield_from == "n084");
+    CHECK(same_request(restored, move));
+    ++restored.transit_yield->revision;
+    CHECK_FALSE(same_request(restored, move));
+}
+
 // ==================================================================== события истории (c3)
 
 namespace {

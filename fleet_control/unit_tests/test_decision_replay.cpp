@@ -1,5 +1,6 @@
 #include "traffic/DecisionRecord.hpp"
 #include "traffic/GroupPassage.hpp"
+#include "traffic/TransitYield.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <algorithm>
@@ -124,6 +125,7 @@ GateResult replay_frame(const Graph& graph, routing::Router& router, const Timed
         REQUIRE(actual.granted);
     }
     REQUIRE(replay::gate_record(actual, tick).dump() == frame.at("gate").dump());
+    if (frame.value("wait_for_transit_yield", false)) return actual;
 
     const bool has_window = actual.granted && actual.released_nodes > old;
     REQUIRE(has_window == frame.contains("window_edges"));
@@ -189,6 +191,57 @@ GateResult replay_frame(const Graph& graph, routing::Router& router, const Timed
     return actual;
 }
 } // namespace
+
+TEST_CASE("v10 short routes open after the parked robots yield", "[transit-yield][transit-yield-v10]") {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures/v10_transit_yield.json";
+    std::ifstream input(fixture);
+    REQUIRE(input.good());
+    const auto saved = json::parse(input);
+    const auto graph = read_map(saved.at("map"));
+    const auto speed = saved.at("map").at("speed").get<double>();
+    routing::Router router(graph, speed);
+    const GrantWindow window(graph, speed);
+    for (const auto* key : {"sharedBlockers", "oneBlocker"}) {
+        CAPTURE(key);
+        const auto& frame = saved.at(key);
+        auto occupants = frame.at("occupants").get<std::vector<TrafficOccupant>>();
+        const auto held = frame.at("held").get<std::vector<ProtectedRoute>>();
+        const auto goals = frame.at("goals").get<std::vector<std::uint32_t>>();
+        const auto idle = frame.at("idle").get<std::vector<std::string>>();
+        const auto wanted = frame.at("wanted").get<ProtectedRoute>();
+        const auto direct = router.path_seconds(std::span(wanted.edges).subspan(wanted.reached));
+        const auto detour = frame.at("detourSeconds").get<double>();
+        std::vector<ParkingContinuation> exits;
+        for (const auto& base : held) {
+            const auto goal = graph.find_node(frame.at("stepGoals").at(base.robot).get<std::string>());
+            REQUIRE(goal);
+            if (base.nodes.back() != *goal) exits.push_back({base.nodes.back(), *goal, false, base.robot});
+        }
+        const TransitSnapshot snapshot{occupants, held, goals, exits};
+
+        REQUIRE_FALSE(FixedRouteGate{}.check(graph, occupants, held, wanted).granted);
+        const auto plan = plan_transit_yield(graph, router, window, snapshot, wanted, idle, detour - direct);
+        REQUIRE(plan);
+        REQUIRE(plan->moves.size() == (std::string_view(key) == "sharedBlockers" ? 2 : 1));
+        CHECK(plan->seconds + direct < detour);
+        std::set<std::string> starts;
+        for (const auto& move : plan->moves) {
+            const auto from = graph.nodes[move.route.nodes.front()].id;
+            CAPTURE(move.robot, from, graph.nodes[move.route.nodes.back()].id);
+            starts.insert(from);
+            // Служебный путь должен быть проходим и в очередном реальном снимке.
+            REQUIRE(transit_parking_path(graph, router, window, snapshot, move.robot,
+                                         move.route.nodes.front(), move.route.nodes.back()));
+            const auto peer = std::ranges::find(occupants, move.robot, &TrafficOccupant::robot);
+            REQUIRE(peer != occupants.end());
+            peer->node = graph.nodes[move.route.nodes.back()].id;
+            peer->pose.reset();
+        }
+        if (std::string_view(key) == "sharedBlockers") CHECK(starts == std::set<std::string>{"n084", "n086"});
+        else CHECK(starts == std::set<std::string>{"n079"});
+        CHECK(FixedRouteGate{}.check(graph, occupants, held, wanted).granted);
+    }
+}
 
 TEST_CASE("Replay keeps the last fraction of a traffic wait", "[decision-replay]") {
     const Clock::time_point tick{};

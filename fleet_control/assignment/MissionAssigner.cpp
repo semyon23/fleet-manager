@@ -117,13 +117,15 @@ auto MissionAssigner::assign() -> std::optional<Clock::time_point> {
     std::erase_if(queue, [&](Mission* mission) {
         if (mission->yield_from.empty()) return false;
         const auto free_robot = std::ranges::find(free, mission->requested_robot_id, &AvailabilityTracker::IdleRobot::robot_id);
-        if (free_robot != free.end() && (free_robot->map_id != mission->map_id ||
-                                       free_robot->last_node_id != mission->yield_from)) {
+        const bool start_changed = free_robot != free.end() &&
+            (free_robot->map_id != mission->map_id || free_robot->last_node_id != mission->yield_from);
+        const bool stale_transit = !scoped && mission->transit_yield && !runner_.transit_yield_current(*mission);
+        if (start_changed || stale_transit) {
             // Служебная заявка ещё в очереди, а робот уже освободил её старт.
             mission->state = "CANCELED";
             mission->finished_at_ms = now_ms();
             mission->step_states.front().state = "CANCELED";
-            missions_.changed(*mission, "work point already clear");
+            missions_.changed(*mission, stale_transit ? "transit yield expired or parking requested" : "work point already clear");
             return true;
         }
         leaving.insert(mission->requested_robot_id);
@@ -262,7 +264,9 @@ auto MissionAssigner::assign() -> std::optional<Clock::time_point> {
                     }
 
                     if (!mission.requested_robot_id.empty()) {
-                        auto path = traffic->route(router, robot, free_nodes[i], targets);
+                        auto path = mission.transit_yield
+                            ? runner_.transit_yield_route(mission, *graph, robot, free_nodes[i])
+                            : traffic->route(router, robot, free_nodes[i], targets);
                         if (!path) continue;
                         best_time = path->seconds;
                         best = Candidate{.robot_index = index, .seconds = best_time,
@@ -288,7 +292,7 @@ auto MissionAssigner::assign() -> std::optional<Clock::time_point> {
                 }
             }
 
-            if (clear_only) return best;
+            if (clear_only || mission.transit_yield) return best;
             std::vector<std::size_t> soon_candidates;
             std::vector<std::uint32_t> soon_nodes;
             for (std::size_t i = 0; i < soon.size(); ++i) {

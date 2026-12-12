@@ -66,7 +66,8 @@ std::optional<uint32_t> priority_from_name(const std::string& name) {
 
 bool same_request(const Mission& a, const Mission& b) {
     if (a.name != b.name || a.map_id != b.map_id || a.priority != b.priority ||
-        a.requested_robot_id != b.requested_robot_id || a.yield_from != b.yield_from || a.steps.size() != b.steps.size()) {
+        a.requested_robot_id != b.requested_robot_id || a.yield_from != b.yield_from ||
+        a.transit_yield != b.transit_yield || a.steps.size() != b.steps.size()) {
         return false;
         }
     for (size_t i = 0; i < a.steps.size(); ++i) {
@@ -114,6 +115,10 @@ json mission_json(const Mission& mission) {
         {"createdBy", nullptr},   // авторизации пока нет
     };
     if (!mission.yield_from.empty()) document["yieldFrom"] = mission.yield_from;
+    if (const auto& yield = mission.transit_yield) {
+        document["transitYield"] = {{"waitingMissionId", yield->waiting_mission}, {"base", yield->base},
+                                    {"revision", yield->revision}, {"untilMs", yield->until_ms}};
+    }
     return document;
 }
 
@@ -126,6 +131,11 @@ Mission mission_from_json(const json& doc) {
     mission.requested_robot_id = string_from(doc.at("requestedRobotId"));
     mission.robot_id = string_from(doc.at("robotId"));
     mission.yield_from = doc.value("yieldFrom", std::string{});
+    if (const auto yield = doc.find("transitYield"); yield != doc.end()) {
+        mission.transit_yield = TransitYieldContext{yield->at("waitingMissionId").get<std::string>(),
+            yield->at("base").get<std::string>(), yield->at("revision").get<std::uint32_t>(),
+            yield->at("untilMs").get<std::int64_t>()};
+    }
     for (const auto& step : doc.at("steps")) {
         mission.steps.push_back({step.at("nodeId").get<std::string>(), step.at("actions"),
                                  step.value("afterDropMissionId", std::string{}),

@@ -33,6 +33,14 @@ struct MissionError {
     std::string message;
 };
 
+struct TransitYieldContext {
+    std::string waiting_mission;
+    std::string base;
+    std::uint32_t revision = 0;
+    std::int64_t until_ms = 0;
+    bool operator==(const TransitYieldContext&) const = default;
+};
+
 struct Mission {
     std::string id;
     std::string name;
@@ -42,6 +50,7 @@ struct Mission {
     std::string robot_id;             // назначенный; пусто — ещё нет
     std::vector<MissionStep> steps;
     std::string yield_from;           // Физический узел старта служебного переезда.
+    std::optional<TransitYieldContext> transit_yield; // Уступка для конкретной границы base.
 
     std::string state = "QUEUED";     // QUEUED | ASSIGNED | RUNNING | PAUSED | CANCELING | COMPLETED | FAILED | CANCELED
     std::optional<int> current_step;  // индекс в steps

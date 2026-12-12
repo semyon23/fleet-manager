@@ -289,7 +289,7 @@ std::vector<Mission*> MissionStore::active() {
 void MissionStore::remember_visit(const Mission& mission) {
     if (mission.state != "COMPLETED" || !mission.finished_at_ms || mission.robot_id.empty() || mission.steps.empty()) return;
     last_visits_.insert_or_assign(mission.robot_id,
-        work_point::Visit{mission.map_id, mission.steps.back().node_id, *mission.finished_at_ms});
+        work_point::Visit{mission.map_id, mission.steps.back().node_id, *mission.finished_at_ms, mission.transit_yield});
 }
 
 const work_point::Visit* MissionStore::last_visit(const std::string& robot) const {

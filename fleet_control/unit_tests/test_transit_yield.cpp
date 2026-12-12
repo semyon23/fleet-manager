@@ -1,0 +1,118 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "missions/WorkPoint.hpp"
+#include "traffic/TransitYield.hpp"
+
+#include <array>
+
+namespace {
+
+Graph warehouse() {
+    Graph graph{.map_id = "warehouse", .version = 1};
+    graph.nodes = {{"A", 0, 0}, {"B", 3, 0}, {"C", 6, 0}, {"G", 9, 0},
+                   {"P", 3, 3}, {"Q", 6, 3}, {"D", 0, -9}};
+    for (std::uint32_t i = 0; i < graph.nodes.size(); ++i)
+        graph.node_index.emplace(graph.nodes[i].id, i);
+    const auto lane = [&](std::uint32_t from, std::uint32_t to, double meters) {
+        graph.edges.push_back({std::to_string(graph.edges.size()), from, to, meters});
+    };
+    lane(0, 1, 3);
+    lane(1, 2, 3);
+    lane(2, 3, 3);
+    lane(1, 4, 3);
+    lane(4, 1, 3);
+    lane(2, 5, 3);
+    lane(5, 2, 3);
+    lane(0, 6, 9);
+    lane(6, 3, 14);
+    return graph;
+}
+
+} // namespace
+
+TEST_CASE("A transit yield opens the whole short route before committing the first move", "[transit-yield]") {
+    const auto graph = warehouse();
+    routing::Router router(graph, 1);
+    const traffic::GrantWindow window(graph, 1);
+    const std::array occupants{
+        traffic::TrafficOccupant{"moving", "warehouse", "A", true, true, 0.5},
+        traffic::TrafficOccupant{"first", "warehouse", "B", true, false, 0.5},
+        traffic::TrafficOccupant{"second", "warehouse", "C", true, false, 0.5},
+    };
+    const std::array held{traffic::ProtectedRoute{"moving", "job/0/s0", "warehouse", 1, {0}, {}, 0}};
+    const traffic::ProtectedRoute wanted{"moving", "job/0/s0", "warehouse", 1, {0, 1, 2, 3}, {0, 1, 2}, 0};
+    const std::array<std::string, 2> idle{"first", "second"};
+    const std::array<std::uint32_t, 1> goals{3};
+    const traffic::TransitSnapshot snapshot{occupants, held, goals, {}};
+
+    // Уступка только одного робота оставит короткий путь закрытым.
+    CHECK_FALSE(traffic::plan_transit_yield(graph, router, window, snapshot, wanted, std::span(idle).first(1), 14));
+    const auto plan = traffic::plan_transit_yield(graph, router, window, snapshot, wanted, idle, 14);
+    REQUIRE(plan);
+    REQUIRE(plan->moves.size() == 2);
+    CHECK(plan->moves[0].robot == "first");
+    CHECK(plan->moves[0].route.nodes == std::vector<std::uint32_t>{1, 4});
+    CHECK(plan->moves[1].robot == "second");
+    CHECK(plan->moves[1].route.nodes == std::vector<std::uint32_t>{2, 5});
+    CHECK(plan->seconds == 7);
+    // Пока не пришёл State обоих роботов, живой допуск видит занятую дорогу.
+    CHECK_FALSE(traffic::FixedRouteGate{}.check(graph, occupants, held, wanted).granted);
+
+    // Уступка по времени проигрывает короткому объезду.
+    CHECK_FALSE(traffic::plan_transit_yield(graph, router, window, snapshot, wanted, idle, 6));
+
+    SECTION("A queued mission has first use of its workplace") {
+        Mission queued;
+        queued.map_id = graph.map_id;
+        queued.steps.push_back({"Q"});
+        const std::array active{&queued};
+        const auto requested = work_point::remaining_arrival_nodes(graph, active, {});
+        REQUIRE(requested == std::vector<std::uint32_t>{5});
+        const traffic::TransitSnapshot taken{occupants, held, requested, {}};
+        CHECK_FALSE(traffic::plan_transit_yield(graph, router, window, taken, wanted, idle, 14));
+        CHECK_FALSE(traffic::transit_parking_path(graph, router, window, taken, "second", 2, 5));
+    }
+
+    SECTION("A newly issued route can revoke a proposed parking point") {
+        const std::vector peers{
+            occupants[0], occupants[1], occupants[2],
+            traffic::TrafficOccupant{"peer", "warehouse", "Q", false, true, 0.5},
+        };
+        const std::array reserved{held.front(),
+            traffic::ProtectedRoute{"peer", "other/0/s0", "warehouse", 1, {5, 2}, {6}, 0}};
+        const traffic::TransitSnapshot occupied{peers, reserved, goals, {}};
+        CHECK_FALSE(traffic::transit_parking_path(graph, router, window, occupied, "second", 2, 5));
+    }
+
+    SECTION("After State clears the first obstacle only one relocation is left") {
+        auto moved = occupants;
+        moved[1].node = "P";
+        const traffic::TransitSnapshot new_state{moved, held, goals, {}};
+        const auto remaining = traffic::plan_transit_yield(graph, router, window, new_state, wanted, idle, 14);
+        REQUIRE(remaining);
+        REQUIRE(remaining->moves.size() == 1);
+        CHECK(remaining->moves.front().robot == "second");
+        CHECK(remaining->moves.front().route.nodes == std::vector<std::uint32_t>{2, 5});
+    }
+}
+
+TEST_CASE("A parked robot must leave the neighbor's unreleased passage clear", "[transit-yield]") {
+    auto graph = warehouse();
+    graph.nodes.push_back({"H", 1, 3.8});
+    graph.nodes.push_back({"I", 5, 3.8});
+    graph.node_index.emplace("H", 7);
+    graph.node_index.emplace("I", 8);
+    graph.edges.push_back({"side", 7, 8, 4});
+    routing::Router router(graph, 1);
+    const traffic::GrantWindow window(graph, 1);
+    const std::array occupants{
+        traffic::TrafficOccupant{"first", "warehouse", "B", true, false, 0.5},
+        traffic::TrafficOccupant{"peer", "warehouse", "H", true, true, 0.5},
+    };
+    const std::array held{traffic::ProtectedRoute{"peer", "peer/0/s0", "warehouse", 1, {7}, {}, 0}};
+    const std::array exits{traffic::ParkingContinuation{7, 8, false, "peer"}};
+    // P достижима и не является вершиной пути H–I. Остановившийся в P
+    // робот выступит корпусом на этот проезд, когда сосед получит продолжение.
+    REQUIRE(traffic::transit_parking_path(graph, router, window, {occupants, held, {}, {}}, "first", 1, 4));
+    CHECK_FALSE(traffic::transit_parking_path(graph, router, window, {occupants, held, {}, exits}, "first", 1, 4));
+}

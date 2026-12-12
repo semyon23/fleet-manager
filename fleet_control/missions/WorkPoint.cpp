@@ -200,7 +200,8 @@ std::vector<std::uint32_t> remaining_arrival_nodes(const Graph& graph, std::span
                                                   std::string_view departing_robot) {
     std::vector<std::uint32_t> goals;
     for (const auto* mission : active) {
-        if (mission->map_id != graph.map_id || mission->robot_id == departing_robot || mission->finished()) continue;
+        if (mission->map_id != graph.map_id || mission->finished() ||
+            (!departing_robot.empty() && mission->robot_id == departing_robot)) continue;
         // У ожидающей назначения миссии текущий шаг ещё не установлен.
         const auto first = static_cast<std::size_t>(mission->current_step.value_or(0));
         if (first >= mission->steps.size()) continue;
@@ -220,21 +221,23 @@ std::optional<routing::Route> departure(
     const Graph& graph, routing::Router& router, const traffic::GrantWindow& window,
     std::uint32_t from, std::span<const std::uint32_t> occupied, std::span<const std::uint32_t> goals,
     std::span<const traffic::ParkingContinuation> continuations, std::span<const std::uint32_t> parked,
-    const routing::Router::AllowEdge& clear) {
+    const routing::Router::AllowEdge& clear, const std::function<bool(std::uint32_t)>& can_park,
+    std::size_t search_limit) {
     const std::unordered_set<std::uint32_t> blocked(occupied.begin(), occupied.end());
     const std::unordered_set<std::uint32_t> requested(goals.begin(), goals.end());
     const auto access = window.single_access(from);
     std::vector<std::uint32_t> destinations;
     for (std::uint32_t node = 0; node < graph.nodes.size(); ++node) {
         if (node != from && node != access && !blocked.contains(node) && !requested.contains(node) &&
-            !window.is_junction(node) && !window.inside_corridor(node)) destinations.push_back(node);
+            !window.is_junction(node) && !window.inside_corridor(node) &&
+            (!can_park || can_park(node))) destinations.push_back(node);
     }
     const auto free_edge = [&](std::uint32_t edge, std::uint32_t to) {
         return !blocked.contains(to) && (!clear || clear(edge, to));
     };
     // Только для ближайшего кандидата проверяем, что стоянка не закрывает проезд.
     while (!destinations.empty()) {
-        auto path = router.route(from, destinations, free_edge);
+        auto path = router.route(from, destinations, free_edge, search_limit);
         if (!path) return {};
         const auto end = path->nodes.back();
         // Для выезда берём текущие резервы, для проверки стоянки — места, где

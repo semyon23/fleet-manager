@@ -343,6 +343,11 @@ asio::awaitable<void> MissionRunner::send(std::string mission_id, std::string st
             sending_.erase(mission_id);
             co_return;
         }
+        if (mission->transit_yield && traffic_ready() && !transit_yield_current(*mission)) {
+            sending_.erase(mission_id);
+            co_await journaled_cancel(mission_id, "transit yield expired or parking requested");
+            co_return;
+        }
         const auto& plan = plans_.at(mission_id);
         const auto* live = traffic_availability_->live_status(mission->robot_id);
         // В заказе из одного узла действие доступно уже в начальной base.
@@ -2044,7 +2049,7 @@ void MissionRunner::configure_traffic(AvailabilityTracker& availability, AlarmEn
 }
 
 bool MissionRunner::recovery_move(const Mission& mission) {
-    return mission.steps.size() == 1 && mission.steps.front().actions.empty();
+    return !mission.transit_yield && mission.steps.size() == 1 && mission.steps.front().actions.empty();
 }
 
 bool MissionRunner::recovery_assignment_ready() const {
@@ -2473,6 +2478,7 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
             // Ссылки на идентификаторы сохраняются только до конца этого прохода.
             std::map<std::string_view, const traffic::TrafficOccupant*> inventory;
             for (const auto& occupant : occupants) inventory.emplace(occupant.robot, &occupant);
+            bool searched_transit_yield = false;
             for (std::size_t candidate_index = 0; candidate_index < ordered.size(); ++candidate_index) {
                 const auto& candidate = ordered[candidate_index];
                 auto* mission = candidate.mission;
@@ -2542,6 +2548,16 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 const bool at_boundary = at_tail_boundary(*mission, plan, step, *graph);
                 const auto& actions = mission->steps.at(step).actions;
                 const bool stage_first_base = current.edges.empty(); // Add защитил старт.
+                if (mission->transit_yield && stage_first_base) {
+                    if (!transit_yield_current(*mission)) {
+                        asio::co_spawn(io_context_, cancel_stale_transit_yield(mission->id), log_failure);
+                        continue;
+                    }
+                    // При новой занятости ждём доступности всей стоянки перед
+                    // началом служебного движения. Уже выданная base неизменна.
+                    if (!at_boundary || !traffic_gate_.check(*graph, occupants, held, wanted).granted ||
+                        !transit_yield_route(*mission, *graph, mission->robot_id, current.nodes.front())) continue;
+                }
                 // Для обычной выдачи достаточно принятого State на старте шага.
                 const bool allow_following_approach = stage_first_base &&
                     (at_boundary || confirmed_boundary(*mission, plan, step, *graph));
@@ -2702,6 +2718,14 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                     f["gate"] = traffic::replay::gate_record(allowed, timing.tick);
                 });
                 if (allowed.wait) detour_waits_.insert_or_assign(mission->id, *allowed.wait);
+
+                if (at_boundary && try_transit_yield(candidate, *graph, active, occupants, held, wanted, allowed,
+                                                     now, searched_transit_yield)) {
+                    traffic_wait_reason_[mission->id] = "waiting for confirmed transit clearance";
+                    capture.observe([](json& f) { f["wait_for_transit_yield"] = true; });
+                    capture.finish(*graph, wanted.nodes, opposing, mission->robot_id);
+                    continue;
+                }
 
                 if (allowed.reason.empty()) {
                     traffic_wait_reason_.erase(mission->id);
@@ -3070,6 +3094,8 @@ asio::awaitable<void> MissionRunner::traffic_loop() {
                 if ((proposal.shared.any() || proposal.before_conflict || proposal.rolling_junction) &&
                     grants != proposal.grants_when_checked) continue;
                 if (extensions_.contains(mission.id)) continue;
+                if (mission.transit_yield && traffic_routes_.at(mission.robot_id).edges.empty() &&
+                    (grants != proposal.grants_when_checked || !transit_yield_current(mission))) continue;
                 const auto count = proposal.route.nodes.size();
                 const auto stop = proposal.route.nodes.back();
                 const auto& junctions = bids[i].junctions;
@@ -3332,12 +3358,12 @@ ControlCommandJournal::Handle MissionRunner::stage_command(
     return entry;
 }
 
-asio::awaitable<grpc::Status> MissionRunner::journaled_cancel(std::string id) {
+asio::awaitable<grpc::Status> MissionRunner::journaled_cancel(std::string id, std::string reason) {
     auto* mission = missions_.find(id);
     if (!mission || mission->finished()) co_return grpc::Status::OK;
     if (mission->state != "CANCELING") {
         mission->state = "CANCELING";
-        missions_.changed(*mission, "canceled by operator");
+        missions_.changed(*mission, reason);
     }
     if (!journal_loaded_) {
         co_return grpc::Status{grpc::StatusCode::UNAVAILABLE, "command journal is loading"};

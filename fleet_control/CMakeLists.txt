@@ -27,6 +27,7 @@ add_executable(fleet_control fc_main.cpp
         assignment/MissionAssigner.cpp
         missions/MissionRunner.cpp
         missions/ParkingAdmission.cpp
+        missions/TransitAdmission.cpp
         missions/WorkPointAdmission.cpp
         missions/WorkPoint.cpp
         missions/IntersectionAdmission.cpp
@@ -49,6 +50,7 @@ add_executable(fleet_control fc_main.cpp
         traffic/FixedRouteGate.cpp
         traffic/PointPassage.cpp
         traffic/ParkingExit.cpp
+        traffic/TransitYield.cpp
         traffic/Deadlock.cpp
         traffic/GrantWindow.cpp
         missions/ControlCommandJournal.cpp
@@ -99,6 +101,7 @@ if(FMS_BUILD_TESTS)
             unit_tests/test_group_passage.cpp
             unit_tests/test_deadlock.cpp
             unit_tests/test_parking_exit.cpp
+            unit_tests/test_transit_yield.cpp
             unit_tests/test_work_point.cpp
             unit_tests/test_recovery_admission.cpp
             routing/Router.cpp
@@ -123,6 +126,7 @@ if(FMS_BUILD_TESTS)
             traffic/PointPassage.cpp
             traffic/Deadlock.cpp
             traffic/ParkingExit.cpp
+            traffic/TransitYield.cpp
             traffic/GrantWindow.cpp
             traffic/AssignmentTraffic.cpp
     )

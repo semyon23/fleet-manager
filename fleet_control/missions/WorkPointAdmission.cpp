@@ -224,11 +224,20 @@ std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& g
         if (base.terminal_parking) parked.push_back(base.nodes.back());
     }
 
+    const auto protection = departure_protection(graph, active, robot);
+    const traffic::PointPassage geometry(graph, occupants, issued, waiting);
+    if (geometry.unknown_geometry()) return {};
+    return work_point::departure(graph, *router, planner->grant_window, from, occupied, protection.goals,
+        protection.exits, parked, [&](auto edge, auto to) { return geometry.clear(robot, edge, to); });
+}
+
+MissionRunner::DepartureProtection MissionRunner::departure_protection(const Graph& graph,
+    std::span<Mission* const> active, std::string_view departing_robot) const {
+    DepartureProtection result;
     // Эти узлы исключаются из стоянок. Проезд по ним проверяется по резервам.
-    const auto goals = work_point::remaining_arrival_nodes(graph, active, robot);
-    std::vector<traffic::ParkingContinuation> continuations;
+    result.goals = work_point::remaining_arrival_nodes(graph, active, departing_robot);
     for (const auto* mission : active) {
-        if (mission->map_id != graph.map_id || mission->robot_id == robot) continue;
+        if (mission->map_id != graph.map_id || mission->robot_id == departing_robot) continue;
         const auto step = static_cast<std::size_t>(mission->current_step.value_or(0));
         if (step >= mission->steps.size()) continue;
         const auto plan = plans_.find(mission->id);
@@ -238,13 +247,10 @@ std::optional<routing::Route> MissionRunner::point_departure_path(const Graph& g
             plan->second.routes[step].empty() || held->second.nodes.empty()) continue;
         if (const auto goal = graph.find_node(plan->second.routes[step].back())) {
             const auto anchor = held->second.nodes.back();
-            if (anchor != *goal) continuations.push_back({anchor, *goal});
+            if (anchor != *goal) result.exits.push_back({anchor, *goal, false, mission->robot_id});
         }
     }
-    const traffic::PointPassage geometry(graph, occupants, issued, waiting);
-    if (geometry.unknown_geometry()) return {};
-    return work_point::departure(graph, *router, planner->grant_window, from, occupied, goals, continuations, parked,
-        [&](auto edge, auto to) { return geometry.clear(robot, edge, to); });
+    return result;
 }
 
 std::optional<Mission> MissionRunner::point_departure() {
